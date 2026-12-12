@@ -494,10 +494,22 @@ export class Service {
       wallet = { tusd: sum(tick.scripts.tusd.unit).toString(), lovelace: sum("lovelace").toString() };
       shares = sum(tick.scripts.market.shareUnit);
     }
+    // Stakes of one-tap trades that are built and waiting for the trading
+    // key's signature are spoken for: they do not count as available. Without
+    // this, a balance reported between two quick taps would give back on
+    // screen the stake the second tap has just taken.
+    const now = Date.now();
+    let held = 0n;
+    for (const draft of this.drafts.values()) {
+      if (draft.owner === owner && draft.spec.action === "onetap" && now <= draft.expiresAt) {
+        held += draft.spec.quote.stake;
+      }
+    }
+    const inAccount = all.reduce((sum, u) => sum + u.tusd, 0n);
     return {
       wallet,
       account: {
-        tusd: all.reduce((sum, u) => sum + u.tusd, 0n).toString(),
+        tusd: (inAccount > held ? inAccount - held : 0n).toString(),
         lovelace: all.reduce((sum, u) => sum + u.utxo.value.lovelace, 0n).toString(),
         utxos: all.length,
         session:
@@ -811,6 +823,16 @@ export class Service {
         if (!/^[0-9a-f]{56}$/.test(owner)) throw new ApiError(400, "BAD_OWNER", "owner is a 28-byte key hash");
         const pending = [...this.drafts.values()].filter((d) => d.owner === owner).length;
         if (pending > 20) throw new ApiError(429, "TOO_MANY", "Too many trades waiting for a signature");
+        // The steps below read the operator's UTxOs, the vault and the account
+        // one after the other. Asked for together, the three reads cost one
+        // round trip to the provider: each later step finds its answer waiting.
+        if (this.options.cacheMs > 0) {
+          void Promise.allSettled([
+            this.chain.utxosAt(this.walletAddress),
+            this.chain.vault(),
+            this.accountGroups(owner),
+          ]);
+        }
         // The operator pays the fee of a one-tap trade: ration them per owner.
         if (await this.operatorLow()) {
           throw new ApiError(

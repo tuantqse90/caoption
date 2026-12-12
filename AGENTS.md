@@ -35,6 +35,7 @@ caoption/
 ├── blueprint/                  # CIP-57 Plutus blueprint (plutus.json lands here after on-chain build)
 ├── spec/                       # Protocol specification (plain Markdown, not executed)
 ├── docs/                       # The build brief (docs/init-prompt.md): architecture and the HTTP API contract
+├── deploy/                     # How the hosted instance runs (container for the operator service, reverse-proxy block)
 └── README.md
 ```
 

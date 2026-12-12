@@ -39,3 +39,7 @@ off-chain/.tick/
 off-chain/deployments/devnet.json
 # An instance of your own on a public network, next to the project's record.
 off-chain/deployments/*.local.json
+
+# The hosted service's secrets and state (deploy/compose.yml)
+deploy/service.env
+deploy/state/

@@ -6,6 +6,8 @@ The app is called **Tick**. A trade is **one tap, with no wallet popup**: a key 
 
 Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13 December 2026).
 
+**Try it:** [caoption.189-31-40-205.sslip.io](https://caoption.189-31-40-205.sslip.io), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
+
 <p>
   <img src="docs/screens/trade.png" alt="The Tick trading screen: a BTC/USD chart with a trade that has just won, the Higher and Lower buttons, and the result notices" width="72%">
   <img src="docs/screens/phone.png" alt="The same screen at phone width, with an open Higher trade on the chart" width="22%">
@@ -61,6 +63,8 @@ The pause switch, exercised on the same instance through the contracts-library S
 | Apply it: the protocol is paused | [`6bf30218…e2fba5`](https://preprod.cardanoscan.io/transaction/6bf30218c76a07a401ef3925f97562ae965dda09c1a243a403ec0034b3e2fba5) |
 | Propose `pause_protocol = false` | [`d0390ce4…b7d38b`](https://preprod.cardanoscan.io/transaction/d0390ce4beae40470bed7548e14bd0ba325dcef0aa669173c1de26b81fb7d38b) |
 | Apply it: trading is open again | [`8eed8370…b54de4`](https://preprod.cardanoscan.io/transaction/8eed83704f0440bfbbeb8736cc3d45812933b34383f27ae3d2adc90a60b54de4) |
+
+The operator service of this instance is hosted, with the built app next to it, at [caoption.189-31-40-205.sslip.io](https://caoption.189-31-40-205.sslip.io). [`deploy/`](deploy/README.md) has the container, the reverse-proxy block and the steps. A hosted service is what strangers reach, so it rations what the operator pays for: the faucet and one-tap trades.
 
 ## Quick start
 
@@ -192,6 +196,7 @@ caoption/
 ├── blueprint/      plutus.json, written by the on-chain build
 ├── spec/           tick.md: the protocol specification
 ├── docs/           init-prompt.md: the build brief (architecture, HTTP API contract)
+├── deploy/         how the hosted instance runs: container, reverse-proxy block
 └── AGENTS.md       guidance for AI coding agents (CLAUDE.md imports it)
 ```
 
@@ -213,5 +218,4 @@ Working end to end on a local devnet and on preprod. On preprod it was run throu
 Not done or not verified:
 
 - The **CIP-30** path (connect, `getUtxos`, `signTx`) was run in the app on preprod with a headless wallet standing in for the extension. It has not been tried with a real Lace, Eternl or Vespr extension.
-- The operator service of the deployed instance is **not hosted**: to trade on preprod you run a service yourself, as described above.
 - Not audited, and not meant for real value: the stablecoin is a faucet token, the oracle is one key, and the operator service is a single process that keeps only its trade history between runs.

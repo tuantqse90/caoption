@@ -94,10 +94,15 @@ export async function smoke(
   for (let i = 0; i < trades; i++) {
     const feed = config.feeds[i % config.feeds.length].id as string;
     const side = i % 2 === 0 ? "higher" : "lower";
+    const tapped = Date.now();
     const quote = await ok("/v1/trade", { owner, feed, side, stake: (5n * TUSD).toString(), duration });
+    const quoted = Date.now();
     const { position } = await signed("/v1/trade/sign", quote.id, quote.txHash, session.secretKey, false);
     ids.push(position.id);
-    log(`  tap ${i + 1}: ${feed} ${side} 5.00 at ${position.strike}, ends ${new Date(position.expiry).toISOString()}`);
+    log(
+      `  tap ${i + 1}: ${feed} ${side} 5.00 at ${position.strike}, ends ${new Date(position.expiry).toISOString()}` +
+        ` (built in ${quoted - tapped} ms, sent in ${Date.now() - quoted} ms)`,
+    );
   }
   log(`${trades} one-tap trade(s) sent in ${((Date.now() - started) / 1000).toFixed(1)} s, none waiting for a block.`);
 
