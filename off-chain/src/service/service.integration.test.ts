@@ -518,7 +518,12 @@ function brew(provider: YaciProvider): MeshWallet {
         protocolFeeBps: 50,
         treasury: deserializeAddress(operatorAddress).pubKeyHash,
       });
-      const feesOnChain = await tick.fetchVault();
+      // The service counts what it has sent, the withdrawal it has just paid
+      // included; the chain is asked once that has reached a block.
+      const feesOnChain = await until(
+        () => tick.fetchVault(),
+        (v) => v.liquid + v.state.reserved === BigInt(withFees.nav),
+      );
       expect(feesOnChain.state.fees).toBe(owed);
       expect(feesOnChain.utxo.value[tick.scripts.tusd.unit]).toBe(feesOnChain.liquid + owed);
       expect(BigInt(withFees.nav)).toBe(feesOnChain.liquid + feesOnChain.state.reserved);
