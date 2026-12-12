@@ -1,4 +1,4 @@
-# Tick: init prompt
+# CAOPTION: init prompt
 
 This is the build brief for the project. Hand it, together with `AGENTS.md`, to
 whoever (person or coding agent) builds or extends the system. It states what
@@ -9,7 +9,7 @@ file is corrected.
 
 ## 1. Product
 
-Tick is short-term **Higher/Lower** options on Cardano. A trader picks a market
+CAOPTION is short-term **Higher/Lower** options on Cardano. A trader picks a market
 (ADA/USD, BTC/USD, ETH/USD, SOL/USD), a stake in **tUSD** and an expiry 3, 5 or
 15 minutes away, then taps Higher or Lower. A **liquidity vault** is the
 counterparty: it locks the possible winnings next to the stake when the trade

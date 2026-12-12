@@ -30,7 +30,7 @@ caoption/
 ├── .env                        # Shared connection vars (the .env seam)
 ├── on-chain/                   # Aiken — validators / smart-contract logic (produces the blueprint)
 ├── off-chain/                  # MeshJS — protocol library + operator service (API, oracle, keeper)
-├── frontend/                   # Vite + React — the Tick web app (talks to the operator service over HTTP)
+├── frontend/                   # Vite + React — the CAOPTION web app (talks to the operator service over HTTP)
 ├── devnet/                     # Yaci DevKit — local throwaway chain
 ├── blueprint/                  # CIP-57 Plutus blueprint (plutus.json lands here after on-chain build)
 ├── spec/                       # Protocol specification (plain Markdown, not executed)
@@ -71,7 +71,7 @@ The protocol library (`src/protocol/`: one method per transaction) and the opera
 
 ### Frontend — Vite + React (`frontend/`, TypeScript)
 
-The Tick web app. It never builds a transaction and never reads the chain: it calls the operator service at `API_URL` (contract: `docs/init-prompt.md` §5.5) and signs what the service built, with a CIP-30 wallet, an in-browser wallet, or the trading key. It does not import from `off-chain/`; the HTTP contract is the seam. With no service it runs a built-in simulation (`src/api/sim.ts`) and says so on screen.
+The CAOPTION web app. It never builds a transaction and never reads the chain: it calls the operator service at `API_URL` (contract: `docs/init-prompt.md` §5.5) and signs what the service built, with a CIP-30 wallet, an in-browser wallet, or the trading key. It does not import from `off-chain/`; the HTTP contract is the seam. With no service it runs a built-in simulation (`src/api/sim.ts`) and says so on screen.
 
 ### Devnet — Yaci DevKit (`devnet/`, TypeScript)
 
@@ -83,7 +83,7 @@ A local throwaway chain for development and integration tests. Its `dev` is a **
 
 ## The protocol
 
-The scaffold's gift-card example has been **replaced** by the Tick protocol: short-term Higher/Lower options against a liquidity vault. Three validators: `tusd` (a faucet policy for the test stablecoin), `market` (vault, positions, LP shares and position tokens under one script hash) and `account` (a trading account whose session key can only open positions that pay back into it). Rules live in `on-chain/lib/tick/`; the validators in `on-chain/validators/` are thin wrappers. The specification is [`spec/tick.md`](spec/tick.md).
+The scaffold's gift-card example has been **replaced** by the CAOPTION protocol: short-term Higher/Lower options against a liquidity vault. Three validators: `tusd` (a faucet policy for the test stablecoin), `market` (vault, positions, LP shares and position tokens under one script hash) and `account` (a trading account whose session key can only open positions that pay back into it). Rules live in `on-chain/lib/tick/`; the validators in `on-chain/validators/` are thin wrappers. The specification is [`spec/tick.md`](spec/tick.md).
 
 The protocol's parameters (oracle key, payout band, stake limits, exposure cap, timing, and `pause_protocol`) live in a Settings UTxO from the [contracts-library](https://github.com/input-output-hk/contracts-library) (**beta**), read as a reference input. A pause blocks only the opening of new positions. On-chain it uses the `input-output-hk/contracts-library-aiken` package; off-chain it drives Settings through `@contracts-library/meshjs` (`just deploy`, `just pause`, `just unpause` in `off-chain/`). The Settings validator is **not** in `blueprint/plutus.json`: it ships precompiled in `@contracts-library/meshjs`, so don't look for it in (or add it to) the on-chain component. The library is pre-release and not audited; keep the Aiken and npm package versions pinned and bump them together, and expect breaking changes between v0.x releases.
 

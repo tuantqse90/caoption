@@ -242,7 +242,7 @@ function Ticket() {
         </div>
         <div className="profit-amt">{usd(t.profit, { signed: true })}</div>
         <div className="profit-note">
-          Paid by the Tick House vault
+          Paid by the CAOPTION vault
           <br />
           max {usd(t.maxStake, { cents: false })} a trade
         </div>

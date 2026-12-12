@@ -1,4 +1,4 @@
-# Tick: short-term Higher/Lower options
+# CAOPTION: short-term Higher/Lower options
 
 ## Overview
 

@@ -128,7 +128,7 @@ export function isFinal(state: Position["state"]): boolean {
  */
 export function priceSourceText(config: Config | null, sim: boolean): string {
   const source = config?.priceSource?.trim() || (sim ? "Simulated" : "a public exchange feed");
-  return sim ? `Prices: ${source}` : `Prices: ${source}, signed by the Tick oracle`;
+  return sim ? `Prices: ${source}` : `Prices: ${source}, signed by the CAOPTION oracle`;
 }
 
 /** How many times a transaction is signed again because the vault moved under it. */

@@ -21,11 +21,24 @@ function Icon({ size = 22, stroke = 1.6, children }: IconProps & { children: Rea
   );
 }
 
+/**
+ * The CAOPTION mark: a badge split into the two sides of every trade, Higher
+ * on green above, Lower on red below.
+ */
 export const Logo = ({ size = 28 }: { size?: number }) => (
   <svg width={size} height={size} viewBox="0 0 30 30" aria-hidden="true" style={{ flex: "none", display: "block" }}>
-    <rect width="30" height="30" rx="8" fill="#00852A" />
-    <path d="M7 16l5 5L23 9" fill="none" stroke="#FFFFFF" strokeWidth="3.6" strokeLinecap="round" strokeLinejoin="round" />
+    <path d="M8 0h14a8 8 0 0 1 8 8v7H0V8a8 8 0 0 1 8-8z" fill="#00852A" />
+    <path d="M0 15h30v7a8 8 0 0 1-8 8H8a8 8 0 0 1-8-8z" fill="#C13B2B" />
+    <path d="M15 4.6l6.4 6.9H8.6z" fill="#FFFFFF" stroke="#FFFFFF" strokeWidth="1.4" strokeLinejoin="round" />
+    <path d="M15 25.4l6.4-6.9H8.6z" fill="#FFFFFF" stroke="#FFFFFF" strokeWidth="1.4" strokeLinejoin="round" />
   </svg>
+);
+
+/** The name next to the mark. */
+export const Wordmark = () => (
+  <span className="wordmark">
+    <b>CA</b>OPTION
+  </span>
 );
 
 export const IconChart = (p: IconProps) => (

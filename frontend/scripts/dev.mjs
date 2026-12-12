@@ -1,4 +1,4 @@
-// `just dev`: the Tick app in one command.
+// `just dev`: the CAOPTION app in one command.
 //
 //   1. Read API_URL from the project's shared ../.env (default
 //      http://127.0.0.1:8787).

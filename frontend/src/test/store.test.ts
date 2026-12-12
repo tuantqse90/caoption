@@ -364,11 +364,11 @@ describe("store: where prices come from", () => {
     expect(config.priceSource).toBe("Simulated");
     expect(priceSourceText(config, true)).toBe("Prices: Simulated");
     expect(priceSourceText({ ...config, priceSource: "Binance spot" }, false)).toBe(
-      "Prices: Binance spot, signed by the Tick oracle",
+      "Prices: Binance spot, signed by the CAOPTION oracle",
     );
     // A service that does not say: no provider is made up.
     expect(priceSourceText({ ...config, priceSource: "" }, false)).toBe(
-      "Prices: a public exchange feed, signed by the Tick oracle",
+      "Prices: a public exchange feed, signed by the CAOPTION oracle",
     );
   });
 });

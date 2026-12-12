@@ -49,7 +49,7 @@ const canRun = indexerUrl !== "" && hasBundledBlueprint();
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("Tick on a Yaci devnet", () => {
+  describe("The protocol on a Yaci devnet", () => {
     it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
       throw new Error(
         "Devnet is live but no bundled blueprint: build the on-chain component first.",
@@ -72,7 +72,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
   throw new Error("timed out waiting for the devnet to reach the expected state");
 }
 
-(canRun ? describe : describe.skip)("Tick on a Yaci devnet", () => {
+(canRun ? describe : describe.skip)("The protocol on a Yaci devnet", () => {
   it("runs a market from launch to the last withdrawal", async () => {
     const provider = new YaciProvider(indexerUrl, adminUrl);
 

@@ -4,7 +4,7 @@ import { clock, durationLabel } from "../lib/grid";
 import { toBig, usd } from "../lib/money";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { priceSourceText, type Route } from "../store/store";
-import { Coin, IconChart, IconChevron, IconCoins, IconHistory, IconMenu, IconPortfolio, IconUser, IconVault, IconWallet, Logo } from "./icons";
+import { Coin, IconChart, IconChevron, IconCoins, IconHistory, IconMenu, IconPortfolio, IconUser, IconVault, IconWallet, Logo, Wordmark } from "./icons";
 import { Spark } from "./Screens";
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -61,8 +61,8 @@ function Header() {
   const { total, label } = useBalance();
   return (
     <header className="top">
-      <button className="brand" onClick={() => store.go("trade")} aria-label="Tick home">
-        <Logo size={28} /> Tick
+      <button className="brand" onClick={() => store.go("trade")} aria-label="CAOPTION home">
+        <Logo size={28} /> <Wordmark />
       </button>
       <FeedTabs />
       <span className="grow" />
@@ -110,7 +110,7 @@ function PhoneHeader() {
           </button>
         ) : (
           <button className="brand" onClick={() => store.go("trade")}>
-            <Logo size={24} /> Tick
+            <Logo size={24} /> <Wordmark />
           </button>
         )}
         <span className="grow" />

@@ -46,7 +46,7 @@ export function App() {
     return (
       <div className="splash">
         <Logo size={44} />
-        <p>Tick could not start: {state.error}</p>
+        <p>CAOPTION could not start: {state.error}</p>
         <button className="btn btn-primary" onClick={() => window.location.reload()}>
           Try again
         </button>

@@ -1,7 +1,7 @@
 {
   "name": "caoption-off-chain",
   "version": "0.0.0",
-  "description": "Tick: the off-chain protocol library and operator service of caoption (transactions, oracle, API, keeper)",
+  "description": "CAOPTION: the off-chain protocol library and operator service (transactions, oracle, API, keeper)",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

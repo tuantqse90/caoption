@@ -4,7 +4,7 @@ import { dayTime, durationLabel } from "../lib/grid";
 import { ada, exactAmount, formatPrice, formatUnits, parseAmount, toBig, usd } from "../lib/money";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { AmountField, blockWait, CopyText, ErrorNote, FaucetButton, TxLink, useAction, Working } from "./common";
-import { Coin, IconBolt, IconCheck, IconDown, IconUp, Logo } from "./icons";
+import { Coin, IconBolt, IconCheck, IconDown, IconUp, Logo, Wordmark } from "./icons";
 import { WalletChoices } from "./Sheets";
 import { ClosedList, HistoryTable } from "./Trade";
 
@@ -54,7 +54,7 @@ export function Welcome() {
     <div className="welcome dots">
       <header className="welcome-bar">
         <span className="brand">
-          <Logo size={28} /> Tick
+          <Logo size={28} /> <Wordmark />
         </span>
         <button className="btn btn-outline" onClick={() => setConnecting(true)}>
           Connect wallet
@@ -304,7 +304,7 @@ export function VaultScreen() {
           <Logo size={40} />
         </span>
         <div>
-          <h1>Tick House</h1>
+          <h1>CAOPTION Vault</h1>
           <p className="muted">The vault on the other side of every trade</p>
         </div>
       </div>
@@ -480,7 +480,7 @@ export function AccountScreen() {
         <p className="muted">
           {wallet.kind === "browser"
             ? "The key of this wallet is kept in this browser's storage. Clearing the browser's data removes it, so only keep test funds here."
-            : "Tick never sees your wallet's keys. It asks the wallet to sign the transactions you approve."}{" "}
+            : "CAOPTION never sees your wallet's keys. It asks the wallet to sign the transactions you approve."}{" "}
           Network: {sim ? "simulation" : config.network}.
         </p>
       </div>

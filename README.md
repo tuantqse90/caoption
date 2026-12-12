@@ -1,19 +1,19 @@
-# caoption · Tick
+# CAOPTION
 
 Short-term **Higher/Lower options on Cardano**. Pick a market, an amount and a round (three minutes by default), then tap **Higher** or **Lower**. A liquidity vault takes the other side and locks your possible winnings on chain the moment the trade opens. When the round ends the position pays you stake plus winnings, or pays the vault.
 
-The app is called **Tick**. A trade is **one tap, with no wallet popup**: a key in the browser signs it, and a script on chain makes sure that key can do nothing but place trades that pay back to you.
+A trade is **one tap, with no wallet popup**: a key in the browser signs it, and a script on chain makes sure that key can do nothing but place trades that pay back to you.
 
 Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13 December 2026).
 
 **Try it:** [caoption.nerfdev.com](https://caoption.nerfdev.com), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
 
 <p>
-  <img src="docs/screens/trade.png" alt="The Tick trading screen: a BTC/USD chart with a trade that has just won, the Higher and Lower buttons, and the result notices" width="72%">
-  <img src="docs/screens/phone.png" alt="The same screen at phone width, with an open Higher trade on the chart" width="22%">
+  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD chart, the Higher and Lower buttons, and the notices of two trades that have just settled, one lost and one won" width="72%">
+  <img src="docs/screens/phone.png" alt="The same screen at phone width, with a Higher trade on the chart that is still being sent" width="22%">
 </p>
 
-*The app against a local devnet with live prices: a BTC/USD trade just settled as a win (left), and the phone layout with an open trade (right).*
+*The hosted app on preprod: two BTC/USD trades have just settled, one lost and one won (left), and the phone layout with a trade on its way to the chain (right).*
 
 ## Team
 
@@ -191,7 +191,7 @@ caoption/
 ├── Justfile        build, test, clean, frontend
 ├── on-chain/       Aiken: validators/ (thin wrappers), lib/tick/ (rules and tests)
 ├── off-chain/      MeshJS: src/protocol/ (library), src/service/ + src/oracle/ (operator service)
-├── frontend/       Vite + React: the Tick web app
+├── frontend/       Vite + React: the CAOPTION web app
 ├── devnet/         Yaci DevKit: local chain and the end-to-end test runner
 ├── blueprint/      plutus.json, written by the on-chain build
 ├── spec/           tick.md: the protocol specification
@@ -199,6 +199,8 @@ caoption/
 ├── deploy/         how the hosted instance runs: container, reverse-proxy block
 └── AGENTS.md       guidance for AI coding agents (CLAUDE.md imports it)
 ```
+
+`tick` in the code (`lib/tick/`, the `Tick` class) and in on-chain names (the `TICK-LP` token, the `TICK` prefix of an oracle message) is the project's working name. The deployed validators carry it, so it stays there.
 
 The active network is `CARDANO_NETWORK` in [`.env`](.env) (preprod). Connection details in that file are written by the component that provides them and are blank otherwise.
 

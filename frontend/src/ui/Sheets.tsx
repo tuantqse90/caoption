@@ -24,6 +24,7 @@ import {
   IconVault,
   IconWallet,
   Logo,
+  Wordmark,
   Spinner,
 } from "./icons";
 import { ClosedList, outcome, PositionList } from "./Trade";
@@ -628,7 +629,7 @@ function ConfirmSheet({ side, onClose }: { side: Side; onClose: () => void }) {
         </div>
         <div>
           <dt>Paid by</dt>
-          <dd>Tick House vault</dd>
+          <dd>CAOPTION vault</dd>
         </div>
         <div>
           <dt>Network fee</dt>
@@ -828,7 +829,7 @@ function MenuSheet({ onClose }: { onClose: () => void }) {
       <nav className="drawer" aria-label="Menu">
         <div className="drawer-head">
           <Logo size={26} />
-          <b>Tick</b>
+          <Wordmark />
           <button className="icon-btn" onClick={onClose} aria-label="Close menu">
             <IconClose size={18} stroke={2} />
           </button>

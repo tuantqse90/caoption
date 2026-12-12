@@ -1,4 +1,4 @@
-/* Tick. Colours, type and measures follow the design canvas. */
+/* CAOPTION. Colours, type and measures follow the design canvas. */
 :root {
   --bg: #1f2431;
   --bar: #1a1f2e;
@@ -221,6 +221,19 @@ input::placeholder {
   letter-spacing: -0.02em;
   color: #ffffff;
   flex: none;
+}
+/* The name: CA in the Higher green, OPTION in white. */
+.wordmark {
+  font-size: 17px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  line-height: 1;
+  color: #ffffff;
+  white-space: nowrap;
+}
+.wordmark b {
+  font-weight: 800;
+  color: var(--green);
 }
 .tabs {
   display: flex;
@@ -1523,9 +1536,8 @@ input::placeholder {
   padding: 6px 4px 14px 8px;
   font-size: 20px;
 }
-.drawer-head b {
+.drawer-head .wordmark {
   flex: 1 1 auto;
-  font-weight: 500;
 }
 .drawer-item {
   display: flex;
@@ -1774,6 +1786,9 @@ input::placeholder {
 .ptop .brand {
   font-size: 20px;
   margin: 0 0 0 4px;
+}
+.ptop .wordmark {
+  font-size: 15px;
 }
 .badge-btn {
   position: relative;

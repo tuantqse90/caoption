@@ -21,7 +21,7 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`tick.md`](tick.md): the Tick protocol. Short-term Higher/Lower options
+- [`tick.md`](tick.md): the CAOPTION protocol. Short-term Higher/Lower options
   against a liquidity vault: the `market`, `account` and `tusd` validators,
   the Settings parameters, the oracle's messages, the transactions and the
   invariants.

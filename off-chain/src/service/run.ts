@@ -311,7 +311,7 @@ export async function startService(
   // since `localhost` may resolve to ::1 first.
   const url = `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${actual}`;
   if (options.publish) publishEnv({ API_URL: url, API_PORT: String(actual) });
-  log(`Tick operator service on ${url} (${env.networkName}, prices: ${source.label})`);
+  log(`CAOPTION operator service on ${url} (${env.networkName}, prices: ${source.label})`);
   log(`  market  ${tick.scripts.market.address}`);
   log(`  account ${tick.scripts.account.address}`);
 
