@@ -70,6 +70,22 @@ pub fn lower_bound(range: ValidityRange) -> Int {
   time
 }
 
+/// Does the transaction spend from no script but this one? A transaction
+/// that pays out is checked by this script alone: with another script among
+/// the inputs, say a second instance of this market, one output could pass
+/// for what each of them owes the same address.
+fn no_other_script(inputs: List<Input>, own_hash: PolicyId) -> Bool {
+  list.all(
+    inputs,
+    fn(input) {
+      when input.output.address.payment_credential is {
+        Script(hash) -> hash == own_hash
+        _ -> True
+      }
+    },
+  )
+}
+
 fn has_vault(inputs: List<Input>, policy_id: PolicyId) -> Bool {
   list.any(
     inputs,
@@ -194,9 +210,10 @@ pub fn spend(
 /// script next to the position token, under a datum that keeps the reserve to
 /// release, until a vault action takes it in.
 ///
-/// The position is the only input of this script, so the vault is not in the
-/// transaction, no output can serve two positions, and nothing is minted or
-/// burnt: the token it holds is the one that ends in the output checked here.
+/// The position is the only script input of the transaction, so the vault is
+/// not in it, no output can serve two positions, of this market or of
+/// another, and nothing is minted or burnt: the token it holds is the one
+/// that ends in the output checked here.
 fn decide(
   config: Config,
   own_hash: PolicyId,
@@ -226,7 +243,12 @@ fn decide(
     |> assets.add(config.stable_policy, config.stable_name, to_vault)
   let alone = list.count(
     tx.inputs,
-    fn(input) { input.output.address.payment_credential == Script(own_hash) },
+    fn(input) {
+      when input.output.address.payment_credential is {
+        Script(_) -> True
+        _ -> False
+      }
+    },
   ) == 1
   and {
     // A UTxO with a position datum and no position token is not a position.
@@ -404,6 +426,8 @@ fn vault(
         // Either enough shares stay, or the vault empties with nothing at
         // risk, so open positions never settle into a vault without owners.
         (next_shares >= math.min_shares || next_shares == 0 && reserved == 0)?,
+        // Nothing else is paid out of these outputs.
+        no_other_script(tx.inputs, own_hash)?,
       }
     }
 
@@ -596,6 +620,8 @@ fn close(
     (next_shares == shares)?,
     (next_liquid == liquid + to_vault)?,
     (next_reserved == reserved - released)?,
+    // Nothing else is paid out of these outputs.
+    no_other_script(tx.inputs, own_hash)?,
   }
 }
 
@@ -757,10 +783,24 @@ fn pays_at(
   pays(config, output, target, amount)
 }
 
+/// Does `output` pay `amount` to `target`? It holds the stablecoin and ADA
+/// only and carries no script, so whoever submits can attach nothing that
+/// makes it costly to spend or that an application would set aside.
 fn pays(config: Config, output: Output, target: Payout, amount: Int) -> Bool {
+  let paid = assets.quantity_of(
+    output.value,
+    config.stable_policy,
+    config.stable_name,
+  )
   and {
     (output.address == target.address)?,
-    (assets.quantity_of(output.value, config.stable_policy, config.stable_name) >= amount)?,
+    (paid >= amount)?,
+    (assets.without_lovelace(output.value) == assets.from_asset(
+      config.stable_policy,
+      config.stable_name,
+      paid,
+    ))?,
+    (output.reference_script == None)?,
     when target.datum is {
       Some(data) -> (output.datum == InlineDatum(data))?
       None -> True

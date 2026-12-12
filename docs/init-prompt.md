@@ -190,6 +190,9 @@ funds can always leave.
   only be consumed by `Settle`, `Refund` or `Decide`. What a `Decide` leaves
   holds the `POS` too, and can only go into the vault.
 - A winning or refunded position always pays its `payout` target in full.
+- A payout holds only tUSD and ADA and no reference script, and a transaction
+  that pays out spends from no script but the market's, so one output never
+  satisfies two validators.
 - A session key cannot move funds anywhere except into positions that pay back
   to the same account.
 - A paused protocol opens no position and blocks nothing else.

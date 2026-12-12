@@ -885,8 +885,8 @@ export class Tick {
    * what is left for the vault stays at the market with the position token
    * until a `settle` (or `refund`) takes it in. It spends nothing anyone else
    * can spend, so nobody can keep it from landing by keeping the vault busy.
-   * Anyone can submit this. One position per transaction: the validator
-   * refuses a second input of the market.
+   * Anyone can submit this. One position per transaction, paid for from a
+   * wallet: the validator refuses any other script input.
    */
   decide = async (
     input: Chained & { position: PositionView; price: SignedPrice; settings?: Utxo },

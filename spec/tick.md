@@ -204,23 +204,36 @@ script. Below, `liquid'`, `shares'` and `reserved'` are its values.
 
 **Closing** (`Settle` and `Refund`). Walk the inputs in order. Every input that
 holds a position token is a position being closed. If it pays its trader, it
-takes the next output from `payouts_from` on, which must be at the position's
-payout address, hold at least the amount in the stablecoin, and carry the payout
-datum inline when there is one. An output is therefore never counted for two
-positions. An input with a `DecidedState` datum is a position that has already
-paid its trader (see `Decide`): under either action it pays nobody, all the
-stablecoin it holds goes to the vault, and the `reserve` in its datum is
-released. It needs no price and no delay. Then:
+takes the next output from `payouts_from` on, which must be a payout of the
+amount to the position's payout (see *A payout* below). An output is therefore
+never counted for two positions. An input with a `DecidedState` datum is a
+position that has already paid its trader (see `Decide`): under either action it
+pays nobody, all the stablecoin it holds goes to the vault, and the `reserve` in
+its datum is released. It needs no price and no delay (`Refund` still asks for a
+validity range with a start). Then:
 
 - At least one position is closed or taken in, and exactly that many position
   tokens are burnt and nothing else under the policy.
 - `shares' = shares`.
 - `liquid' = liquid + (the sum paid to the vault)`.
 - `reserved' = reserved - (the sum of the closed positions' reserves)`.
+- The transaction spends from no script but the market's (see *A payout*).
 
 Neither action checks who submits it or whether the protocol is paused. A
 `Settle` with no prices and only decided inputs is how the vault takes them in
 when there is nothing else to settle.
+
+**A payout** of an amount to a `Payout { address, datum }` is an output at that
+address that holds at least the amount in the stablecoin, holds nothing else
+but ADA, carries no reference script, and carries the datum inline when there
+is one. Whoever submits a closing or a withdrawal builds these outputs for
+other people, so they can add nothing to them: a token or a script would make
+the output costly to spend, and the trading account's own rules would keep its
+trading key from using it. And every transaction that pays out (`Settle`,
+`Refund`, `Withdraw`, `Decide`) spends from no script other than the market's:
+a payout is checked by this script only, and with a second script among the
+inputs, such as another instance of this market on the same stablecoin, one
+output could pass as what each of them owes the same address.
 
 **`Decide`** closes one position at the oracle's price without the vault. The
 vault is a single UTxO that anyone can spend (a deposit of one base unit does
@@ -230,17 +243,17 @@ position and nothing else of the market's, so only the chain itself can delay
 it. It must hold all of:
 
 - The input holds one position token and carries a `PositionState` datum.
-- It is the only input of the transaction at the market's script. So the vault
-  is not there, and two positions cannot share one payout or one remainder.
+- It is the only script input of the transaction. So the vault is not there,
+  and two positions, of this market or of another, cannot share one payout or
+  one remainder.
 - Nothing is minted or burnt under the market's policy: the position token
   moves on.
 - `price` is signed by the oracle key in the Settings, its `feed` is the
   position's and its `time` is the position's `expiry`.
 - The result is the one `Settle` would give: the trader gets `stake + reserve`
   if the position won, nothing if it lost, `stake` if the price equals the
-  strike. When that is more than zero, the output `payout_out` is at the
-  position's payout address, holds at least the amount in the stablecoin, and
-  carries the payout datum inline when there is one.
+  strike. When that is more than zero, the output `payout_out` is a payout of
+  it to the position's payout.
 - The output `rest_out` is at the position's own address (the market, no
   staking part), has no reference script, carries the datum
   `DecidedState { reserve }` with the position's reserve, and holds, ADA aside,
@@ -272,9 +285,9 @@ owner.
 
 **`Withdraw`** pays requests. Walk the inputs in order. Every input that holds
 a request token is a request being paid. It takes the next output from
-`payouts_from` on, which must be at its payout address, hold at least
-`floor(withdrawal.shares * liquid / shares)` of the stablecoin, and carry the
-payout datum inline when there is one. For each request:
+`payouts_from` on, which must be a payout of
+`floor(withdrawal.shares * liquid / shares)` to its payout (see *A payout*
+above). For each request:
 
 - `claimable_at <= earliest`, the start of the validity range (which must be
   finite).
@@ -294,6 +307,7 @@ Then:
   transaction is paid at the price before it.
 - Either `shares' >= 1,000,000`, or `shares' = 0` and `reserved = 0`: the last
   shares only leave when nothing is at stake.
+- The transaction spends from no script but the market's.
 
 A payment takes nothing from `reserved` and needs no price, so a request that
 is due can be paid whatever is open.
@@ -329,7 +343,9 @@ For `Trade`:
   reference script.
 - `staked`: the sum of `stake` over outputs at the market script that hold one
   position token, whose position has `owner = account.owner` and pays back to
-  this address with this datum.
+  this address with this datum. Every such output must carry a `PositionState`
+  datum: one that holds a position token under another datum fails the
+  transaction.
 
 The sums run over all of the account's inputs, so when several are spent
 together each validates the same totals and no output is counted twice.
@@ -483,6 +499,10 @@ scripts for `market` and `account` are stored at the market address.
   independent builders must retry. Someone spending the vault on purpose can
   hold those up for as long as they pay for it: trades fail to open and
   withdrawals are paid later, but no position's result depends on it (`Decide`).
+- **A transaction that pays out stands alone.** A settlement, a refund, a
+  withdrawal payment and a `Decide` refuse a transaction that also spends from
+  another script, so they cannot be combined with another protocol's step in
+  one transaction. Deposits, requests and trades are not restricted this way.
 - **tUSD is a test token** anyone can mint. The market is parameterised over
   the stablecoin; a deployment with real value needs a real one.
 - The contracts-library is pre-release and not audited. Neither is this
