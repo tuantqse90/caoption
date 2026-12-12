@@ -814,7 +814,65 @@ Stated in full in the spec; in short:
 - **The quote is a free option for a moment.** Between the quote and the signature a trader can still walk away. The validator bounds it by `max_quote_age_ms`; the service holds a quote a few seconds for the trading key and about twenty for a wallet.
 - **One vault UTxO.** Everything is sequential. The service orders it; an independent builder has to retry.
 - **tUSD is a faucet token.** The market is parameterised over its stablecoin.
-- **Not audited**, and neither is the contracts-library (pre-release).
+- **A settlement has to land within `refund_delay_ms`.** After that a position can be refunded whatever its price was. This is the open finding of the [security review](#security-review) below.
+- **Not audited**, and neither is the contracts-library (pre-release). The review below is not an audit.
+
+### Security review
+
+On 12 December 2026 the validators were read line by line at commit [`c1b1c85`](https://github.com/tuantqse90/caoption/commit/c1b1c854a9dce9502a7c1f1fc1638ac3c01e08db) with an AI coding assistant (Claude Code's security review). One pass looked for ways to take or lock funds, to mint without backing, or to act without a required signature. A second, separate pass tried to refute what the first reported. This is a review, not a third-party audit, and nothing was run against a network for it. The 151 Aiken tests passed at that commit.
+
+In scope: [`on-chain/validators/`](on-chain/validators), [`on-chain/lib/tick/`](on-chain/lib/tick) and [`on-chain/lib/protocol_settings.ak`](on-chain/lib/protocol_settings.ak), read against [`spec/tick.md`](spec/tick.md). Off chain, only what a conclusion depended on: where the oracle key signs an `Open`, and how the keeper submits a settlement. The Settings validator of the contracts-library was not reviewed. Line numbers are those of that commit.
+
+**Result.** No way was found to take funds from the vault, a position, a withdrawal request or a trading account, to mint shares or markers without backing, to make one output count twice, or to act without the signature the spec asks for. One finding stands, of medium severity, and it is open.
+
+#### Finding: a lost trade can be refunded when its settlement does not land in time
+
+| | |
+|---|---|
+| Severity | Medium on this instance, where the stablecoin is a faucet token. With a real one it would be high. |
+| Where | `Refund` in [`market.ak`, lines 442 to 464](https://github.com/tuantqse90/caoption/blob/c1b1c854a9dce9502a7c1f1fc1638ac3c01e08db/on-chain/lib/tick/market.ak#L442-L464) |
+| Status | Open. Not reproduced on a network: the validator's part is read from the code, the network's part is reasoning. |
+
+`Refund` asks one thing of each position: that the transaction's validity starts at or after `expiry + refund_delay_ms`. It needs no signature, and it cannot tell a position the oracle never priced from one whose settlement has not landed yet. The spec presents the refund as the path for a silent oracle; the validator enforces only the delay.
+
+Every close spends the one vault UTxO, and anyone can spend it: a `Deposit` of a couple of base units passes, and so does a `Request` followed by a `Cancel` of one's own shares. A node refuses a transaction that spends an output already spent by a transaction waiting in its mempool.
+
+So a trader whose position lost can keep a small vault transaction of their own ahead of the keeper's `Settle` until the delay has run, and then refund. A win is paid in full; a loss gives the stake back. The delay is 10 minutes on this instance. The keeper builds on the vault as the indexer last saw it, and offers a refused settlement again for the 5 minutes of its validity instead of rebuilding it ([`chain.ts`](off-chain/src/service/chain.ts)), so it gets about two attempts in those 10 minutes.
+
+What can be taken is bounded by the exposure cap: the reserves of one round, up to 25% of the vault, or about half of that for certain by taking both sides. The cost is the fees of the vault transactions, estimated at tens of ADA. No attacker is needed either: if the operator service is down for the length of the delay, every losing trader has the same refund. The mirror case exists too: anyone can refund a position that won, and the vault keeps the reserve.
+
+What would close it:
+
+- **Without a new deployment.** Raise `refund_delay_ms` in the Settings from minutes to hours. Have the keeper drop a settlement as soon as its vault input is spent and rebuild it at once on the newest vault output, unconfirmed ones included, and raise an alarm when a priced position stays open for minutes.
+- **With a new deployment.** Let a position be closed against the oracle's signed price without spending the vault, its part left in a marked UTxO that the next vault action takes in. A priced position can then never be refunded. Keep the unsigned refund behind a much longer delay. A minimum deposit alone would not do, because a `Request` and `Cancel` pair spends the vault as well.
+- State the assumption in [`spec/tick.md`](spec/tick.md), under invariant 9 and *Trust and known limits*, in the same change.
+
+#### Checked and found sound
+
+| | What holds | Where |
+|---|------------|-------|
+| The vault | It is its state token, minted once with the seed, alone, into an empty vault with no staking part. Every vault action fixes the policy's whole mint, so the token is never minted or burnt again and never leaves the script. | `market.ak` 85–125, 184–189, 203, 466 |
+| Markers and shares | `POS` is minted only by `Open` and `WDR` only by `Request`, one a transaction, into an output of exact value and datum at the vault's address. A position or a request is spent only with the vault and its marker burnt, and the vault action counts every one. Shares are minted and burnt exactly as the vault's datum says. | `market.ak` 103, 141–158, 226–232, 250–267, 307–312, 351–384, 502 |
+| Continuing outputs | The vault output keeps its whole address, holds the state token, the stablecoin and ADA only, no reference script and no less ADA. Each action fixes its next datum. A position holds exactly `stake + reserve`, and the vault moves exactly the reserve. | `market.ak` 184–189, 367–384, 503–505 |
+| Double satisfaction | Each paying position and each request takes its own payout output, in input order. A payout is never an output of the market. An account's sums run over the whole transaction, and a `Trade` cannot ride on a settlement, a refund or a withdrawal: it needs a `POS` output, which only `Open` makes. | `market.ak` 268, 385, 534–537, 577–595, 634–643; `account.ak` 41–65, 74–97 |
+| Settings | Read from the reference input that holds the Settings NFT. Only `current` counts. | `protocol_settings.ak` 23–25 |
+| Oracle | The signed message binds a domain tag, the feed with its length, the time and the price, at fixed widths. Every price of a `Settle` is verified against the key in the Settings, and a position takes only the price of its own feed at its own expiry. `Open` needs the oracle's key hash among the signatories, and the service signs only a transaction it built itself: a client adds witnesses, never a body. | `oracle.ak` 16–40; `market.ak` 374, 413–420; `finish` in `service.ts` |
+| Time | Bounds must be finite. `Open` and `Request` count from the end of the validity range, `Withdraw` and `Refund` from its start, and a trading key's transaction ends at or before `session_expiry`. | `market.ak` 56–65, 271, 399–403, 450, 579; `account.ak` 92–94 |
+| Arithmetic | Deposits buy at the entry value and claims are paid from what is free, both rounded against whoever acts. The first deposit is one to one and at least 1,000,000, and the supply never falls below that except to zero with nothing reserved. Limits, band and cap apply to the values actually locked, and an outcome always splits exactly `stake + reserve`. | `math.ak` 9–72; `market.ak` 229–233, 267, 316, 380–393 |
+| Authorisation | `Cancel` needs every owner. Above `auto_pay_max_bps` a request is paid only with its owner's signature. `Manage` needs the account's owner. A trading key moves the account's stablecoin only into a position of the owner that pays back to the same address and datum, and cannot lower the account's ADA. | `market.ak` 292, 580, 626; `account.ak` 30, 69–99, 119–133 |
+| Pause, other purposes | Only `Open` reads the pause. Every purpose but spending and minting fails on the three scripts. | `market.ak` 371; `validators/*.ak` |
+
+#### Notes below the bar
+
+Not vulnerabilities: what the validators leave to trust or to the service, and small things worth knowing.
+
+- **The Settings key can stop more than trades.** Every action but `Cancel` reads the Settings. A change applied there that does not decode as the parameters would stop settlements, refunds and withdrawals too. The pause cannot trap funds; the key that holds the Settings could.
+- **`min_lead_ms` is counted from the quote, not from the block.** The validator alone accepts an `Open` that lands at the instant of its expiry (`market.ak` 399–403). What keeps a late landing away is the service, which stops selling a round 90 seconds before its end. Asking for `expiry - latest >= min_lead_ms` would bind it on chain.
+- **`Settle` has no clock of its own.** That nothing settles early, and that a feed has one price at one time, rests on the oracle. Among the prices in the redeemer the first match counts.
+- **A price message names no instance.** The same oracle key on two deployments would sign prices valid on both. One key per deployment.
+- **An account guards its stablecoin and its ADA, nothing else.** Another token sitting in an account UTxO could leave with a trading-key trade. The app never puts one there.
+- **The ADA next to a position or a request goes to whoever closes it.** A payout is checked for its stablecoin only.
+- **A trading key can still lose the account's money by trading**, until it expires. That is what the delegation is.
 
 ## contracts-library (beta)
 
