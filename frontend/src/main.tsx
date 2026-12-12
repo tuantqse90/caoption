@@ -5,16 +5,18 @@ import "@fontsource/roboto/700.css";
 import "./styles.css";
 
 import { StrictMode } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 
 import { HttpClient } from "./api/http";
 import { SimService } from "./api/sim";
 import type { ApiClient } from "./api/types";
 import { App } from "./App";
 import { runDemo } from "./demo";
+import { setupOf } from "./lib/setup";
 import { browserStore } from "./lib/storage";
 import { StoreProvider } from "./store/react";
 import { Store } from "./store/store";
+import { SetupScreen } from "./ui/Setup";
 
 /**
  * The operator service when one answers, else the built-in simulation.
@@ -22,8 +24,12 @@ import { Store } from "./store/store";
  * In development the service is reached through the dev server's /v1 proxy
  * (same origin). A production build calls VITE_API_URL directly when it is
  * set, else its own origin.
+ *
+ * A service that answers but is still setting up its instance (a first run on
+ * a public network: its wallet waits for funds, then it deploys) is waited
+ * for, on a page that shows what it is waiting for.
  */
-async function pickClient(): Promise<ApiClient> {
+async function pickClient(root: Root): Promise<ApiClient> {
   const query = new URLSearchParams(window.location.search);
   const forced = import.meta.env.VITE_SIM === "1" || query.has("sim") || query.has("demo");
   if (!forced) {
@@ -32,6 +38,17 @@ async function pickClient(): Promise<ApiClient> {
     try {
       const health = await http.health();
       if (health.ok === true) return http;
+      const setup = setupOf(health);
+      if (setup !== null) {
+        await new Promise<void>((ready) => {
+          root.render(
+            <StrictMode>
+              <SetupScreen api={http} network={health.network} first={setup} onReady={ready} />
+            </StrictMode>,
+          );
+        });
+        return http;
+      }
     } catch {
       // No service: fall through to the simulation.
     }
@@ -42,10 +59,11 @@ async function pickClient(): Promise<ApiClient> {
 }
 
 async function main(): Promise<void> {
-  const api = await pickClient();
+  const root = createRoot(document.getElementById("root")!);
+  const api = await pickClient(root);
   const storage = browserStore();
   const store = new Store({ api, storage });
-  createRoot(document.getElementById("root")!).render(
+  root.render(
     <StrictMode>
       <StoreProvider value={store}>
         <App />

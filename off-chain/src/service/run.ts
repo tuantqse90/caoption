@@ -28,6 +28,7 @@ import { Bots, PERSONAS } from "./bots.js";
 import { NO_LIMITS, PUBLIC_LIMITS } from "./limits.js";
 import { type PayoutSchedule, scheduleFromEnv } from "./payout.js";
 import { type Duration, PRICE_HISTORY_SECONDS, Service } from "./service.js";
+import { createSetupApi, Setup } from "./setup.js";
 
 // Starting the operator service: connect, make sure an instance is deployed
 // (a devnet gets one on first start), then serve the API and keep the market.
@@ -190,11 +191,16 @@ const DEPLOY_LOVELACE = 150_000_000n;
 const FAUCET_URL = "https://docs.cardano.org/cardano-testnets/tools/faucet";
 
 /** On a public network: wait until the operator wallet can pay for a deployment. */
-async function waitForFunds(connection: Connection, log: (line: string) => void): Promise<void> {
+async function waitForFunds(
+  connection: Connection,
+  log: (line: string) => void,
+  onHeld: (lovelace: bigint) => void = () => {},
+): Promise<void> {
   const address = await connection.wallet.getChangeAddress();
   let told = 0;
   for (;;) {
     const held = await lovelaceAt(connection.provider, address).catch(() => 0n);
+    onHeld(held);
     if (held >= DEPLOY_LOVELACE) {
       if (told > 0) log(`${held / 1_000_000n} ADA arrived.`);
       return;
@@ -226,6 +232,27 @@ async function choosePriceSource(name: string, log: (line: string) => void): Pro
   if (name !== "devnet") throw new Error("The price source is unreachable. Set PRICE_SOURCE=sim to simulate.");
   log("Live prices are unreachable: using simulated prices.");
   return new SimSource(FEEDS);
+}
+
+/** The API's port: `API_PORT`, else 8787. */
+const apiPort = (): number => Number(process.env.API_PORT || 8787);
+
+/**
+ * Listen on the API's interface. This machine only, unless told otherwise:
+ * the faucet spends the operator's funds. A hosted service sets
+ * API_HOST=0.0.0.0. Returns the port taken and the address clients on this
+ * machine use: the IPv4 loopback by number, since `localhost` may resolve to
+ * ::1 first.
+ */
+async function listen(server: Server, port: number): Promise<{ url: string; port: number }> {
+  const host = (process.env.API_HOST ?? "").trim() || "127.0.0.1";
+  await new Promise<void>((done, fail) => {
+    server.once("error", fail);
+    server.listen(port, host, () => done());
+  });
+  const address = server.address();
+  const actual = typeof address === "object" && address !== null ? address.port : port;
+  return { url: `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${actual}`, port: actual };
 }
 
 /** Write (or with null values, blank) keys in the project's shared ../.env. */
@@ -315,6 +342,8 @@ export async function startService(
   connection: Connection,
   file: DeploymentFile,
   options: ServeOptions = {},
+  /** Runs when the API is ready to listen, right before it does: whatever held its port lets go here. */
+  beforeListen: () => Promise<void> = async () => {},
 ): Promise<Running> {
   const { env } = connection;
   const log = options.log ?? (() => {});
@@ -407,19 +436,8 @@ export async function startService(
   // TRUST_PROXY=1: the service sits behind a reverse proxy or a tunnel, and the
   // caller's address is the one the proxy reports.
   const server = createApi(service, log, { trustProxy: (process.env.TRUST_PROXY ?? "").trim() === "1" });
-  const port = options.port ?? Number(process.env.API_PORT || 8787);
-  // This machine only, unless told otherwise: the faucet spends the operator's
-  // funds. A hosted service sets API_HOST=0.0.0.0.
-  const host = (process.env.API_HOST ?? "").trim() || "127.0.0.1";
-  await new Promise<void>((done, fail) => {
-    server.once("error", fail);
-    server.listen(port, host, () => done());
-  });
-  const address = server.address();
-  const actual = typeof address === "object" && address !== null ? address.port : port;
-  // The address clients on this machine use: the IPv4 loopback by number,
-  // since `localhost` may resolve to ::1 first.
-  const url = `http://${host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host}:${actual}`;
+  await beforeListen();
+  const { url, port: actual } = await listen(server, options.port ?? apiPort());
   if (options.publish) publishEnv({ API_URL: url, API_PORT: String(actual) });
   log(`CAOPTION operator service on ${url} (${env.networkName}, prices: ${source.label})`);
   log(`  market  ${tick.scripts.market.address}`);
@@ -469,10 +487,42 @@ export async function serve(env: TickEnv, options: ServeOptions = {}): Promise<R
         ? "No instance on this devnet yet: deploying one (about a minute)."
         : `${why} Deploying an instance of the same validators under your keys (about 5 minutes).`,
     );
-    if (!devnet) await waitForFunds(connection, log);
-    const deployed = await deploy(connection, { liquidity: 50_000n * TUSD, log });
-    file = deployed.file;
-    if (!devnet) log(`Recorded in ${deployed.path}`);
+    // The API is minutes away. Until it is there a stand-in answers on its
+    // port and says what the service is waiting for (setup.ts), so the web
+    // app can open now and show the address to fund.
+    const setup = new Setup({
+      network: env.networkName,
+      address: await connection.wallet.getChangeAddress(),
+      needed: devnet ? 0n : DEPLOY_LOVELACE,
+      faucet: devnet ? null : FAUCET_URL,
+      phase: devnet ? "deploying" : "funding",
+    });
+    const standIn = createSetupApi(setup);
+    const at = await listen(standIn, options.port ?? apiPort());
+    if (options.publish) publishEnv({ API_URL: at.url, API_PORT: String(at.port) });
+    const letGo = async () => {
+      standIn.closeAllConnections();
+      await new Promise<void>((done) => standIn.close(() => done()));
+    };
+    try {
+      if (!devnet) await waitForFunds(connection, log, (held) => (setup.held = held));
+      setup.deploy();
+      const deployed = await deploy(connection, {
+        liquidity: 50_000n * TUSD,
+        log: (line) => {
+          setup.note(line);
+          log(line);
+        },
+      });
+      if (!devnet) log(`Recorded in ${deployed.path}`);
+      // The API takes the stand-in's place on the same port, the moment it is
+      // ready to listen.
+      return await startService(connection, deployed.file, { ...options, port: at.port }, letGo);
+    } catch (error) {
+      await letGo();
+      if (options.publish) publishEnv({ API_URL: "", API_PORT: "" });
+      throw error;
+    }
   }
   return startService(connection, file!, options);
 }

@@ -2844,3 +2844,198 @@ input::placeholder {
     flex: 1 1 auto;
   }
 }
+
+/* -------------------------------------------------------------- setup */
+/* In place of the app while the service sets up its instance (ui/Setup.tsx). */
+
+.setup {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+.setup-network {
+  color: var(--muted);
+  font-size: 14px;
+}
+.setup-main {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 18px;
+  width: 100%;
+  padding: 20px 20px 48px;
+}
+.setup-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: 100%;
+  max-width: 640px;
+  padding: 30px;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+}
+.setup-card h1 {
+  margin: 0;
+  font-size: clamp(26px, 4vw, 34px);
+  line-height: 1.12;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+}
+.setup-lead {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.5;
+  color: var(--soft);
+}
+.setup-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: setup;
+}
+.setup-steps > li {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 0 14px 46px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  counter-increment: setup;
+}
+.setup-steps > li::before {
+  content: counter(setup);
+  position: absolute;
+  left: 0;
+  top: 12px;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--line-2);
+  font-size: 14px;
+  font-weight: 500;
+}
+.setup-steps > li.now {
+  color: var(--text);
+}
+.setup-steps > li.now::before {
+  background: var(--green-deep);
+  box-shadow: none;
+  color: #ffffff;
+}
+.setup-steps b {
+  font-size: 16px;
+  font-weight: 500;
+}
+.setup-address {
+  padding: 12px 14px;
+  background: var(--bar);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-family: "Roboto Mono", ui-monospace, Menlo, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.setup-actions .btn {
+  text-decoration: none;
+}
+.setup-meter {
+  height: 6px;
+  border-radius: 3px;
+  background: var(--line);
+  overflow: hidden;
+}
+.setup-meter span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  background: var(--green);
+  transition: width 0.4s ease-out;
+}
+.setup-note {
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.setup-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 14px;
+  color: var(--muted);
+}
+.setup-log li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.setup-log svg {
+  flex: none;
+  margin-top: 3px;
+  color: var(--green);
+}
+.setup-current {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px;
+  background: var(--bar);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.setup-away {
+  margin: 0;
+  font-size: 14px;
+  color: var(--amber);
+}
+.setup-aside {
+  max-width: 640px;
+  margin: 0;
+  font-size: 14px;
+  color: var(--muted);
+  text-align: center;
+}
+.setup-aside a {
+  color: var(--soft);
+}
+@media (max-width: 640px) {
+  .setup-main {
+    padding: 8px 12px 32px;
+  }
+  .setup-card {
+    padding: 20px 16px;
+  }
+  .setup-steps > li {
+    padding-left: 40px;
+  }
+  .setup-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .setup-meter span {
+    transition: none;
+  }
+}

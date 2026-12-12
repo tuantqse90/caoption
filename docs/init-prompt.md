@@ -259,6 +259,16 @@ Errors: HTTP 4xx/5xx with `{ "error": { "code": string, "message": string } }`.
 
 ```
 GET  /v1/health            -> { ok: true, network, tip: { slot, time } }
+                           // Before an instance exists (a first run: the operator wallet
+                           // waits for funds, then the deployment takes minutes) the
+                           // service already answers here, and 503 SETTING_UP elsewhere:
+                           -> { ok: false, network, setup: {
+                                phase: "funding" | "deploying",
+                                address: string,            // the operator wallet
+                                needed: string, held: string, // lovelace
+                                faucet: string | null,      // null on a devnet
+                                log: string[],              // the steps the deployment has finished
+                                doing: string } }           // what the service is doing now
 
 GET  /v1/config            -> {
   network: "devnet" | "preprod" | "preview" | "mainnet",
@@ -443,7 +453,9 @@ service's `dev` and cleared by its `clean`.
 
 `off-chain/.env.local` (never committed): `MNEMONIC` (operator wallet),
 `ORACLE_KEY` (32 bytes hex), and one provider key: `BLOCKFROST_PROJECT_ID` or
-`DEMETER_API_KEY`. On a devnet all three are optional: keys are generated and
+`DEMETER_API_KEY`. The provider key may instead sit in a root `.env.local`
+(made from the root `.env.example`) or in the process environment; among the
+files the first value wins, and a blank `KEY=` is not a value. On a devnet all three are optional: keys are generated and
 funded from the devnet faucet, and the protocol is deployed on first start.
 
 Deployments are recorded in `off-chain/deployments/<network>.json` (public

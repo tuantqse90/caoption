@@ -27,9 +27,9 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, 13 parameters. |
 | **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
 | **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
-| **Tests** | 151 validator tests, 122 off-chain, 140 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
+| **Tests** | 151 validator tests, 134 off-chain, 152 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
 | **Specified** | [`spec/tick.md`](spec/tick.md): 15 transactions, 11 invariants, and the known limits. |
-| **Run it** | `just frontend` |
+| **Run it** | `just frontend`. On preprod with nothing to set up: `API_URL=https://caoption.nerfdev.com just frontend` |
 
 **On this page:** [Requirements](#hackathon-requirements) · [Deployed on preprod](#deployed-on-preprod) · [Quick start](#quick-start) · [What is new](#what-is-new-here) · [Architecture](#architecture) · [Security](#security) · [contracts-library](#contracts-library-beta) · [Proof on preprod](#proof-on-preprod) · [Tests](#tests) · [Credits](#credits-and-pre-existing-code) · [Status](#status)
 
@@ -40,7 +40,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | The first commit is the cardano-init scaffold | [`1840eb0`](https://github.com/tuantqse90/caoption/commit/1840eb0a596cb6ff22df99da0dd899a70d6c2222), 11 December 2026, 19:15 UTC. What remains of it is listed under [Credits](#credits-and-pre-existing-code). |
 | contracts-library is used | The protocol's 13 parameters and its pause switch are a Settings instance: read on chain as a reference input, changed off chain through `@contracts-library/meshjs`. See [contracts-library](#contracts-library-beta). |
 | Validators deployed on preprod, with addresses and policy IDs | [Deployed on preprod](#deployed-on-preprod) |
-| A frontend started by one documented command | [`just frontend`](#just-frontend), with [`off-chain/.env.example`](off-chain/.env.example) for your own preprod provider key |
+| A frontend started by one documented command | [`just frontend`](#just-frontend), with [`.env.example`](.env.example) for your own preprod provider key (Blockfrost or Demeter) |
 | `just build` and `just test` pass, devnet end-to-end included | [Tests](#tests) |
 | Tests of our own validators | 151 Aiken tests in [`on-chain/lib/tick/`](on-chain/lib/tick/) and [`on-chain/validators/tusd.ak`](on-chain/validators/tusd.ak) |
 | Pre-existing and open-source code identified | [Credits and pre-existing code](#credits-and-pre-existing-code) |
@@ -102,6 +102,14 @@ just frontend   # the web app, on http://localhost:5173
 just clean
 ```
 
+**Preprod in one line, with nothing to set up:**
+
+```bash
+API_URL=https://caoption.nerfdev.com just frontend
+```
+
+That runs this frontend against the hosted operator service: the instance deployed above, live prices, no key, no faucet and no wait. With a provider key of your own, `just frontend` runs the service too: see [below](#running-it-on-preprod).
+
 ### `just frontend`
 
 One command starts the web app and, when none is running, the operator service behind it. What it connects to depends on what it finds:
@@ -109,26 +117,28 @@ One command starts the web app and, when none is running, the operator service b
 | You have | What `just frontend` does |
 |----------|---------------------------|
 | A local devnet running (`just -f devnet/Justfile dev` in another terminal) | Deploys the protocol to the devnet on first start (about a minute), funds a vault, and serves the app against it. Nothing to configure. The faucet button gives you test ADA and tUSD. |
-| A preprod provider key in `off-chain/.env.local` | Serves the app against **preprod**, with live prices. See below. |
+| A preprod provider key in `.env.local` | Serves the app against **preprod**, with live prices. See below. |
 | Neither | Serves the app on a built-in **simulation** and says so on screen: prices, balances and trades are made up and nothing touches a chain. |
 
-To point the app at an operator service that is already running somewhere, give its URL: `API_URL=https://… just frontend`.
+To point the app at an operator service that is already running somewhere, give its URL: `API_URL=https://… just frontend`. The hosted one is `https://caoption.nerfdev.com`.
 
 ### Running it on preprod
 
 The browser never talks to the chain. The operator service does, and it is what needs the provider key:
 
 ```bash
-cp off-chain/.env.example off-chain/.env.local
+cp .env.example .env.local
 # put your preprod key in BLOCKFROST_PROJECT_ID (or DEMETER_API_KEY)
 just frontend
 ```
 
-The first run takes a few minutes and asks one thing of you:
+The key can also be given in the environment (`BLOCKFROST_PROJECT_ID=preprod… just frontend`), or kept in `off-chain/.env.local` with the service's other settings, all optional ([`off-chain/.env.example`](off-chain/.env.example)).
 
-1. It makes an operator wallet and an oracle key in `off-chain/.env.local` and prints the wallet's address.
-2. It waits until you have sent that address test ADA from the [preprod faucet](https://docs.cardano.org/cardano-testnets/tools/faucet) (it needs 150).
-3. It deploys an instance of the validators under your keys and gives its vault 50,000 tUSD (about 5 minutes), then opens the app. The instance is recorded in `off-chain/deployments/preprod.local.json`.
+The app opens at once. The first run asks one thing of you, and the app shows it:
+
+1. The service makes an operator wallet and an oracle key in `off-chain/.env.local`.
+2. The app shows that wallet's address, and how much has arrived, until you have sent it 150 test ADA from the [preprod faucet](https://docs.cardano.org/cardano-testnets/tools/faucet). The terminal prints the same.
+3. The service deploys an instance of the validators under your keys and gives its vault 50,000 tUSD (about 5 minutes; the page follows the steps), and the app carries on by itself. The instance is recorded in `off-chain/deployments/preprod.local.json`.
 
 Later runs start in seconds. In the app, "Wallet in this browser" plus the faucet button is the quickest way to trade. A CIP-30 wallet (Lace, Eternl, Vespr) set to preprod can be connected instead.
 
@@ -249,8 +259,8 @@ flowchart LR
   subgraph TEST["just test, in this order"]
     direction LR
     T0["on-chain build<br/>the blueprint"] --> T1["on-chain<br/>151 Aiken tests"]
-    T1 --> T2["off-chain<br/>122 unit tests"]
-    T2 --> T3["frontend<br/>140 unit tests"]
+    T1 --> T2["off-chain<br/>134 unit tests"]
+    T2 --> T3["frontend<br/>152 unit tests"]
     T3 --> T4["devnet<br/>a throwaway Yaci chain,<br/>2 end-to-end runs"]
   end
   BUILD ~~~ TEST
@@ -266,14 +276,14 @@ flowchart LR
   Q1 -- "yes" --> APP["The web app,<br/>against that service"]
   Q1 -- "no: start one<br/>just -f off-chain/Justfile dev" --> Q2{"INDEXER_URL set?<br/>a devnet is running"}
   Q2 -- "yes" --> DEV["Devnet: deploy on first start,<br/>fund a vault, serve"]
-  Q2 -- "no" --> Q3{"A provider key in<br/>off-chain/.env.local?"}
+  Q2 -- "no" --> Q3{"A preprod provider key<br/>in .env.local?"}
   Q3 -- "yes" --> PRE["Preprod: the recorded instance when<br/>the oracle key is its own,<br/>else a new instance"]
   Q3 -- "no" --> SIM["The web app on the<br/>built-in simulation.<br/>It says so on screen."]
   DEV --> APP
   PRE --> APP
 ```
 
-Each branch falls back to the next: no service, start one; no devnet, a public network; no provider key, the simulation. Nothing has to be configured by hand.
+Each branch falls back to the next: no service, start one; no devnet, a public network; no provider key, the simulation. Nothing has to be configured by hand. The app does not wait for a first deployment either: until its instance is on chain the service answers `GET /v1/health` with what it is waiting for (test ADA in its wallet, then the deployment), and the app opens on a page that shows it.
 
 ### On chain: one script, one place where rules run
 
@@ -702,7 +712,7 @@ One Node process ([`off-chain/`](off-chain/)). It holds the oracle key and a wal
 
 | Call | What it is for |
 |------|----------------|
-| `GET /v1/health`, `/v1/config` | Liveness; the network, addresses, parameters, feeds and durations. |
+| `GET /v1/health`, `/v1/config` | Liveness; the network, addresses, parameters, feeds and durations. While a first instance is being set up, `health` answers `ok: false` with what the service waits for, and every other route answers 503. |
 | `GET /v1/stream` | Server-sent events: prices, the owner's positions and balance, the vault, withdrawals paid, and everybody's trades as they happen. |
 | `GET /v1/prices`, `/v1/balance`, `/v1/positions`, `/v1/vault` | Reads. |
 | `POST /v1/faucet` | Test tUSD, and test ADA for fees. |
@@ -1009,8 +1019,8 @@ The pause switch, exercised on the same instance through the contracts-library S
 | Where | What | Run |
 |-------|------|-----|
 | `on-chain/` | 151 Aiken tests of our validators: 108 of the market, 23 of the trading account, 8 of the arithmetic, 7 of the oracle's proof, 5 of the stablecoin. Every action's happy path and the attacks on it, as listed under [Security](#attacks-and-the-tests-that-refuse-them). | `just test-on-chain` |
-| `off-chain/` | 122 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature. | `just test-off-chain` |
-| `frontend/` | 140 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client. | `just test-frontend` |
+| `off-chain/` | 134 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature, what the service answers while it sets up a first instance, and the order its environment files are read in. | `just test-off-chain` |
+| `frontend/` | 152 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client, and waiting for a service that is still setting up. | `just test-frontend` |
 | devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, the win rate stepping up with the stakes that landed and a trade refused because its page showed a rate the market no longer pays, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
@@ -1020,6 +1030,7 @@ The pause switch, exercised on the same instance through the contracts-library S
 ```
 caoption/
 ├── Justfile        build, test, clean, frontend
+├── .env.example    what you provide: a preprod provider key, copied to .env.local
 ├── on-chain/       Aiken: validators/ (thin wrappers), lib/tick/ (rules and tests)
 ├── off-chain/      MeshJS: src/protocol/ (library), src/service/ + src/oracle/ (operator service)
 ├── frontend/       Vite + React: the CAOPTION web app
@@ -1042,7 +1053,7 @@ The folders cardano-init generated (`on-chain/`, `off-chain/`, `devnet/`, `bluep
 
 `tick` in the code (`lib/tick/`, the `Tick` class) and in on-chain names (the `TICK-LP` token, the `TICK` prefix of an oracle message) is the project's working name. The deployed validators carry it, so it stays there.
 
-The active network is `CARDANO_NETWORK` in [`.env`](.env) (preprod). Connection details in that file are written by the component that provides them and are blank otherwise.
+The active network is `CARDANO_NETWORK` in [`.env`](.env) (preprod). Connection details in that file are written by the component that provides them and are blank otherwise. What you provide yourself, a provider key, goes in `.env.local`, made from [`.env.example`](.env.example) and never committed.
 
 ## Credits and pre-existing code
 
@@ -1060,7 +1071,7 @@ Working end to end on a local devnet and on preprod. On the instance above it wa
 
 The feed, the leaderboard and the house bots were watched on the hosted instance on 12 December: the bots funded themselves, opened trading accounts, traded and were settled by the keeper; a name was taken with the wallet kept in the browser; a person's trade arrived on another page's event stream as it was sent; and the keeper paid a withdrawal by itself while the bots were trading.
 
-The first-run path (a fresh copy of this repository holding nothing but a provider key, which deploys an instance of its own) was run end to end on preprod before the vault's withdrawal rules changed. Since then the same deployment code has launched the instance above; the fresh-copy run itself was not repeated.
+The first-run path (a fresh copy of this repository holding nothing but a provider key, which deploys an instance of its own) was run end to end on preprod before the vault's withdrawal rules changed. Since then the same deployment code has launched the instance above. On 12 December a fresh copy holding only a provider key was started again on preprod, as far as the wait for test ADA: it made its keys, and the app opened at once on the page that shows the address to fund. The deployment that follows was not repeated on preprod from that copy; on a local devnet it was followed from the same page, step by step, until the app took over.
 
 Not done or not verified:
 

@@ -2,7 +2,7 @@ import { ensureOperatorKeys, loadDeployment, loadEnv, signSubmitWait, waitUntil 
 import { hasBundledBlueprint, tusdScript } from "./protocol/scripts.js";
 import { ProtocolSettings } from "./protocol/settings.js";
 import { Tick } from "./protocol/tick.js";
-import { botsFromEnv, connect, deploy, fundOperatorOnDevnet, serve } from "./service/run.js";
+import { botsFromEnv, connect, deploy, fundOperatorOnDevnet, publishEnv, type Running, serve } from "./service/run.js";
 import { smoke } from "./smoke.js";
 
 // Commands of the off-chain component. They submit real transactions when the
@@ -145,12 +145,19 @@ async function serveCommand(): Promise<void> {
     log("The operator wallet and the oracle key are made for you on the first run.");
     return;
   }
-  const running = await serve(env.env, { log, publish: true, autoDeploy: true, bots: botsFromEnv() });
+  let running: Running | undefined;
   const stop = () => {
+    if (running === undefined) {
+      // Stopped while still setting up: all there is to take back is the
+      // address the stand-in published.
+      publishEnv({ API_URL: "", API_PORT: "" });
+      process.exit(0);
+    }
     void running.stop().finally(() => process.exit(0));
   };
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
+  running = await serve(env.env, { log, publish: true, autoDeploy: true, bots: botsFromEnv() });
 }
 
 async function main(): Promise<void> {
