@@ -350,6 +350,128 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     await submit(win.built);
     expect(await walletTusd()).toBe(held + stake + reserve);
 
+    // Closing without the vault. Three trades end together: one wins, one
+    // loses, one ties. The first two are decided on their own, in
+    // transactions that do not spend the vault, so nobody who keeps the vault
+    // busy can keep them from landing; the vault takes in what they left.
+    const round = Date.now();
+    const closing = round + 30_000;
+    const plan = [
+      { side: "higher", strike: PRICE, stake: 10n * TUSD, reserve: 8n * TUSD }, // wins at 1.00000001
+      { side: "lower", strike: PRICE, stake: 8n * TUSD, reserve: 6n * TUSD }, // loses
+      { side: "higher", strike: PRICE + 1n, stake: 10n * TUSD, reserve: 8n * TUSD }, // ties
+    ] as const;
+    const opening: BuiltTx[] = [];
+    let onVault: VaultView = await tick.fetchVault();
+    const freeBefore = onVault.liquid;
+    for (const trade of plan) {
+      const { built } = await tick.open({
+        payer: wallet,
+        after: opening,
+        source: { kind: "wallet", address, owner },
+        feed: "ETH/USD",
+        side: trade.side,
+        strike: trade.strike,
+        openedAt: round,
+        expiry: closing,
+        stake: trade.stake,
+        reserve: trade.reserve,
+        oracleKeyHash: oracle.keyHash,
+        until: round + 25_000,
+        vault: onVault,
+      });
+      await signWith(built, keySigner(oracle.secretKey));
+      onVault = tick.vaultView(built.outputs.find((o) => o.label === "vault")!);
+      opening.push(built);
+    }
+    for (const built of opening) await built.submit();
+    await waitForTx(provider, opening[2]!.txHash, address);
+    const three = await poll(
+      () => tick.fetchPositions(),
+      (positions) => positions.length === 3,
+    );
+    const placed = (index: number) =>
+      three.find(
+        (p) => p.position.side === plan[index]!.side && p.position.strike === plan[index]!.strike && p.position.stake === plan[index]!.stake,
+      )!;
+    await waitUntil(provider, closing);
+    const signed = signPrice(oracle.secretKey, "ETH/USD", closing, PRICE + 1n);
+    const spendsVault = (built: BuiltTx) =>
+      built.inputs.some((input) => (input.value[tick.scripts.market.vaultUnit] ?? 0n) > 0n);
+
+    // Only the oracle's price for that moment decides.
+    await expect(
+      tick.decide({
+        payer: wallet,
+        position: placed(0),
+        price: signPrice(generateKeyPair().secretKey, "ETH/USD", closing, PRICE + 1n),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      tick.decide({
+        payer: wallet,
+        position: placed(0),
+        price: signPrice(oracle.secretKey, "ETH/USD", closing - 1_000, PRICE + 1n),
+      }),
+    ).rejects.toThrow();
+
+    // The winner is paid in full, and the vault is not touched.
+    const vaultBefore = await tick.fetchVault();
+    const had = await walletTusd();
+    const first = await tick.decide({ payer: wallet, position: placed(0), price: signed });
+    expect(first.result.result).toBe("won");
+    expect(spendsVault(first.built)).toBe(false);
+    await submit(first.built);
+    expect(await walletTusd()).toBe(had + 18n * TUSD);
+    let decided = await poll(
+      () => tick.fetchDecided(),
+      (found) => found.length === 1,
+    );
+    expect(decided[0]).toMatchObject({ reserve: 8n * TUSD, held: 0n });
+    expect((await tick.fetchPositions()).length).toBe(2);
+    vault = await tick.fetchVault();
+    expect(vault.utxo.txHash).toBe(vaultBefore.utxo.txHash);
+    expect(vault.state.reserved).toBe(22n * TUSD);
+
+    // The vault takes it in, in a transaction that does nothing else: there
+    // is nothing to collect from a win, and its reserve is released.
+    const takeIn = await tick.settle({ payer: wallet, positions: [], decided, prices: [] });
+    expect(takeIn.results).toEqual([]);
+    await submit(takeIn.built);
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(freeBefore - 22n * TUSD);
+    expect(vault.state.reserved).toBe(14n * TUSD);
+
+    // The loser gets nothing: stake and reserve wait for the vault.
+    const second = await tick.decide({ payer: wallet, position: placed(1), price: signed });
+    expect(second.result.result).toBe("lost");
+    expect(spendsVault(second.built)).toBe(false);
+    await submit(second.built);
+    expect(await walletTusd()).toBe(had + 18n * TUSD);
+    decided = await poll(
+      () => tick.fetchDecided(),
+      (found) => found.length === 1,
+    );
+    expect(decided[0]).toMatchObject({ reserve: 6n * TUSD, held: 14n * TUSD });
+
+    // The tie is settled through the vault as usual, and the same
+    // transaction takes the loser's stake and reserve in.
+    const together = await tick.settle({
+      payer: wallet,
+      positions: [placed(2)],
+      decided,
+      prices: [signed],
+    });
+    expect(together.results.map((r) => r.result)).toEqual(["tie"]);
+    await submit(together.built);
+    expect(await walletTusd()).toBe(had + 28n * TUSD);
+    vault = await tick.fetchVault();
+    // Paid 8 to the winner, took 8 from the loser.
+    expect(vault.liquid).toBe(freeBefore);
+    expect(vault.state.reserved).toBe(0n);
+    expect(await tick.fetchDecided()).toEqual([]);
+    expect(await tick.fetchPositions()).toEqual([]);
+
     // The liquidity provider asks to leave. The shares wait in a request, and
     // nothing is paid before the notice is over.
     vault = await tick.fetchVault();

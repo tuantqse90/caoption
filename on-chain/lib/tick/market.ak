@@ -3,9 +3,15 @@
 //// tokens. One script plays all the roles, so none of them depends on another
 //// script's hash.
 ////
-//// The vault UTxO carries the state token and is the only place where rules
-//// are checked: a position or request input just requires the vault to be
-//// spent with it, and the vault action validates the whole transaction once.
+//// The vault UTxO carries the state token and is where rules are checked: a
+//// position or request input just requires the vault to be spent with it,
+//// and the vault action validates the whole transaction once.
+////
+//// One thing does not wait for the vault: a position whose expiry the oracle
+//// has priced can be decided on its own (`Decide`). The trader is paid at
+//// once, and the vault's part waits in a marked UTxO that a later `Settle`
+//// or `Refund` takes in. So nobody can keep a priced position from closing
+//// by keeping the vault busy.
 
 use aiken/collection/dict
 use aiken/collection/list
@@ -21,9 +27,9 @@ use protocol_settings
 use tick/math
 use tick/oracle
 use tick/types.{
-  Cancel, Close, Deposit, Follow, Init, MarketAction, MarketDatum, MintAction,
-  Open, Payout, Position, PositionState, Refund, Request, Settle, VaultState,
-  Withdraw, WithdrawalState,
+  Cancel, Close, Decide, DecidedState, Deposit, Follow, Init, MarketAction,
+  MarketDatum, MintAction, Open, Payout, Position, PositionState, Refund,
+  Request, Settle, SignedPrice, VaultState, Withdraw, WithdrawalState,
 }
 
 /// The state token of the vault.
@@ -138,10 +144,32 @@ pub fn spend(
   when datum is {
     Some(VaultState { shares, reserved }) ->
       vault(config, own_hash, own_input.output, shares, reserved, action, tx)
-    Some(PositionState { .. }) ->
-      // The vault is spent in this transaction and positions are being
-      // closed: `Settle` and `Refund` are the only vault actions that burn a
-      // position token, and they account for every position input.
+    Some(PositionState { position }) ->
+      when action is {
+        // The vault is spent in this transaction and positions are being
+        // closed: `Settle` and `Refund` are the only vault actions that burn
+        // a position token, and they account for every position input.
+        Close -> and {
+            has_vault(tx.inputs, own_hash)?,
+            (assets.quantity_of(tx.mint, own_hash, position_name) < 0)?,
+          }
+        // Or on its own, at the oracle's price for its expiry.
+        Decide { price, payout_out, rest_out } ->
+          decide(
+            config,
+            own_hash,
+            own_input.output,
+            position,
+            price,
+            payout_out,
+            rest_out,
+            tx,
+          )
+        _ -> False
+      }
+    Some(DecidedState { .. }) ->
+      // A decided position leaves only into the vault: `Settle` and `Refund`
+      // take in every one among the inputs and burn its token.
       and {
         (action == Close)?,
         has_vault(tx.inputs, own_hash)?,
@@ -157,6 +185,68 @@ pub fn spend(
         (assets.quantity_of(tx.mint, own_hash, request_name) < 0)?,
       }
     None -> False
+  }
+}
+
+/// Decide one position without the vault. The oracle's signed price for the
+/// position's feed at its expiry says what the trader gets; it is paid in
+/// full where the position says. What is left for the vault stays at the
+/// script next to the position token, under a datum that keeps the reserve to
+/// release, until a vault action takes it in.
+///
+/// The position is the only input of this script, so the vault is not in the
+/// transaction, no output can serve two positions, and nothing is minted or
+/// burnt: the token it holds is the one that ends in the output checked here.
+fn decide(
+  config: Config,
+  own_hash: PolicyId,
+  own_output: Output,
+  position: Position,
+  price: SignedPrice,
+  payout_out: Int,
+  rest_out: Int,
+  tx: Transaction,
+) -> Bool {
+  let params = protocol_settings.read(
+    tx,
+    config.settings_policy,
+    config.settings_token_name,
+  )
+  let (to_trader, to_vault) = math.outcome(
+    position.side,
+    position.strike,
+    price.price,
+    position.stake,
+    position.reserve,
+  )
+  expect Some(rest) = list.at(tx.outputs, rest_out)
+  expect InlineDatum(data) = rest.datum
+  expect datum: MarketDatum = data
+  let holds = assets.from_asset(own_hash, position_name, 1)
+    |> assets.add(config.stable_policy, config.stable_name, to_vault)
+  let alone = list.count(
+    tx.inputs,
+    fn(input) { input.output.address.payment_credential == Script(own_hash) },
+  ) == 1
+  and {
+    // A UTxO with a position datum and no position token is not a position.
+    (assets.quantity_of(own_output.value, own_hash, position_name) == 1)?,
+    alone?,
+    (assets.tokens(tx.mint, own_hash) == dict.empty)?,
+    // The oracle's price, for this feed, at this expiry.
+    oracle.verify(params.oracle, price)?,
+    (price.feed == position.feed)?,
+    (price.time == position.expiry)?,
+    // The trader's part.
+    or {
+      to_trader == 0,
+      pays_at(config, tx.outputs, payout_out, position.payout, to_trader),
+    }?,
+    // The vault's part: at this script, the marker and exactly what is owed.
+    (rest.address == own_output.address)?,
+    (rest.reference_script == None)?,
+    (datum == DecidedState { reserve: position.reserve })?,
+    (assets.without_lovelace(rest.value) == holds)?,
   }
 }
 
@@ -463,13 +553,16 @@ fn vault(
       )
     }
 
+    // Redeemers of a position or request input, never of the vault.
     Close -> False
+    Decide { .. } -> False
   }
 }
 
-/// Close every position input: `resolve` says what each pays the trader and
-/// the vault. The vault takes exactly its part, releases the reserves, and
-/// every position token is burnt.
+/// Close every position input: `resolve` says what each open one pays the
+/// trader and the vault, and a decided one gives the vault what it holds. The
+/// vault takes exactly its part, releases the reserves, and every position
+/// token is burnt.
 fn close(
   config: Config,
   own_hash: PolicyId,
@@ -508,7 +601,9 @@ fn close(
 
 /// Walk the inputs. Each position (an input at this script holding a position
 /// token) that pays its trader takes the next payout output, so no output
-/// serves two positions. Returns (to the vault, reserves released, positions).
+/// serves two positions. A position already decided has paid its trader: the
+/// vault takes what it holds. Returns (to the vault, reserves released,
+/// positions).
 fn close_positions(
   config: Config,
   own_hash: PolicyId,
@@ -523,20 +618,39 @@ fn close_positions(
       if assets.quantity_of(input.output.value, own_hash, position_name) == 1 {
         expect InlineDatum(data) = input.output.datum
         expect datum: MarketDatum = data
-        expect PositionState { position } = datum
-        let (to_trader, to_vault) = resolve(position)
         let (vault_total, released, count) = totals
-        let next = (
-          vault_total + to_vault,
-          released + position.reserve,
-          count + 1,
-        )
-        if to_trader > 0 {
-          expect [output, ..others] = payouts
-          expect pays(config, output, position.payout, to_trader)
-          close_positions(config, own_hash, rest, others, resolve, next)
-        } else {
-          close_positions(config, own_hash, rest, payouts, resolve, next)
+        when datum is {
+          PositionState { position } -> {
+            let (to_trader, to_vault) = resolve(position)
+            let next = (
+              vault_total + to_vault,
+              released + position.reserve,
+              count + 1,
+            )
+            if to_trader > 0 {
+              expect [output, ..others] = payouts
+              expect pays(config, output, position.payout, to_trader)
+              close_positions(config, own_hash, rest, others, resolve, next)
+            } else {
+              close_positions(config, own_hash, rest, payouts, resolve, next)
+            }
+          }
+          DecidedState { reserve } -> {
+            let held = assets.quantity_of(
+              input.output.value,
+              config.stable_policy,
+              config.stable_name,
+            )
+            close_positions(
+              config,
+              own_hash,
+              rest,
+              payouts,
+              resolve,
+              (vault_total + held, released + reserve, count + 1),
+            )
+          }
+          _ -> fail
         }
       } else {
         close_positions(config, own_hash, rest, payouts, resolve, totals)
@@ -629,6 +743,18 @@ fn cancel_requests(
         cancel_requests(own_hash, rest, signatories, count)
       }
   }
+}
+
+/// Does the output at `index` pay `amount` to `target`?
+fn pays_at(
+  config: Config,
+  outputs: List<Output>,
+  index: Int,
+  target: Payout,
+  amount: Int,
+) -> Bool {
+  expect Some(output) = list.at(outputs, index)
+  pays(config, output, target, amount)
 }
 
 fn pays(config: Config, output: Output, target: Payout, amount: Int) -> Bool {

@@ -308,6 +308,12 @@ export type ServeOptions = {
   bots?: BotsConfig;
   /** What a win pays, by volume. Left out: from the environment, else the default. */
   payout?: PayoutSchedule;
+  /**
+   * How long after its expiry a position still open is closed on its own,
+   * without the vault. 0 closes every position that way. Left out: 15 s on a
+   * devnet, 90 s on a public network.
+   */
+  directAfterMs?: number;
 };
 
 /** Start the service on a deployed instance: API, price feed and keeper. */
@@ -346,6 +352,13 @@ export async function startService(
     patient: !devnet,
     cacheMs: devnet ? 0 : 4_000,
     scanMs: devnet ? 15_000 : 60_000,
+    // A settlement lands in the block after the expiry, or the one after. One
+    // that has not, a few blocks on, is not waited for: the position is closed
+    // without the vault. A settlement known to have missed is not waited for
+    // at all.
+    directAfterMs: options.directAfterMs ?? (devnet ? 15_000 : 90_000),
+    takeInAfterMs: devnet ? 3_000 : 60_000,
+    lateAfterMs: devnet ? 30_000 : 180_000,
     faucet: {
       tusd: 1_000n * TUSD,
       ada: devnet ? [] : [10_000_000n, 5_000_000n],

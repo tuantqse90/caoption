@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { deserializeAddress, MeshWallet, YaciProvider } from "@meshsdk/core";
+import { deserializeAddress, MeshWallet, resolveTxHash, YaciProvider } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
-import { defaultParams, resolveNetwork, type TickEnv, topupOnDevnet } from "../node.js";
+import { defaultParams, resolveNetwork, signSubmitWait, type TickEnv, topupOnDevnet } from "../node.js";
 import { deployProtocol } from "../deploy.js";
 import { generateKeyPair, signTxHash, toChainPrice } from "../oracle/sign.js";
 import { FEEDS, SimSource } from "../oracle/source.js";
@@ -558,4 +558,181 @@ function brew(provider: YaciProvider): MeshWallet {
       if (logs.some((line) => line.includes("failed"))) console.log(logs.join("\n"));
     }
   }, 600_000);
+
+  // The vault is one UTxO, and a deposit of one tUSD spends it. Someone who
+  // has lost a trade can use that: get in ahead of the settlement, again and
+  // again, until the position can be refunded. Here a stranger's deposit takes
+  // the vault from under the keeper's settlement. The keeper has to see it on
+  // the chain, give the settlement up without waiting for its validity to run
+  // out, and close the position in a transaction that does not need the vault.
+  it("closes a position whose settlement someone else outran", async () => {
+    const raw = new YaciProvider(indexerUrl, adminUrl);
+    const network = await resolveNetwork(
+      { network: "preprod", provider: { kind: "yaci", url: indexerUrl, adminUrl } },
+      raw,
+    );
+    const operator = brew(raw);
+    await operator.init();
+    const operatorAddress = await operator.getChangeAddress();
+    await topupOnDevnet(raw, operatorAddress, "10");
+    for (let i = 0; i < 4; i++) await topupOnDevnet(raw, operatorAddress, "2000");
+    await until(
+      () => raw.fetchAddressUTxOs(operatorAddress),
+      (utxos) => utxos.length >= 5,
+    );
+    const oracleKey = generateKeyPair();
+    const deployment = await deployProtocol({
+      provider: raw,
+      network,
+      networkName: "devnet",
+      wallet: operator,
+      params: { ...defaultParams(oracleKey.publicKey, "devnet"), minLeadMs: 5_000 },
+    });
+    const tick = new Tick({ provider: raw, network, deployment });
+    await tick.loadReferenceScripts();
+    await seedVault({ tick, provider: raw, wallet: operator, amount: 20_000n * TUSD });
+    const vaultUnit = tick.scripts.market.vaultUnit;
+
+    // The stranger: a wallet of its own, with a few tUSD from the faucet.
+    const stranger = brew(raw);
+    await stranger.init();
+    const strangerAddress = await stranger.getChangeAddress();
+    await topupOnDevnet(raw, strangerAddress, "10");
+    await topupOnDevnet(raw, strangerAddress, "100");
+    await until(
+      () => raw.fetchAddressUTxOs(strangerAddress),
+      (utxos) => utxos.length >= 2,
+    );
+    await signSubmitWait(
+      raw,
+      await tick.faucet({ payer: stranger, to: strangerAddress, amount: 10n * TUSD }),
+      strangerAddress,
+    );
+
+    // The service submits through a provider the test can arm. Armed, it holds
+    // back the next transaction that spends the vault, as a mempool does with
+    // a transaction that lost the race for a block, and the stranger's deposit
+    // lands instead.
+    let armed = false;
+    const heldBack: string[] = [];
+    const provider = new Proxy(raw, {
+      get(target, property) {
+        if (property === "submitTx") {
+          return async (tx: string) => {
+            // A vault output: the script's hash, then the token's name.
+            if (!armed || !tx.includes(tick.scripts.market.hash) || !tx.includes("455641554c54")) {
+              return target.submitTx(tx);
+            }
+            armed = false;
+            const deposit = await tick.vaultDeposit({ payer: stranger, amount: 1n * TUSD });
+            await signSubmitWait(raw, deposit, strangerAddress);
+            const txHash = resolveTxHash(tx);
+            heldBack.push(txHash);
+            return txHash;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const env: TickEnv = {
+      network: "preprod",
+      networkName: "devnet",
+      networkId: 0,
+      provider: { kind: "yaci", url: indexerUrl, adminUrl },
+      mnemonic: [],
+      oracleKey: oracleKey.secretKey,
+    };
+    const logs: string[] = [];
+    const running = await startService({ env, provider, wallet: operator, network }, deployment, {
+      port: 0,
+      durations: [{ seconds: 20, cutoff: 8 }],
+      priceSource: new SimSource(FEEDS),
+      log: (line) => logs.push(line),
+    });
+    const ok = async (path: string, body?: unknown) => {
+      const response = await fetch(`${running.url}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: body === undefined ? undefined : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const json = await response.json();
+      if (response.status !== 200) throw new Error(`${path} → ${response.status} ${JSON.stringify(json)}`);
+      return json;
+    };
+
+    try {
+      const player = brew(raw);
+      await player.init();
+      const address = await player.getChangeAddress();
+      const owner = deserializeAddress(address).pubKeyHash;
+      const session = generateKeyPair();
+      const balance = () => ok(`/v1/balance?owner=${owner}&address=${address}`);
+      const positions = async () =>
+        (await ok(`/v1/positions?owner=${owner}`)) as { open: ApiPosition[]; closed: ApiPosition[] };
+      await ok("/v1/faucet", { address });
+      await until(balance, (b) => BigInt(b.wallet.lovelace) >= 30_000_000n);
+      const draft = await ok("/v1/tx/build", {
+        action: "account.fund",
+        params: {
+          amount: (100n * TUSD).toString(),
+          session: { keyHash: session.keyHash, expiry: Date.now() + 3_600_000 },
+        },
+        wallet: { changeAddress: address },
+      });
+      await ok("/v1/tx/submit", { id: draft.id, witnessSet: await player.signTx(draft.tx, true) });
+
+      // One trade, in a block before anything else happens.
+      const stake = 10n * TUSD;
+      const quoted = await ok("/v1/trade", { owner, feed: "ADA/USD", side: "higher", stake: stake.toString(), duration: 20 });
+      await ok("/v1/trade/sign", { id: quoted.id, ...signTxHash(session.secretKey, quoted.txHash) });
+      await until(positions, (list) => list.open.some((p) => p.state === "open"));
+      const vaultBefore = await tick.fetchVault();
+
+      // From here the keeper's next transaction on the vault is the settlement.
+      armed = true;
+      const closed = await until(positions, (list) => list.closed.length === 1, 120);
+      const position = closed.closed[0]!;
+
+      // The settlement was held back, the stranger's deposit landed, and the
+      // keeper saw it on the chain: it did not wait for the settlement's
+      // validity to run out.
+      expect(heldBack).toHaveLength(1);
+      expect(logs.some((line) => line.includes("Outrun") && line.includes(heldBack[0]!))).toBe(true);
+      expect(logs.some((line) => line.includes("No block in time"))).toBe(false);
+      expect(logs.some((line) => line.includes(`Closing position ${position.id} without the vault`))).toBe(true);
+      expect(position.closeTx).not.toBe(heldBack[0]);
+
+      // The position ended as the oracle's price says, in a transaction that
+      // spent no vault.
+      const strike = toChainPrice(position.strike);
+      const close = toChainPrice(position.closePrice!);
+      expect(position.state).toBe(close === strike ? "tie" : close > strike ? "won" : "lost");
+      const spent = (await raw.get(`txs/${position.closeTx}/utxos`)).inputs as { amount: { unit: string }[] }[];
+      expect(spent.length).toBeGreaterThan(0);
+      expect(spent.some((input) => input.amount.some((a) => a.unit === vaultUnit))).toBe(false);
+      const reserve = BigInt(position.payout) - stake;
+      const toTrader = position.state === "won" ? stake + reserve : position.state === "tie" ? stake : 0n;
+      await until(balance, (b) => b.account.tusd === (100n * TUSD - stake + toTrader).toString());
+
+      // The vault takes in what the position left: nothing stays set aside,
+      // and its books show the stranger's deposit and the trade's result.
+      const toVault = stake + reserve - toTrader;
+      const vault = await until(
+        () => tick.fetchVault(),
+        (v) => v.state.reserved === 0n,
+        60,
+      );
+      expect(vault.liquid).toBe(vaultBefore.liquid + 1n * TUSD + toVault);
+      expect(await tick.fetchDecided()).toEqual([]);
+      expect(logs.some((line) => line.includes("Taking in 1 position(s) closed without the vault"))).toBe(true);
+      expect((await ok("/v1/vault")).reserved).toBe("0");
+      expect((await ok("/v1/health")).settlement).toMatchObject({ due: 0, late: 0 });
+      expect(logs.some((line) => line.includes("ALERT"))).toBe(false);
+    } finally {
+      await running.stop();
+      if (logs.some((line) => line.includes("failed"))) console.log(logs.join("\n"));
+    }
+  }, 420_000);
 });

@@ -59,6 +59,10 @@ pub type MarketDatum {
   PositionState { position: Position }
   /// Shares waiting to be redeemed, marked by a request token.
   WithdrawalState { withdrawal: Withdrawal }
+  /// A position decided at the oracle's price without the vault, its trader
+  /// paid. It keeps the position token and holds the vault's part of the
+  /// outcome until a vault action takes it in and releases `reserve`.
+  DecidedState { reserve: Int }
 }
 
 /// A price the oracle signed for one feed at one time.
@@ -80,18 +84,24 @@ pub type MarketAction {
   Withdraw { vault_out: Int, payouts_from: Int }
   Open { vault_out: Int, position_out: Int }
   /// Close positions against signed expiry prices. Payouts are the outputs
-  /// from `payouts_from` on, one per paid position, in input order.
+  /// from `payouts_from` on, one per paid position, in input order. Positions
+  /// already decided are taken in along the way.
   Settle { vault_out: Int, payouts_from: Int, prices: List<SignedPrice> }
   /// Close positions the oracle never priced, once the refund delay passed.
   Refund { vault_out: Int, payouts_from: Int }
-  /// The redeemer of a position input or of a withdrawal request input: the
-  /// vault action decides.
+  /// The redeemer of a position input, decided or not, or of a withdrawal
+  /// request input: the vault action decides.
   Close
   /// Lock shares in a withdrawal request, payable after the delay.
   Request { vault_out: Int, request_out: Int }
   /// Take back the withdrawal requests among the inputs, each signed for by
   /// its owner.
   Cancel { vault_out: Int }
+  /// The redeemer of a position input closed on its own, without the vault:
+  /// the oracle's signed price at its expiry decides it. The trader is paid
+  /// at `payout_out`; the vault's part waits at `rest_out`, with the position
+  /// token, for the vault to take it in.
+  Decide { price: SignedPrice, payout_out: Int, rest_out: Int }
 }
 
 pub type MintAction {

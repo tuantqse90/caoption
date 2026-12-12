@@ -12,8 +12,8 @@ use contracts_library/settings/types.{SettingsDatum} as settings_types
 use protocol_settings.{ProtocolSettings}
 use tick/market.{Config}
 use tick/types.{
-  Account, Higher, Params, Payout, Position, PositionState, Side, SignedPrice,
-  VaultState, Withdrawal, WithdrawalState,
+  Account, DecidedState, Higher, Params, Payout, Position, PositionState, Side,
+  SignedPrice, VaultState, Withdrawal, WithdrawalState,
 }
 
 pub const market_hash: PolicyId =
@@ -213,6 +213,19 @@ pub fn position_output(position: Position) -> Output {
           position.stake + position.reserve,
         ),
     datum: InlineDatum(PositionState { position }),
+    reference_script: None,
+  }
+}
+
+/// A position of the default size after it was decided without the vault:
+/// the position token, and `left` of the stablecoin for the vault.
+pub fn decided_output(left: Int) -> Output {
+  Output {
+    address: market_address(),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(market_hash, market.position_name, 1)
+      |> assets.add(stable_policy, stable_name, left),
+    datum: InlineDatum(DecidedState { reserve }),
     reference_script: None,
   }
 }

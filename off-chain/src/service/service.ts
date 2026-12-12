@@ -23,7 +23,7 @@ import { Buckets, type Limits, NO_LIMITS, Window } from "./limits.js";
 import { addSample, dayOf, performanceOf, readSamples, type Sample, SAMPLE_EVERY_MS } from "./performance.js";
 import { fromChainPrice, keyHashOf, type KeyPair, toChainPrice } from "../oracle/sign.js";
 import type { Oracle } from "../oracle/source.js";
-import type { Params } from "../protocol/codec.js";
+import type { Params, SignedPrice } from "../protocol/codec.js";
 import {
   claimAmount,
   entryNav,
@@ -38,9 +38,11 @@ import {
 import { chainTime } from "../protocol/settings.js";
 import {
   type AccountView,
+  type DecidedView,
   outRefId,
   type PositionView,
   type RequestView,
+  type SettleResult,
   type Tick,
 } from "../protocol/tick.js";
 import { Chain } from "./chain.js";
@@ -107,6 +109,14 @@ type Tracked = ApiPosition & {
   confirmedAt?: number;
   /** What a submitted settlement will make of it. */
   outcome?: { state: PositionState; closePrice: number | null };
+  /** How many transactions closing it did not land. */
+  missed?: number;
+  /** Closing it on its own failed: until then it goes through the vault again. */
+  noDirectUntil?: number;
+  /** The oracle has a price for its expiry: it can be settled. */
+  priced?: boolean;
+  /** It was reported as late. */
+  alerted?: boolean;
 };
 
 export type Duration = { seconds: number; cutoff: number };
@@ -137,6 +147,15 @@ export type ServiceOptions = {
   cacheMs: number;
   /** How often the chain is scanned for positions the service did not open. */
   scanMs: number;
+  /**
+   * A position still open this long after its expiry is closed on its own,
+   * without the vault. So is one whose settlement did not land, at once.
+   */
+  directAfterMs: number;
+  /** How long a decided position waits for a settlement to take it in before one is made for it. */
+  takeInAfterMs: number;
+  /** A priced position still open this long after its expiry is reported. */
+  lateAfterMs: number;
   faucet: { tusd: bigint; ada: bigint[]; everyMs: number };
   /** What a win pays, by a market's volume. Left out: the default schedule. */
   payout?: PayoutSchedule;
@@ -219,6 +238,10 @@ export type Listener = {
 };
 
 const MAX_BATCH = 6;
+/** Positions closed without the vault in one round of the keeper, one transaction each. */
+const MAX_DIRECT = 4;
+/** After a close without the vault could not be built or sent, the vault is tried again for this long. */
+const RETRY_VAULT_MS = 30_000;
 /** Withdrawal requests paid in one transaction. */
 const MAX_PAYMENTS = 4;
 /** A request is paid in a transaction valid from this long after it is due. */
@@ -311,6 +334,12 @@ export class Service {
   private paramsAt = 0;
   private lastScan = 0;
   private batch = MAX_BATCH;
+  /** When each decided position waiting for the vault was first seen. */
+  private readonly decidedSeen = new Map<string, number>();
+  /** When a transaction that only takes decided positions in was last tried. */
+  private lastTakeIn = 0;
+  /** Whether there may be decided positions for the vault to take in. */
+  private lookForDecided = true;
   private walletAddress = "";
   private readonly log: (line: string) => void;
   /** The share price over time, oldest first. */
@@ -639,6 +668,9 @@ export class Service {
       ok: true,
       network: this.options.networkName,
       tip: { slot: Number(block?.slot), time: Number(block?.time) * 1000 },
+      // Priced positions waiting to be closed. `late` should be 0: more means
+      // settlements are not landing.
+      settlement: this.lateness(Date.now()),
     };
   }
 
@@ -1516,7 +1548,7 @@ export class Service {
   async keep(): Promise<void> {
     await this.locked(async () => {
       const now = Date.now();
-      const { confirmed, failed } = await this.chain.poll();
+      const { confirmed, failed, outrun } = await this.chain.poll();
       const owners = new Set<string | null>();
 
       for (const pending of confirmed) {
@@ -1556,8 +1588,11 @@ export class Service {
         this.watching.delete(pending.built.txHash);
         const waited = Math.round((now - pending.submittedAt) / 1000);
         this.log(
-          `No block in time for ${watch?.kind ?? "a"} transaction ${pending.built.txHash}` +
-            ` (${pending.delivered ? "waited" : "never accepted by a node,"} ${waited} s)`,
+          outrun.has(pending.built.txHash)
+            ? `Outrun: someone else spent the vault under ${watch?.kind ?? "a"} transaction` +
+                ` ${pending.built.txHash}, given up after ${waited} s`
+            : `No block in time for ${watch?.kind ?? "a"} transaction ${pending.built.txHash}` +
+                ` (${pending.delivered ? "waited" : "never accepted by a node,"} ${waited} s)`,
         );
         if (watch === undefined) continue;
         if (watch.kind === "open") {
@@ -1569,12 +1604,14 @@ export class Service {
             owners.add(position.owner);
           }
         } else if (watch.kind === "settle") {
-          // The settlement did not land: the positions are still open.
+          // The settlement did not land: the positions are still open, and
+          // from now on each is closed on its own, without the vault.
           for (const id of watch.positionIds) {
             const position = this.positions.get(id);
             if (position !== undefined && position.state === "settling") {
               position.state = "open";
               position.outcome = undefined;
+              position.missed = (position.missed ?? 0) + 1;
               this.changed(position);
             }
           }
@@ -1601,6 +1638,7 @@ export class Service {
         this.log(`Settlement failed: ${describe(error)}`);
         this.batch = 1;
       });
+      this.reportLate(now);
       await this.payDue(now).catch((error) => {
         this.log(`Paying withdrawals failed: ${describe(error)}`);
       });
@@ -1680,6 +1718,7 @@ export class Service {
   private async scan(): Promise<void> {
     const now = Date.now();
     this.lastScan = now;
+    this.lookForDecided = true;
     const onChain = await this.chain.positions();
     const ids = new Set(onChain.map((p) => outRefId(p.utxo)));
     const known = new Set(
@@ -1731,53 +1770,141 @@ export class Service {
     }
   }
 
-  /** Settle what has expired and is priced; refund what never will be. */
+  /**
+   * Settle what has expired and is priced; refund what never will be.
+   *
+   * A settlement goes through the vault, several positions at a time, and the
+   * vault is the one thing in it that anyone can get in the way of: a single
+   * UTxO, spent by a deposit of a few cents. So a position whose settlement
+   * did not land, or that is still open `directAfterMs` after its expiry, is
+   * closed on its own (`decide`): a transaction that spends the position and
+   * the operator's ADA, and nothing anybody else can touch. What such a
+   * position leaves for the vault is taken in by the next settlement, or by
+   * one made for it.
+   */
   private async closeDue(now: number): Promise<void> {
     const due = [...this.positions.values()]
       .filter((p) => p.state === "open" && p.view !== undefined && p.expiry <= now)
       .sort((a, b) => a.expiry - b.expiry);
-    if (due.length === 0) return;
 
+    type Due = { position: Tracked; view: PositionView };
     const { oracle, wallet } = this.options;
-    const priced: { position: Tracked; view: PositionView }[] = [];
-    const prices = new Map<string, NonNullable<Awaited<ReturnType<Oracle["signedAt"]>>>>();
-    const stale: { position: Tracked; view: PositionView }[] = [];
+    const prices = new Map<string, SignedPrice>();
+    const priceOf = (position: Tracked) => prices.get(`${position.feed}@${position.expiry}`)!;
+    const direct: Due[] = [];
+    const batch: Due[] = [];
+    const stale: Due[] = [];
     for (const position of due) {
       const view = position.view!;
       const key = `${position.feed}@${position.expiry}`;
       const signed = prices.get(key) ?? (await oracle.signedAt(position.feed, position.expiry));
       if (signed !== null) {
         prices.set(key, signed);
-        if (priced.length < this.batch) priced.push({ position, view });
+        position.priced = true;
+        const alone =
+          ((position.missed ?? 0) > 0 || now - position.expiry >= this.options.directAfterMs) &&
+          now >= (position.noDirectUntil ?? 0);
+        if (alone) {
+          if (direct.length < MAX_DIRECT) direct.push({ position, view });
+        } else if (batch.length < this.batch) {
+          batch.push({ position, view });
+        }
       } else if (now > position.expiry + this.params.refundDelayMs + 10_000) {
         if (stale.length < this.batch) stale.push({ position, view });
       }
     }
 
     const until = now + this.options.ttlMs;
-    if (priced.length > 0) {
-      const { built, results } = await this.tick.settle({
-        payer: this.walletAddress,
-        after: this.chain.after(),
-        until,
-        positions: priced.map((p) => p.view),
-        prices: [...prices.values()],
-        vault: await this.chain.vault(),
-        settings: await this.chain.settings(),
-      });
-      await built.sign({ signers: [wallet] });
-      await this.chain.submit(built, until);
-      const states: Record<Result, PositionState> = { won: "won", lost: "lost", tie: "tie" };
-      for (const { position, view } of priced) {
-        const result = results.find((r) => r.id === outRefId(view.utxo));
-        if (result === undefined) continue;
-        position.state = "settling";
-        position.outcome = { state: states[result.result], closePrice: fromChainPrice(result.price) };
-        this.changed(position);
+    const states: Record<Result, PositionState> = { won: "won", lost: "lost", tie: "tie" };
+    const settling = (position: Tracked, result: SettleResult) => {
+      position.state = "settling";
+      position.outcome = { state: states[result.result], closePrice: fromChainPrice(result.price) };
+      this.changed(position);
+    };
+
+    // Without the vault, one position per transaction.
+    for (const { position, view } of direct) {
+      try {
+        const { built, result } = await this.tick.decide({
+          payer: this.walletAddress,
+          after: this.chain.after(),
+          until,
+          position: view,
+          price: priceOf(position),
+          settings: await this.chain.settings(),
+        });
+        await built.sign({ signers: [wallet] });
+        await this.chain.submit(built, until);
+        settling(position, result);
+        this.watching.set(built.txHash, { kind: "settle", positionIds: [position.id] });
+        this.lookForDecided = true;
+        this.log(`Closing position ${position.id} without the vault in ${built.txHash}`);
+      } catch (error) {
+        // Neither path is given up for the other: the next rounds try the
+        // vault again, and a miss there brings it back here.
+        position.missed = 0;
+        position.noDirectUntil = now + RETRY_VAULT_MS;
+        this.log(`Closing position ${position.id} without the vault failed: ${describe(error)}`);
       }
-      this.watching.set(built.txHash, { kind: "settle", positionIds: priced.map((p) => p.position.id) });
-      this.batch = MAX_BATCH;
-      this.log(`Settling ${priced.length} position(s) in ${built.txHash}`);
+    }
+
+    // Through the vault: the batch, and with it what decided positions left.
+    const waiting = await this.decidedWaiting(now);
+    if (batch.length > 0) {
+      const take = waiting.all.slice(0, Math.max(0, this.batch - batch.length));
+      try {
+        const { built, results } = await this.tick.settle({
+          payer: this.walletAddress,
+          after: this.chain.after(),
+          until,
+          positions: batch.map((p) => p.view),
+          decided: take,
+          prices: [...new Set(batch.map((p) => priceOf(p.position)))],
+          vault: await this.chain.vault(),
+          settings: await this.chain.settings(),
+        });
+        await built.sign({ signers: [wallet] });
+        await this.chain.submit(built, until);
+        for (const { position, view } of batch) {
+          const result = results.find((r) => r.id === outRefId(view.utxo));
+          if (result !== undefined) settling(position, result);
+        }
+        this.watching.set(built.txHash, { kind: "settle", positionIds: batch.map((p) => p.position.id) });
+        this.batch = MAX_BATCH;
+        this.log(
+          `Settling ${batch.length} position(s) in ${built.txHash}` +
+            (take.length > 0 ? `, taking in ${take.length} closed without the vault` : ""),
+        );
+      } catch (error) {
+        // Not through the vault, then: each on its own, next round.
+        for (const { position } of batch) position.missed = (position.missed ?? 0) + 1;
+        throw error;
+      }
+      return;
+    }
+
+    if (waiting.old.length > 0 && now - this.lastTakeIn >= this.options.takeInAfterMs) {
+      this.lastTakeIn = now;
+      const take = waiting.old.slice(0, MAX_BATCH);
+      try {
+        const { built } = await this.tick.settle({
+          payer: this.walletAddress,
+          after: this.chain.after(),
+          until,
+          positions: [],
+          decided: take,
+          prices: [],
+          vault: await this.chain.vault(),
+          settings: await this.chain.settings(),
+        });
+        await built.sign({ signers: [wallet] });
+        await this.chain.submit(built, until);
+        this.watching.set(built.txHash, { kind: "other", owner: null });
+        this.log(`Taking in ${take.length} position(s) closed without the vault, in ${built.txHash}`);
+      } catch (error) {
+        // Nothing is owed to anyone: the vault takes it in a little later.
+        this.log(`Taking in closed positions failed: ${describe(error)}`);
+      }
       return;
     }
 
@@ -1803,6 +1930,65 @@ export class Service {
       }
       this.watching.set(built.txHash, { kind: "settle", positionIds: stale.map((p) => p.position.id) });
       this.log(`Refunding ${stale.length} position(s) in ${built.txHash}`);
+    }
+  }
+
+  /**
+   * What positions closed without the vault left for it: all of it, oldest
+   * first, and the part that has waited `takeInAfterMs` for a settlement to
+   * carry it in.
+   */
+  private async decidedWaiting(now: number): Promise<{ all: DecidedView[]; old: DecidedView[] }> {
+    // Looked for after the keeper has decided a position, and at every scan
+    // (anyone holding a signed price may have decided one); not otherwise.
+    if (!this.lookForDecided) return { all: [], old: [] };
+    const found = await this.chain.decided();
+    if (found.length === 0) this.lookForDecided = false;
+    const ids = new Set(found.map((d) => outRefId(d.utxo)));
+    for (const id of this.decidedSeen.keys()) if (!ids.has(id)) this.decidedSeen.delete(id);
+    for (const id of ids) if (!this.decidedSeen.has(id)) this.decidedSeen.set(id, now);
+    const seen = (d: DecidedView) => this.decidedSeen.get(outRefId(d.utxo)) ?? now;
+    const all = [...found].sort((a, b) => seen(a) - seen(b));
+    return { all, old: all.filter((d) => now - seen(d) >= this.options.takeInAfterMs) };
+  }
+
+  /**
+   * The positions that have a price and are not closed yet: how many, how
+   * many of them for longer than `lateAfterMs`, and how long the oldest has
+   * waited. A late position means settlements are not landing: with the
+   * unsigned refund hours away there is time to act, and this is the signal.
+   */
+  private lateness(now: number): { due: number; late: number; oldestMs: number } {
+    let due = 0;
+    let late = 0;
+    let oldestMs = 0;
+    for (const position of this.waitingForClose(now)) {
+      due += 1;
+      if (now - position.expiry > this.options.lateAfterMs) late += 1;
+      oldestMs = Math.max(oldestMs, now - position.expiry);
+    }
+    return { due, late, oldestMs };
+  }
+
+  private *waitingForClose(now: number): Generator<Tracked> {
+    for (const position of this.positions.values()) {
+      if (position.expiry > now) continue;
+      const open = position.state === "open" && position.priced === true;
+      const sent = position.state === "settling" && position.outcome?.state !== "refunded";
+      if (open || sent) yield position;
+    }
+  }
+
+  /** Say so, once for each, when a priced position has stayed open for minutes. */
+  private reportLate(now: number): void {
+    for (const position of this.waitingForClose(now)) {
+      if (position.alerted === true || now - position.expiry <= this.options.lateAfterMs) continue;
+      position.alerted = true;
+      this.log(
+        `ALERT: position ${position.id} has a price and is still open` +
+          ` ${Math.round((now - position.expiry) / 1000)} s after its expiry` +
+          ` (${position.missed ?? 0} closing transaction(s) did not land)`,
+      );
     }
   }
 }

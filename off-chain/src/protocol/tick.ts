@@ -25,6 +25,7 @@ import {
   ACCOUNT_TRADE,
   accountData,
   accountDatumCbor,
+  decidedDatum,
   decodeAccount,
   decodeMarketDatum,
   marketAction,
@@ -102,6 +103,11 @@ export type Chained = {
 
 export type VaultView = { utxo: Utxo; liquid: bigint; state: VaultState };
 export type PositionView = { utxo: Utxo; position: Position };
+/**
+ * A position decided without the vault, waiting for the vault to take it in:
+ * the reserve to release, and the tUSD it holds for the vault.
+ */
+export type DecidedView = { utxo: Utxo; reserve: bigint; held: bigint };
 export type RequestView = { utxo: Utxo; withdrawal: Withdrawal };
 
 /**
@@ -140,6 +146,8 @@ export type OpenInput = Omit<Chained, "until"> & {
 
 export type CloseInput = Chained & {
   positions: PositionView[];
+  /** Positions decided without the vault, to take in along the way. */
+  decided?: DecidedView[];
   vault?: VaultView;
   settings?: Utxo;
 };
@@ -252,6 +260,21 @@ export class Tick {
     }
   }
 
+  /** Read the UTxO a decided position left for the vault, or null when it is not one. */
+  decidedView(given: UtxoInput): DecidedView | null {
+    const utxo = toUtxo(given);
+    const datum = inlineDatum(utxo);
+    if (datum === undefined || quantity(utxo, this.scripts.market.positionUnit) !== 1n) return null;
+    try {
+      const decoded = decodeMarketDatum(datum, this.networkId);
+      return decoded.kind === "decided"
+        ? { utxo, reserve: decoded.reserve, held: quantity(utxo, this.scripts.tusd.unit) }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Read a withdrawal request UTxO, or null when it is not one. */
   requestView(given: UtxoInput): RequestView | null {
     const utxo = toUtxo(given);
@@ -281,6 +304,15 @@ export class Tick {
       this.scripts.market.positionUnit,
     );
     return utxos.map((u) => this.positionView(u)).filter((p): p is PositionView => p !== null);
+  }
+
+  /** Every decided position the vault has not taken in yet. */
+  async fetchDecided(): Promise<DecidedView[]> {
+    const utxos = await this.provider.fetchAddressUTxOs(
+      this.scripts.market.address,
+      this.scripts.market.positionUnit,
+    );
+    return utxos.map((u) => this.decidedView(u)).filter((d): d is DecidedView => d !== null);
   }
 
   /**
@@ -848,8 +880,69 @@ export class Tick {
   };
 
   /**
-   * Settle expired positions against oracle-signed prices at their expiry.
-   * Anyone can submit this. Returns how each position ended.
+   * Decide one expired position against the oracle's signed price at its
+   * expiry, WITHOUT the vault: the trader is paid in this transaction, and
+   * what is left for the vault stays at the market with the position token
+   * until a `settle` (or `refund`) takes it in. It spends nothing anyone else
+   * can spend, so nobody can keep it from landing by keeping the vault busy.
+   * Anyone can submit this. One position per transaction: the validator
+   * refuses a second input of the market.
+   */
+  decide = async (
+    input: Chained & { position: PositionView; price: SignedPrice; settings?: Utxo },
+  ): Promise<{ built: BuiltTx; result: SettleResult }> => {
+    const { utxo, position } = input.position;
+    const { price } = input;
+    if (price.feed !== position.feed || price.time !== position.expiry) {
+      throw new Error(`The price is not that of ${position.feed} at ${position.expiry}`);
+    }
+    const settings = input.settings ?? (await this.fetchSettings());
+    const result = resultAt(position.side, position.strike, price.price);
+    const paid = outcome(result, position.stake, position.reserve);
+
+    const rest: Record<string, bigint> = { [this.scripts.market.positionUnit]: 1n };
+    if (paid.toVault > 0n) rest[this.scripts.tusd.unit] = paid.toVault;
+    const parts = [
+      spend.plutus({
+        utxo,
+        script: this.marketScript(),
+        redeemer: {
+          data: (tx) =>
+            marketAction.decide(
+              price,
+              paid.toTrader > 0n ? tx.output("payout") : 0,
+              tx.output("rest"),
+            ),
+        },
+      }),
+      referenceInput({ utxo: settings }),
+      ...(paid.toTrader > 0n
+        ? [
+            output({
+              address: position.payout.address,
+              value: { [this.scripts.tusd.unit]: paid.toTrader },
+              datum: position.payout.datum === null ? undefined : cborDatum(position.payout.datum),
+              label: "payout",
+            }),
+          ]
+        : []),
+      output({
+        address: this.scripts.market.address,
+        value: rest,
+        datum: { type: "inline", data: decidedDatum(position.reserve) },
+        label: "rest",
+      }),
+      ...this.ttl(input),
+    ];
+    const built = await this.builder.build(parts, this.options(input));
+    return { built, result: { id: outRefId(utxo), result, price: price.price } };
+  };
+
+  /**
+   * Settle expired positions against oracle-signed prices at their expiry,
+   * and take in the positions already decided without the vault (`decided`;
+   * with no position to settle, this only takes those in). Anyone can submit
+   * this. Returns how each position ended.
    */
   settle = async (
     input: CloseInput & { prices: SignedPrice[] },
@@ -889,7 +982,10 @@ export class Tick {
     prices: () => SignedPrice[],
     from?: number,
   ): Promise<BuiltTx> {
-    if (input.positions.length === 0) throw new Error("No position to close");
+    const decided = input.decided ?? [];
+    if (input.positions.length === 0 && decided.length === 0) {
+      throw new Error("No position to close");
+    }
     const vault = input.vault ?? (await this.fetchVault());
     const settings = input.settings ?? (await this.fetchSettings());
     // The validator walks the inputs in ledger order and takes one payout
@@ -905,6 +1001,11 @@ export class Tick {
       toVault += paid.toVault;
       released += position.reserve;
       if (paid.toTrader > 0n) payouts.push({ ...position.payout, amount: paid.toTrader });
+    }
+    // A decided position has paid its trader: the vault takes what it holds.
+    for (const view of decided) {
+      toVault += view.held;
+      released += view.reserve;
     }
 
     const market = this.marketScript();
@@ -923,7 +1024,7 @@ export class Tick {
 
     const parts = [
       spend.plutus({ utxo: vault.utxo, script: market, redeemer: { data: action } }),
-      ...positions.map((view) =>
+      ...[...positions, ...decided].map((view) =>
         spend.plutus({
           utxo: view.utxo,
           script: market,
@@ -934,7 +1035,7 @@ export class Tick {
         script: market,
         policyId: this.scripts.market.hash,
         redeemer: { data: MINT_FOLLOW },
-        assets: { [NAMES.position]: -BigInt(positions.length) },
+        assets: { [NAMES.position]: -BigInt(positions.length + decided.length) },
       }),
       referenceInput({ utxo: settings }),
       this.vaultOutput(vault, vault.liquid + toVault, {

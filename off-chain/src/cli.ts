@@ -1,4 +1,5 @@
 import { ensureOperatorKeys, loadDeployment, loadEnv, signSubmitWait, waitUntil } from "./node.js";
+import type { Params } from "./protocol/codec.js";
 import { hasBundledBlueprint, tusdScript } from "./protocol/scripts.js";
 import { ProtocolSettings } from "./protocol/settings.js";
 import { Tick } from "./protocol/tick.js";
@@ -14,6 +15,7 @@ import { smoke } from "./smoke.js";
 //   npx tsx src/cli.ts keygen            make operator keys in .env.local
 //   npx tsx src/cli.ts deploy [tUSD]     launch an instance, seed its vault
 //   npx tsx src/cli.ts pause | unpause   propose + apply the pause switch
+//   npx tsx src/cli.ts set <name> <value>   propose + apply one numeric parameter
 //   npx tsx src/cli.ts serve             run the operator service
 //   npx tsx src/cli.ts smoke [url] [n] [wait]   play a session against a running service
 
@@ -97,28 +99,54 @@ async function deployCommand(liquidity: string | undefined): Promise<void> {
   for (const [name, value] of Object.entries(file.addresses ?? {})) log(`  ${name.padEnd(18)} ${value}`);
 }
 
-async function setPaused(paused: boolean): Promise<void> {
+/** The parameters `set` changes: the numeric ones. The oracle key is fixed at launch. */
+const NUMERIC = [
+  "payoutMinBps",
+  "payoutMaxBps",
+  "minStake",
+  "maxStake",
+  "maxExposureBps",
+  "minLeadMs",
+  "maxDurationMs",
+  "maxQuoteAgeMs",
+  "refundDelayMs",
+  "withdrawDelayMs",
+  "autoPayMaxBps",
+] as const satisfies readonly (keyof Params)[];
+
+/** Propose a change of one parameter in Settings, wait out the notice, apply it. */
+async function change<K extends keyof Params>(name: K, value: Params[K]): Promise<void> {
   const env = requireEnv();
   const file = loadDeployment(env.networkName);
   if (file === null) throw new Error("No deployment for this network. Run `just deploy` first.");
   const { provider, wallet, network } = await connect(env);
   const settings = new ProtocolSettings({ provider, wallet, network, deployment: file.settings });
   const state = await settings.read();
-  if (state.params.paused === paused && state.pending === null) {
-    log(`pause_protocol is already ${paused}.`);
+  if (state.params[name] === value && state.pending === null) {
+    log(`${name} is already ${value}.`);
     return;
   }
   const address = await wallet.getChangeAddress();
   let applyAfter = state.pending?.applyAfter;
-  if (state.pending === null || state.pending.params.paused !== paused) {
-    const proposal = await settings.propose({ ...state.params, paused });
-    log(`Proposed pause_protocol = ${paused} in ${await signSubmitWait(provider, proposal.built, address)}`);
+  if (state.pending === null || state.pending.params[name] !== value) {
+    const proposal = await settings.propose({ ...state.params, [name]: value });
+    log(`Proposed ${name} = ${value} in ${await signSubmitWait(provider, proposal.built, address)}`);
     applyAfter = proposal.applyAfter;
   }
   log(`Waiting until ${new Date(applyAfter!).toISOString()} to apply ...`);
   await waitUntil(provider, applyAfter!);
   log(`Applied in ${await signSubmitWait(provider, await settings.apply(), address)}`);
-  log(`pause_protocol = ${(await settings.read()).params.paused}`);
+  log(`${name} = ${(await settings.read()).params[name]}`);
+}
+
+async function setCommand(name: string | undefined, value: string | undefined): Promise<void> {
+  const key = NUMERIC.find((k) => k === name);
+  if (key === undefined || value === undefined || !/^[0-9]{1,18}$/.test(value)) {
+    console.error(`Usage: set <name> <whole number>, where <name> is one of: ${NUMERIC.join(", ")}`);
+    process.exit(1);
+  }
+  if (key === "minStake" || key === "maxStake") return change(key, BigInt(value));
+  return change(key, Number(value));
 }
 
 async function serveCommand(): Promise<void> {
@@ -164,9 +192,11 @@ async function main(): Promise<void> {
     case "deploy":
       return deployCommand(args[0]);
     case "pause":
-      return setPaused(true);
+      return change("paused", true);
     case "unpause":
-      return setPaused(false);
+      return change("paused", false);
+    case "set":
+      return setCommand(args[0], args[1]);
     case "serve":
       return serveCommand();
     case "smoke": {
@@ -179,7 +209,9 @@ async function main(): Promise<void> {
     }
     default:
       console.error(`Unknown command: ${command}`);
-      console.error("Commands: status | keygen | deploy [tUSD] | pause | unpause | serve | smoke [url] [trades] [wait]");
+      console.error(
+        "Commands: status | keygen | deploy [tUSD] | pause | unpause | set <name> <value> | serve | smoke [url] [trades] [wait]",
+      );
       process.exit(1);
   }
 }

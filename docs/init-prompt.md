@@ -143,7 +143,13 @@ with the state token, an exact tUSD amount and an exact mint):
 | `Refund` | After `expiry + refund_delay` with no price: each side gets its own back. Anyone may do it. |
 
 A position input, and likewise a request input, only checks that the vault is
-spent in the same transaction; the vault validates the whole batch once. Payout outputs are matched to
+spent in the same transaction; the vault validates the whole batch once. The
+exception, added after the security review, is the position redeemer `Decide`:
+one position closed at its oracle-signed price in a transaction without the
+vault. The trader is paid as `Settle` would pay, and the vault's part stays at
+the market under the `POS` token with a `DecidedState` datum until a `Settle`
+or a `Refund` takes it in. It exists so that nobody can hold up a result by
+spending the vault first (`spec/tick.md`, *`Decide`*). Payout outputs are matched to
 position inputs one to one, in order, so one output cannot satisfy two
 positions.
 
@@ -181,7 +187,8 @@ funds can always leave.
 - Shares are never minted above, or redeemed above, their NAV value.
 - `reserved` equals the sum of `reserve` over open positions.
 - Every position UTxO with a `POS` token was validated when it opened, and can
-  only be consumed by `Settle` or `Refund`.
+  only be consumed by `Settle`, `Refund` or `Decide`. What a `Decide` leaves
+  holds the `POS` too, and can only go into the vault.
 - A winning or refunded position always pays its `payout` target in full.
 - A session key cannot move funds anywhere except into positions that pay back
   to the same account.
@@ -201,7 +208,7 @@ funds can always leave.
 | `src/protocol/settings.ts` | Settings launch, propose, apply, decode. |
 | `src/oracle/` | `PriceSource` (Binance spot, simulated), price history, message signing. |
 | `src/service/chain.ts` | Pending overlay: spent and created outputs of unconfirmed transactions. |
-| `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle and refund in batches, pay the withdrawal requests that are due). |
+| `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle in batches, close without the vault what a batch missed, refund, pay the withdrawal requests that are due). |
 | `src/service/performance.ts` | The vault's record: share price samples, the yearly figure, the last day of trades. |
 | `src/service/social.ts` | Names and pictures, the feed of what everybody does, and the leaderboard (24 hours, 7 days, all time). |
 | `src/service/payout.ts` | What a win pays, by a market's volume: 90% while it is quiet, a point more for every fifth of `PAYOUT_FULL_VOLUME` staked on it in the last hour, 95% from there on. The service's quote, inside the band the validator holds. |
@@ -249,7 +256,9 @@ a trade that waits is still `sending`.
 | Settings key | Operator (admin) | Propose and apply parameter changes, after the apply delay. |
 
 The oracle is trusted for prices; nothing else is. If the oracle disappears,
-`Refund` returns every stake and reserve after the delay.
+`Refund` returns every stake and reserve after the delay. The refund asks for
+no signature, so the delay is also the time the oracle and the keeper have to
+close a priced position: hours, not minutes.
 
 ### 5.5 HTTP API (`API_URL`, default `http://127.0.0.1:8787`)
 

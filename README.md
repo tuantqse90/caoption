@@ -24,11 +24,11 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | | |
 |---|---|
 | **Live** | [caoption.nerfdev.com](https://caoption.nerfdev.com) on preprod. 24 transactions of the deployed instance are linked on this page: its deployment, a whole session, the pause switch. |
-| **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, 13 parameters. |
+| **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, one more that closes a position without the vault, 13 parameters. |
 | **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
 | **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
 | **Tests** | 151 validator tests, 122 off-chain, 140 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
-| **Specified** | [`spec/tick.md`](spec/tick.md): 15 transactions, 11 invariants, and the known limits. |
+| **Specified** | [`spec/tick.md`](spec/tick.md): 16 transactions, 12 invariants, and the known limits. |
 | **Run it** | `just frontend` |
 
 **On this page:** [Requirements](#hackathon-requirements) · [Deployed on preprod](#deployed-on-preprod) · [Quick start](#quick-start) · [What is new](#what-is-new-here) · [Architecture](#architecture) · [Security](#security) · [contracts-library](#contracts-library-beta) · [Proof on preprod](#proof-on-preprod) · [Tests](#tests) · [Credits](#credits-and-pre-existing-code) · [Status](#status)
@@ -153,7 +153,7 @@ Five things a fast options market needs and a UTxO chain does not give for free.
 
 **4. A vault that needs no price to let liquidity in or out.** Seconds before a round ends its result is all but known, so a liquidity provider could enter just before a gain or leave just before a loss. Deposits therefore buy at an *entry price* that counts every open trade as won by the vault, and withdrawals are paid an *exit price* that counts them as lost, after a notice longer than the longest trade. Neither can take part of a result from those who stay, and neither asks the oracle for anything. See [the vault](#the-vault-two-prices-and-notice).
 
-**5. Nobody is needed to get funds out.** A position holds the stake and the winnings from its first block, so a win can always be paid. Settlement is open to anyone holding the signed price. If the oracle goes silent, anyone can refund. The pause stops new trades and nothing else.
+**5. Nobody is needed to get funds out.** A position holds the stake and the winnings from its first block, so a win can always be paid. Settlement is open to anyone holding the signed price, and a position can be closed with it in a transaction of its own that does not spend the vault, so nobody can hold a result up by keeping the vault busy ([`Decide`](#decide-a-result-nobody-can-hold-up)). If the oracle goes silent, anyone can refund. The pause stops new trades and nothing else.
 
 ## Architecture
 
@@ -283,10 +283,10 @@ The `market` script plays every role of the market, so nothing depends on anothe
 |-------|------|
 | `VAULT` | State token. Minted once, with a seed UTxO. The UTxO that holds it is the vault: the free tUSD, and a datum of two numbers, `shares` and `reserved`. |
 | `TICK-LP` | A share of the vault. |
-| `POS` | Marks an open position: a UTxO holding the trader's stake and the vault's reserve (the winnings), with the trade in its datum. Burnt when it closes. |
+| `POS` | Marks an open position: a UTxO holding the trader's stake and the vault's reserve (the winnings), with the trade in its datum. Burnt when the vault closes it, or takes in what a position closed without the vault left behind. |
 | `WDR` | Marks a withdrawal request: a UTxO holding the shares that are leaving. Burnt when it is paid or cancelled. |
 
-Rules are checked in one place, the vault input. A position or a request input only requires that the vault is spent in the same transaction and that its own token is burnt; the vault's action then accounts for every such input at once. Four habits run through every action:
+Rules are checked in one place, the vault input. A position or a request input only requires that the vault is spent in the same transaction and that its own token is burnt; the vault's action then accounts for every such input at once. The one exception is `Decide`, below the table: a position closed at its signed price with no vault in the transaction. Four habits run through every action:
 
 - **The mint is fixed exactly.** Each action states the one mint it allows, so no share, position or request token moves without the vault accounting for it.
 - **Outputs are named by index.** The redeemer says which output continues the vault and where payouts start. Payouts are matched to inputs one to one, in input order, so one output can never satisfy two positions.
@@ -303,6 +303,11 @@ Rules are checked in one place, the vault input. A position or a request input o
 | `Settle` | Closes a batch at signed prices | Every price is signed by the oracle key and is the one for the position's feed at its expiry. Winner paid in full, the rest to the vault. |
 | `Refund` | Closes positions never priced | Only after `expiry + refund_delay_ms`. Stake to the trader, reserve to the vault. |
 
+| Position action | What it does | What the validator fixes |
+|-----------------|--------------|--------------------------|
+| `Close` | Rides with the vault | The vault is spent in the same transaction and the `POS` is burnt: `Settle` or `Refund` decides. |
+| `Decide` | Closes one position at its signed price, without the vault | The price is the oracle's, for that feed at that expiry. The trader is paid exactly what `Settle` would pay. The rest stays at the market with the `POS`, in a UTxO only the vault can take in. No other input of the market, no mint. |
+
 #### The data model
 
 ```mermaid
@@ -313,6 +318,7 @@ classDiagram
     VaultState
     PositionState
     WithdrawalState
+    DecidedState
   }
   class VaultState {
     <<holds VAULT>>
@@ -338,6 +344,10 @@ classDiagram
     shares Int
     claimable_at Int
   }
+  class Decided {
+    <<holds POS, after Decide>>
+    reserve Int
+  }
   class Payout {
     address Address
     datum Option~Data~
@@ -358,6 +368,7 @@ classDiagram
     Settle(vault_out, payouts_from, prices)
     Refund(vault_out, payouts_from)
     Close()
+    Decide(price, payout_out, rest_out)
   }
   class SignedPrice {
     feed ByteArray
@@ -391,9 +402,10 @@ classDiagram
   MarketDatum *-- VaultState
   MarketDatum *-- Position
   MarketDatum *-- Withdrawal
+  MarketDatum *-- Decided
   Position *-- Payout
   Withdrawal *-- Payout
-  MarketAction ..> SignedPrice : Settle carries
+  MarketAction ..> SignedPrice : Settle and Decide carry
   MarketAction ..> Params : reads
   Account ..> Position : Trade counts those that pay back
 ```
@@ -470,10 +482,37 @@ flowchart LR
 
 Three positions close in one transaction and the rules run once, in the vault. Walking the inputs in order, each position that pays its trader takes the next payout output, so A and C cannot be served by the same output; B lost and has no output at all. The vault receives exactly what the traders did not, releases the three reserves, and three `POS` are burnt. Nobody signs but whoever pays the fee: the authority is the oracle's signature on each price, checked against the key in the Settings. `Refund` has the same shape, without prices and with a validity range that starts after the delay. `Withdraw` pays requests the same way, one payout per request.
 
+#### Decide: a result nobody can hold up
+
+```mermaid
+flowchart LR
+  subgraph IN["Inputs"]
+    P0["Position<br/>redeemer: Decide,<br/>with the signed price"]
+    K0["Keeper's ADA"]
+  end
+  S0["Settings<br/>reference input:<br/>the oracle key"]
+  TX{{"Decide<br/>no vault among the inputs<br/>nothing minted, nothing burnt<br/>the price is the oracle's,<br/>for that feed at that expiry"}}
+  subgraph OUT["Outputs"]
+    PAY["Trader's payout<br/>only if the position pays"]
+    REST["At the market, with the POS:<br/>the vault's part<br/>datum: DecidedState, the reserve"]
+    K1["Keeper's change"]
+  end
+  VAULT["Vault"]
+  P0 --> TX
+  K0 --> TX
+  S0 -.-> TX
+  TX --> PAY
+  TX --> REST
+  TX --> K1
+  REST -. "later, with the vault:<br/>Settle or Refund takes it in,<br/>burns the POS,<br/>releases the reserve" .-> VAULT
+```
+
+`Settle` needs the vault, and the vault is one UTxO that a deposit of a few cents spends. Whoever gets such a transaction into a block first sends the settlement back to be built again, and a trader who has just lost has a reason to do that until the position can be refunded ([the finding of the security review](#security-review)). `Decide` takes the vault out of the question: it spends the position and the fee payer's ADA, nothing anybody else can spend, so only the chain itself can delay it. It checks the same price the same way, pays the trader exactly what `Settle` would, and leaves the vault's part at the market under the position token, in a UTxO whose only way out is into the vault. The vault's books still count that reserve until a `Settle` or a `Refund` takes it in, which any later one does along the way. One position per transaction: the validator refuses a second input of the market, so two positions can never share a payout.
+
 #### Every transaction
 
 <details>
-<summary>The fifteen transactions of the protocol: inputs, mint, outputs, signers</summary>
+<summary>The sixteen transactions of the protocol: inputs, mint, outputs, signers</summary>
 
 | Transaction | Inputs | Mint | Outputs | Signed by |
 |-------------|--------|------|---------|-----------|
@@ -489,8 +528,9 @@ Three positions close in one transaction and the rules run once, in the vault. W
 | Withdraw from account | account UTxOs (`Manage`) | none | tUSD to the trader, optionally a new account UTxO | owner |
 | Open from a wallet | vault (`Open`), trader's tUSD; Settings as reference | `POS` +1 (`Follow`) | vault, position | trader, oracle |
 | Open from an account | vault (`Open`), account UTxOs (`Trade`); Settings as reference | `POS` +1 (`Follow`) | vault, position, account change | trading key (or owner), oracle, fee payer |
-| Settle | vault (`Settle`), positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
-| Refund | vault (`Refund`), positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position | keeper |
+| Settle | vault (`Settle`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
+| Decide | one position (`Decide`); Settings as reference | none | the trader's payout when there is one, the vault's part with the position token and a `DecidedState` datum | keeper |
+| Refund | vault (`Refund`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position refunded | keeper |
 | Pause, unpause, change parameters | Settings | none | Settings (propose, then apply) | operator |
 
 </details>
@@ -559,7 +599,7 @@ flowchart LR
   V3 --> B1[("Next blocks<br/>the chain lands in order")]
 ```
 
-Every deposit, trade, settlement and withdrawal spends the one vault UTxO, so they are sequential by construction. The service turns that into a queue. It keeps the transactions it has submitted that are not in a block yet ([`chain.ts`](off-chain/src/service/chain.ts)), treats their outputs as spendable and their inputs as gone, and builds the next transaction on top: the vault output, the trader's account outputs and its own change. A pending transaction that passes the end of its validity without landing is dropped together with everything built on it, and the trades it carried are reported as not placed. On a public network a refused submit is not final: a node that has not yet seen the parent takes the child a moment later, so the service keeps offering it until its validity ends.
+Every deposit, trade, settlement and withdrawal spends the one vault UTxO, so they are sequential by construction. The service turns that into a queue. It keeps the transactions it has submitted that are not in a block yet ([`chain.ts`](off-chain/src/service/chain.ts)), treats their outputs as spendable and their inputs as gone, and builds the next transaction on top: the vault output, the trader's account outputs and its own change. A pending transaction that passes the end of its validity without landing is dropped together with everything built on it, and the trades it carried are reported as not placed. One that has been outrun is dropped sooner: when the vault on chain was made by a transaction that is not the service's, the service follows that transaction's inputs back, and if they lead to the vault output its own pending transaction stands on, that transaction can never land and is given up at once, not at the end of its validity. Nothing is given up on a guess: a provider that lags or does not answer proves nothing. On a public network a refused submit is not final: a node that has not yet seen the parent takes the child a moment later, so the service keeps offering it until its validity ends.
 
 ### A trade's life, on chain and on screen
 
@@ -570,7 +610,7 @@ stateDiagram-v2
   [*] --> Confirming: tap, drawn at once
   Confirming --> Open: Open is in a block
   Confirming --> NotPlaced: no block before its validity ran out
-  Open --> Settling: the keeper submits Settle or Refund
+  Open --> Settling: the keeper submits Settle, Decide or Refund
   Settling --> Open: that transaction did not land
   Settling --> Won: price on the trader's side
   Settling --> Lost: price on the other side
@@ -590,7 +630,7 @@ stateDiagram-v2
 | Tie | `stake` | `reserve` |
 | Refunded | `stake` | `reserve` |
 
-These are the states the app shows (the API calls them `sending`, `open`, `settling`, `won`, `lost`, `tie`, `refunded` and `failed`). *Confirming* and *Not placed* exist only off chain: the trade is drawn from the tap, and a transaction that gets no block before its validity runs out never happened, so the stake never left the account. *Settling* is the same wait at the other side, and falls back to *Open* if the closing transaction does not land. On the ledger a position has one way in, `Open`, and two ways out, `Settle` and `Refund`. There is no other, for anyone, the operator included.
+These are the states the app shows (the API calls them `sending`, `open`, `settling`, `won`, `lost`, `tie`, `refunded` and `failed`). *Confirming* and *Not placed* exist only off chain: the trade is drawn from the tap, and a transaction that gets no block before its validity runs out never happened, so the stake never left the account. *Settling* is the same wait at the other side, and falls back to *Open* if the closing transaction does not land; the next attempt then closes the position without the vault. On the ledger a position has one way in, `Open`, and three ways out: `Settle` and `Decide`, which give the same result at the oracle's price, and `Refund`. There is no other, for anyone, the operator included.
 
 ### The keeper
 
@@ -599,16 +639,21 @@ flowchart TD
   PASS(["Each pass of the keeper"]) --> EXP{"Open positions<br/>past their expiry?"}
   PASS --> DUE{"Withdrawal requests<br/>that are due?"}
   EXP -- "the oracle has the price<br/>of that instant" --> SETTLE["Settle<br/>up to 6 positions,<br/>signed prices in the redeemer"]
+  EXP -- "priced, and a settlement<br/>of it did not land,<br/>or 90 s have passed" --> DECIDE["Decide<br/>one position,<br/>no vault in the transaction"]
   EXP -- "no price, and the<br/>refund delay has passed" --> REFUND["Refund<br/>stakes back to traders,<br/>reserves back to the vault"]
+  DECIDE -. "what it left for the vault<br/>rides in with the next Settle" .-> SETTLE
   DUE -- "at most 1% of the<br/>vault is reserved" --> PAY["Withdraw<br/>up to 4 requests,<br/>oldest first"]
   DUE -- "more is reserved" --> HOLD["Wait for a quieter moment.<br/>Only the owner can take it now."]
   SETTLE --> SUBMIT["Submit on top of the overlay.<br/>The operator pays the fee."]
+  DECIDE --> SUBMIT
   REFUND --> SUBMIT
   PAY --> SUBMIT
-  SUBMIT -- "no block before its<br/>validity ran out" --> AGAIN(["Nothing moved: the next pass tries again"])
+  SUBMIT -- "no block before its validity ran out,<br/>or someone else spent the vault first" --> AGAIN(["Nothing moved: the next pass tries again"])
 ```
 
-The keeper is a loop in the operator service, and it holds no special right: `Settle`, `Refund` and `Withdraw` check prices, times and amounts, never who submits. Anyone holding a signed price can settle, and anyone can refund, or pay a due request while the vault is quiet. The keeper is there so that nobody has to: a win arrives in the trading account and a withdrawal in the wallet without another signature. A settlement that fails is retried one position at a time, so one position cannot hold up a batch, and a request the keeper has failed to pay three times is left to its owner.
+The keeper is a loop in the operator service, and it holds no special right: `Settle`, `Refund` and `Withdraw` check prices, times and amounts, never who submits. Anyone holding a signed price can settle, and anyone can refund, or pay a due request while the vault is quiet. The keeper is there so that nobody has to: a win arrives in the trading account and a withdrawal in the wallet without another signature. A request the keeper has failed to pay three times is left to its owner.
+
+A settlement is the one thing the keeper does that somebody gains by stopping, so it is not left to luck. The batch through the vault is the normal path: one transaction for up to six positions. A position whose settlement did not land, because someone spent the vault first, because a node refused it, or because its validity ran out, is not put in another batch. It is closed on its own with [`Decide`](#decide-a-result-nobody-can-hold-up), and so is any priced position still open 90 seconds after its expiry (15 on a devnet). What those leave for the vault goes in with the next settlement, or after a minute in a transaction made for it. A priced position still open three minutes after its expiry is written to the log as an alert, and `GET /v1/health` reports how many are waiting and how many are late (`settlement.late`, which should be 0). With `refund_delay_ms` at hours, that is a signal with time to act on.
 
 ### The vault: two prices and notice
 
@@ -692,8 +737,8 @@ One Node process ([`off-chain/`](off-chain/)). It holds the oracle key and a wal
 | [`protocol/codec.ts`](off-chain/src/protocol/codec.ts), [`math.ts`](off-chain/src/protocol/math.ts), [`scripts.ts`](off-chain/src/protocol/scripts.ts) | Datums and redeemers to and from Plutus data; the validator's arithmetic, mirrored; parameters applied to the blueprint. |
 | [`protocol/settings.ts`](off-chain/src/protocol/settings.ts) | The contracts-library Settings: launch, propose, apply, decode. |
 | [`oracle/`](off-chain/src/oracle/) | Price sources (Binance spot, or a seeded random walk), a per-second history so the price of any expiry in the last hours can be signed, and the signer. |
-| [`service/chain.ts`](off-chain/src/service/chain.ts) | The overlay of unconfirmed transactions. |
-| [`service/service.ts`](off-chain/src/service/service.ts) | Quotes, drafts and signatures; the faucet; the keeper, which settles and refunds in batches and pays the withdrawals that are due. |
+| [`service/chain.ts`](off-chain/src/service/chain.ts) | The overlay of unconfirmed transactions, and the check that gives one up when someone else has spent the vault under it. |
+| [`service/service.ts`](off-chain/src/service/service.ts) | Quotes, drafts and signatures; the faucet; the keeper, which settles in batches, closes without the vault what a batch missed, refunds, and pays the withdrawals that are due. |
 | [`service/performance.ts`](off-chain/src/service/performance.ts) | The vault's record: share price samples, the yearly figure, the last day of trades. |
 | [`service/social.ts`](off-chain/src/service/social.ts) | Names and pictures, the feed of what everybody does, the leaderboard. |
 | [`service/bots.ts`](off-chain/src/service/bots.ts) | The house bots: demo traders and a liquidity bot, off unless asked for. See [below](#players-the-feed-and-the-house-bots). |
@@ -812,7 +857,7 @@ A market nobody else seems to be on is a dull one, so what everybody does is on 
 |-----|---------|--------|-----------|
 | Wallet key | Trader | Everything with their own funds. | |
 | Trading key | Trader's browser (localStorage) | Open positions from the trader's account that pay back into it, until it expires. | Withdraw, pay anyone else, or spend the account's ADA. |
-| Oracle key | Operator service | Fix a trade's entry price by co-signing it, and decide it by signing the expiry price. | Move funds. A false price costs at most what is open: the exposure cap of the vault (25%) on one side, the open stakes on the other. |
+| Oracle key | Operator service | Fix a trade's entry price by co-signing it, and decide it by signing the expiry price. A position it does not price within `refund_delay_ms` is refunded. | Move funds. A false price, or a silence longer than the refund delay, costs at most what is open: the exposure cap of the vault (25%) on one side, the open stakes on the other. |
 | Operator wallet | Operator service | Pay fees for one-tap trades and settlements. | Touch user or vault funds: it holds none. |
 | Settings key | Operator | Change parameters, including the oracle key and the pause. | Take funds directly. |
 
@@ -836,7 +881,13 @@ Each row is an attack on the validators and the Aiken tests that fail it. The te
 | Pass a fake position to the account | Only outputs at the market script that hold one `POS` count, and only the owner's. | `a_position_without_the_market_token_does_not_count`, `a_position_token_elsewhere_does_not_count`, `position_must_be_the_owners` |
 | Make an account or the vault costly to spend, with tokens or a script | Their outputs hold the stablecoin and ADA only, and no reference script. | `trading_key_cannot_stuff_the_account`, `trading_key_cannot_attach_a_script`, `vault_holds_no_foreign_token` |
 | Mint shares, position or request tokens outside a vault action | Minting requires the vault among the inputs, and every vault action fixes the mint exactly. | `minting_follows_the_vault`, `deposit_mint_matches_the_datum`, `open_mints_one_position_token`, `request_mints_one_marker_and_nothing_else`, `a_deposit_cannot_burn_a_marker` |
-| Spend a position or a request on its own, or under another action | It needs the vault in the transaction and its own token burnt. | `position_cannot_be_spent_without_the_vault`, `position_cannot_ride_along_a_deposit`, `request_input_cannot_be_spent_without_the_vault`, `request_input_cannot_ride_along_a_deposit` |
+| Spend a position or a request on its own, or under another action | It needs the vault in the transaction and its own token burnt. The one way without the vault is `Decide`, in the rows below. | `position_cannot_be_spent_without_the_vault`, `position_cannot_ride_along_a_deposit`, `request_input_cannot_be_spent_without_the_vault`, `request_input_cannot_ride_along_a_deposit`, `vault_refuses_the_decide_redeemer`, `request_input_refuses_the_decide_redeemer` |
+| Keep a lost trade's settlement from landing, by spending the vault first, until it can be refunded | A position closes at its signed price without the vault: `Decide` spends nothing anyone else can spend. The result is the one `Settle` gives. | `decide_a_win_pays_the_trader`, `decide_a_loss_leaves_it_all_for_the_vault`, `decide_a_tie_returns_both_sides`, `decide_lower_wins_below_the_strike`, `decide_a_win_into_the_trading_account` |
+| Decide with a price the oracle did not sign for that position | The same proof as `Settle`: the oracle key of the Settings, the position's feed, the position's expiry. | `decide_refuses_a_forged_price`, `decide_needs_the_price_of_the_expiry`, `decide_needs_the_price_of_the_feed`, `decide_reads_the_settings`, `decide_checks_the_price_against_the_settings_key` |
+| Pay the trader less in a `Decide`, or keep part of what is the vault's | The payout is in full, at the position's payout address, with its datum. The rest of `stake + reserve`, to the unit, stays at the market under the position token. | `decide_must_pay_the_winner_in_full`, `decide_must_pay_the_right_address`, `decide_needs_the_payout_output`, `decide_account_payout_needs_the_account_datum`, `decide_cannot_keep_part_of_a_loss`, `decide_cannot_keep_the_reserve_of_a_tie` |
+| Send what a decided position leaves somewhere the vault cannot collect it, or mark it wrongly | It stays at the position's own address, with no staking part, no script and no other token, holding the position token and the datum that names the reserve to release. | `decide_leaves_the_vaults_part_at_the_script`, `decide_leaves_no_staking_part`, `decide_keeps_the_position_token`, `decide_keeps_the_reserve_to_release`, `decide_cannot_leave_an_open_position`, `decide_attaches_no_script`, `decide_holds_no_foreign_token` |
+| Serve two positions with one payout, or mix a `Decide` with a vault action | One input of the market per `Decide`, and nothing minted or burnt. | `decide_one_position_at_a_time`, `decide_does_not_ride_with_the_vault`, `decide_burns_nothing`, `a_position_datum_without_the_token_cannot_be_decided`, `a_trade_does_not_ride_with_a_decided_position` |
+| Take what a decided position left, pay it out twice, or refund it | Its only way out is into the vault, with its token burnt: the vault takes all it holds and releases exactly its reserve. It is never decided again and never refunded to the trader. | `settle_takes_in_a_decided_loss`, `settle_takes_in_a_decided_win`, `settle_takes_in_a_decided_tie`, `settle_closes_and_takes_in_together`, `take_in_gives_the_vault_all_of_it`, `take_in_releases_the_reserve`, `take_in_releases_no_more_than_the_reserve`, `take_in_burns_the_token`, `a_decided_position_is_never_refunded`, `refund_takes_in_a_decided_position_as_it_is`, `decided_input_cannot_be_spent_without_the_vault`, `decided_input_cannot_ride_along_a_deposit`, `a_decided_position_cannot_be_decided_again`, `decided_input_takes_only_the_close_redeemer` |
 | Pass a look-alike UTxO as the vault | A vault datum without the state token is not the vault, and the token is minted once, with the seed. | `a_vault_datum_without_the_state_token_is_not_the_vault`, `init_needs_the_seed`, `init_mints_nothing_else` |
 | Enter the vault just before a gain is booked | Deposits buy at the entry price. | `deposit_cannot_buy_at_the_share_price_while_positions_are_open`, `deposit_cannot_mint_above_the_entry_price` |
 | Leave the vault just before a loss is booked, or without notice | A request waits `withdraw_delay_ms` from the end of its validity. It is paid the exit price, never from what is reserved. | `request_cannot_be_due_sooner`, `request_counts_the_delay_from_the_end_of_its_validity`, `pay_not_before_it_is_due`, `pay_cannot_take_from_what_is_set_aside` |
@@ -847,23 +898,24 @@ Each row is an attack on the validators and the Aiken tests that fail it. The te
 | Trap funds with the pause | Only `Open` reads the flag. | `open_is_blocked_while_paused` |
 | The oracle goes silent | Anyone refunds after `refund_delay_ms`: stakes to traders, reserves to the vault. | `refund_after_the_delay`, `refund_not_before_the_delay`, `refund_returns_the_stake` |
 
-The off-chain tests mirror the validator's arithmetic and sign with the keys and vectors of the Aiken fixtures, so the two sides cannot drift apart unnoticed. The devnet runs then try refusals on a real ledger: a settlement at a forged price, a trade while paused, a refund before its delay, a withdrawal paid too early, and a request paid without its owner while a large trade is open. The service, for its part, refuses a trade signed by any key but the trading key.
+The off-chain tests mirror the validator's arithmetic and sign with the keys and vectors of the Aiken fixtures, so the two sides cannot drift apart unnoticed. The devnet runs then try refusals on a real ledger: a settlement and a `Decide` at a forged price, a trade while paused, a refund before its delay, a withdrawal paid too early, and a request paid without its owner while a large trade is open. One run replays the attack of the [security review](#security-review): a stranger's deposit takes the vault from under the keeper's settlement, and the position still closes at its price, in a transaction that spends no vault ([`service.integration.test.ts`](off-chain/src/service/service.integration.test.ts)). The service, for its part, refuses a trade signed by any key but the trading key.
 
 ### Invariants
 
-The specification states eleven, and the tests above are written against them ([`spec/tick.md`](spec/tick.md), *Invariants*):
+The specification states twelve, and the tests above are written against them ([`spec/tick.md`](spec/tick.md), *Invariants*):
 
 1. **One vault.** Exactly one `VAULT` token exists, always at the market address.
 2. **Positions are fully funded** from the moment they open: the vault can never owe more than is already locked.
-3. **Reserved is exact**: it equals the sum of the reserves of the open positions.
+3. **Reserved is exact**: it equals the sum of the reserves of the positions the vault has not closed or taken in.
 4. **Exposure is capped** when a position opens.
 5. **Entering and leaving never take from those who stay.**
 6. **Liquidity gives notice.**
 7. **A due withdrawal can always be paid.**
 8. **A request is its owner's.**
-9. **A position ends one of three ways**: at the oracle's price at its expiry, by refund after the delay, or not at all.
+9. **A position ends one of three ways**: at the oracle's price at its expiry (through the vault or without it, with the same result), by refund after the delay, or not at all.
 10. **A trading key cannot withdraw.**
 11. **A pause stops new risk only.**
+12. **Nobody can hold up a result.** A position with a signed price closes in a transaction that spends only that position and its submitter's own funds.
 
 ### Known limits
 
@@ -873,9 +925,9 @@ Stated in full in the spec; in short:
 - **The operator is trusted with the parameters**, the oracle key among them, and this instance applies a change with no delay.
 - **The gap between the entry and exit price grows with what is open.** At the exposure cap, leaving at once gives up to a quarter to those who stay. A provider can wait for a quieter moment.
 - **The quote is a free option for a moment.** Between the quote and the signature a trader can still walk away. The validator bounds it by `max_quote_age_ms`; the service holds a quote a few seconds for the trading key and about twenty for a wallet.
-- **One vault UTxO.** Everything is sequential. The service orders it; an independent builder has to retry.
+- **One vault UTxO.** Deposits, trades, settlements in a batch and withdrawals are sequential. The service orders them; an independent builder has to retry. Someone who spends the vault on purpose can hold up new trades and withdrawals for as long as they pay for it. No result depends on it: a position closes without the vault.
 - **tUSD is a faucet token.** The market is parameterised over its stablecoin.
-- **A settlement has to land within `refund_delay_ms`.** After that a position can be refunded whatever its price was. This is the open finding of the [security review](#security-review) below.
+- **A refund needs no signature, so it rests on time.** A position the oracle has priced has to be closed within `refund_delay_ms`; after that it can be refunded whatever its price was. Closing no longer needs the vault, so nobody else can run that clock down: what is assumed is that the oracle and one keeper are not both away for the whole delay. This is what is left of the finding of the [security review](#security-review) below.
 - **Not audited**, and neither is the contracts-library (pre-release). The review below is not an audit.
 
 ### Security review
@@ -884,7 +936,7 @@ On 12 December 2026 the validators were read line by line at commit [`c1b1c85`](
 
 In scope: [`on-chain/validators/`](on-chain/validators), [`on-chain/lib/tick/`](on-chain/lib/tick) and [`on-chain/lib/protocol_settings.ak`](on-chain/lib/protocol_settings.ak), read against [`spec/tick.md`](spec/tick.md). Off chain, only what a conclusion depended on: where the oracle key signs an `Open`, and how the keeper submits a settlement. The Settings validator of the contracts-library was not reviewed. Line numbers are those of that commit.
 
-**Result.** No way was found to take funds from the vault, a position, a withdrawal request or a trading account, to mint shares or markers without backing, to make one output count twice, or to act without the signature the spec asks for. One finding stands, of medium severity, and it is open.
+**Result.** No way was found to take funds from the vault, a position, a withdrawal request or a trading account, to mint shares or markers without backing, to make one output count twice, or to act without the signature the spec asks for. One finding stood, of medium severity. It has been fixed in the code since, as described under it.
 
 #### Finding: a lost trade can be refunded when its settlement does not land in time
 
@@ -892,21 +944,25 @@ In scope: [`on-chain/validators/`](on-chain/validators), [`on-chain/lib/tick/`](
 |---|---|
 | Severity | Medium on this instance, where the stablecoin is a faucet token. With a real one it would be high. |
 | Where | `Refund` in [`market.ak`, lines 442 to 464](https://github.com/tuantqse90/caoption/blob/c1b1c854a9dce9502a7c1f1fc1638ac3c01e08db/on-chain/lib/tick/market.ak#L442-L464) |
-| Status | Open. Not reproduced on a network: the validator's part is read from the code, the network's part is reasoning. |
+| Status | Fixed in the code on 12 December: see *How it was closed*. The instance under [Deployed on preprod](#deployed-on-preprod) still runs the validators as reviewed until it is redeployed. |
 
-`Refund` asks one thing of each position: that the transaction's validity starts at or after `expiry + refund_delay_ms`. It needs no signature, and it cannot tell a position the oracle never priced from one whose settlement has not landed yet. The spec presents the refund as the path for a silent oracle; the validator enforces only the delay.
+`Refund` asks one thing of each position: that the transaction's validity starts at or after `expiry + refund_delay_ms`. It needs no signature, and it cannot tell a position the oracle never priced from one whose settlement has not landed yet. The spec presented the refund as the path for a silent oracle; the validator enforces only the delay.
 
-Every close spends the one vault UTxO, and anyone can spend it: a `Deposit` of a couple of base units passes, and so does a `Request` followed by a `Cancel` of one's own shares. A node refuses a transaction that spends an output already spent by a transaction waiting in its mempool.
+At the commit reviewed, every close spent the one vault UTxO, and anyone can spend it: a `Deposit` of a couple of base units passes, and so does a `Request` followed by a `Cancel` of one's own shares. A node refuses a transaction that spends an output already spent by a transaction waiting in its mempool.
 
-So a trader whose position lost can keep a small vault transaction of their own ahead of the keeper's `Settle` until the delay has run, and then refund. A win is paid in full; a loss gives the stake back. The delay is 10 minutes on this instance. The keeper builds on the vault as the indexer last saw it, and offers a refused settlement again for the 5 minutes of its validity instead of rebuilding it ([`chain.ts`](off-chain/src/service/chain.ts)), so it gets about two attempts in those 10 minutes.
+So a trader whose position lost could keep a small vault transaction of their own ahead of the keeper's `Settle` until the delay had run, and then refund. A win is paid in full; a loss gives the stake back. The delay was 10 minutes. The keeper built on the vault as the indexer last saw it, and offered a refused settlement again for the 5 minutes of its validity instead of rebuilding it, so it got about two attempts in those 10 minutes.
 
-What can be taken is bounded by the exposure cap: the reserves of one round, up to 25% of the vault, or about half of that for certain by taking both sides. The cost is the fees of the vault transactions, estimated at tens of ADA. No attacker is needed either: if the operator service is down for the length of the delay, every losing trader has the same refund. The mirror case exists too: anyone can refund a position that won, and the vault keeps the reserve.
+What could be taken was bounded by the exposure cap: the reserves of one round, up to 25% of the vault, or about half of that for certain by taking both sides. The cost was the fees of the vault transactions, estimated at tens of ADA. No attacker was needed either: with the operator service down for the length of the delay, every losing trader had the same refund. The mirror case existed too: anyone could refund a position that won, and the vault kept the reserve. It was not reproduced on a network before the fix: the validator's part was read from the code, the network's part was reasoning.
 
-What would close it:
+**How it was closed.** Three changes, made together:
 
-- **Without a new deployment.** Raise `refund_delay_ms` in the Settings from minutes to hours. Have the keeper drop a settlement as soon as its vault input is spent and rebuild it at once on the newest vault output, unconfirmed ones included, and raise an alarm when a priced position stays open for minutes.
-- **With a new deployment.** Let a position be closed against the oracle's signed price without spending the vault, its part left in a marked UTxO that the next vault action takes in. A priced position can then never be refunded. Keep the unsigned refund behind a much longer delay. A minimum deposit alone would not do, because a `Request` and `Cancel` pair spends the vault as well.
-- State the assumption in [`spec/tick.md`](spec/tick.md), under invariant 9 and *Trust and known limits*, in the same change.
+- **On chain: a position closes at its signed price without the vault.** A new redeemer on the position, [`Decide`](#decide-a-result-nobody-can-hold-up), in a transaction that has no other input of the market: the same price proof as `Settle`, the same result, the trader paid in the same transaction. The vault's part stays at the market under the position token, with a datum of its own (`DecidedState`), and the only thing that can spend it is a `Settle` or a `Refund`, which takes all of it into the vault and releases the reserve. So the one transaction that has to land within the delay now spends nothing an attacker can spend ([`decide` and `close_positions` in `market.ak`](on-chain/lib/tick/market.ak)).
+- **Off chain: the keeper does not wait for a settlement that cannot land.** When the vault on chain was made by somebody else's transaction, the service follows that transaction's inputs back to the vault output its own settlement stands on; if they meet, the settlement is given up at once instead of being offered again until its validity ends ([`chain.ts`](off-chain/src/service/chain.ts)). Positions whose settlement missed, and any priced position still open 90 seconds after its expiry, are closed with `Decide`, one transaction each. A priced position still open after three minutes is logged as an alert and counted in `GET /v1/health` ([`service.ts`](off-chain/src/service/service.ts)).
+- **The parameter and the spec.** `refund_delay_ms` goes from 10 minutes to 6 hours on a public network (`just -f off-chain/Justfile set refundDelayMs <ms>` changes it on a running instance). The assumption the refund rests on is now written down: [`spec/tick.md`](spec/tick.md), invariants 9 and 12 and *Trust and known limits*.
+
+**What is left of it.** The refund still asks for no signature, so it is still a rule about time: a position the oracle priced must be closed within the delay. Nobody else can run that clock down any more, so what remains is an assumption about the operator's own side: the oracle and at least one keeper are not both away for six hours. If they are, the trades that expired in that time are refunded, lost ones included. Spending the vault on purpose still delays what needs the vault (new trades, deposits, withdrawals and the vault's own bookkeeping of decided positions) for as long as someone pays for it; it no longer changes any result.
+
+**How the fix was checked.** The new code was read against the spec the same way. It has 44 Aiken tests of its own, listed in the [attack table](#attacks-and-the-tests-that-refuse-them). A mutation check removed or weakened each check of `decide` and of the taking in, 16 in all, one at a time: every mutant fails at least one test. On a devnet, the protocol run decides a win and a loss without the vault, refuses a forged price, and has the vault take both in; and the service run replays the attack, a stranger's deposit landing ahead of the keeper's settlement, and requires that the keeper notices on the chain, does not wait for the settlement's validity to end, closes the position in a transaction with no vault input, and that the vault's books come out exact.
 
 #### Checked and found sound
 
@@ -922,6 +978,7 @@ What would close it:
 | Arithmetic | Deposits buy at the entry value and claims are paid from what is free, both rounded against whoever acts. The first deposit is one to one and at least 1,000,000, and the supply never falls below that except to zero with nothing reserved. Limits, band and cap apply to the values actually locked, and an outcome always splits exactly `stake + reserve`. | `math.ak` 9–72; `market.ak` 229–233, 267, 316, 380–393 |
 | Authorisation | `Cancel` needs every owner. Above `auto_pay_max_bps` a request is paid only with its owner's signature. `Manage` needs the account's owner. A trading key moves the account's stablecoin only into a position of the owner that pays back to the same address and datum, and cannot lower the account's ADA. | `market.ak` 292, 580, 626; `account.ak` 30, 69–99, 119–133 |
 | Pause, other purposes | Only `Open` reads the pause. Every purpose but spending and minting fails on the three scripts. | `market.ak` 371; `validators/*.ak` |
+| Closing without the vault (added with the fix) | A `Decide` runs only on an input that holds a position token under a position datum, alone among the market's inputs, with nothing minted or burnt. The price is verified like a `Settle`'s. The trader's output and the output that keeps the vault's part are checked for address, datum, script and exact value, and can never be the same output: a payout is never at the market. What it leaves is spent only with the vault and its token burnt, counts once, pays nobody, and releases the reserve its datum names, which the validator wrote. A `Trade` cannot ride with it: it needs a position output under a position datum, and a mint. | `decide`, `close_positions` and the spend branch for `DecidedState` in `market.ak`; `account.ak` |
 
 #### Notes below the bar
 
@@ -932,7 +989,8 @@ Not vulnerabilities: what the validators leave to trust or to the service, and s
 - **`Settle` has no clock of its own.** That nothing settles early, and that a feed has one price at one time, rests on the oracle. Among the prices in the redeemer the first match counts.
 - **A price message names no instance.** The same oracle key on two deployments would sign prices valid on both. One key per deployment.
 - **An account guards its stablecoin and its ADA, nothing else.** Another token sitting in an account UTxO could leave with a trading-key trade. The app never puts one there.
-- **The ADA next to a position or a request goes to whoever closes it.** A payout is checked for its stablecoin only.
+- **The ADA next to a position or a request goes to whoever closes it.** A payout is checked for its stablecoin only. The same holds for what a decided position leaves: whoever takes it in gets its ADA.
+- **A decided position stays in the vault's books until it is taken in.** Its reserve counts against the exposure cap and is left out of the exit price meanwhile. Anyone can take it in, and the keeper does within a minute.
 - **A trading key can still lose the account's money by trading**, until it expires. That is what the delegation is.
 
 ## contracts-library (beta)

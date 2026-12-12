@@ -1,23 +1,25 @@
-//// Tests of the market rules: the vault's seven actions, the position input,
-//// the withdrawal request input, and the mint policy. Each attack has its own
-//// failing transaction.
+//// Tests of the market rules: the vault's seven actions, the position input
+//// (closed with the vault, or decided on its own), the withdrawal request
+//// input, and the mint policy. Each attack has its own failing transaction.
 
 use aiken/collection/list
 use aiken/interval
+use cardano/address
 use cardano/assets
 use cardano/transaction.{InlineDatum, Input, Output, Transaction, placeholder}
 use tick/fixtures.{
-  account_address, config, expiry, higher, input, lands_by, market_address,
-  market_hash, opened_at, oracle_hash, owner, params, position, position_output,
-  price_above, price_below, price_equal, ref, request_output, reserve, settings,
-  stable_name, stable_output, stable_policy, stake, to_account, to_wallet,
-  tx_between, vault, wallet, withdrawal,
+  account_address, config, decided_output, expiry, higher, input, lands_by,
+  market_address, market_hash, opened_at, oracle_hash, owner, params, position,
+  position_output, price_above, price_below, price_equal, ref, request_output,
+  reserve, settings, stable_name, stable_output, stable_policy, stake,
+  to_account, to_wallet, tx_between, vault, wallet, withdrawal,
 }
 use tick/market.{position_name, request_name, share_name, vault_name}
 use tick/types.{
-  Cancel, Close, Deposit, Follow, Higher, Init, Lower, MarketAction, MarketDatum,
-  Open, Params, Payout, Position, PositionState, Refund, Request, Settle,
-  SignedPrice, VaultState, Withdraw, Withdrawal, WithdrawalState,
+  Cancel, Close, Decide, DecidedState, Deposit, Follow, Higher, Init, Lower,
+  MarketAction, MarketDatum, Open, Params, Payout, Position, PositionState,
+  Refund, Request, Settle, SignedPrice, VaultState, Withdraw, Withdrawal,
+  WithdrawalState,
 }
 
 fn minting(tx: Transaction, name: ByteArray, quantity: Int) -> Transaction {
@@ -1381,4 +1383,511 @@ test spend_needs_a_datum() {
     inputs: [input(0, vault(liquid, shares, 0))],
   }
   !market.spend(config(), None, Close, ref(0), tx)
+}
+
+// --------------------------------------------- decide, without the vault
+
+/// A position (reference 1) closed on its own: no vault among the inputs.
+fn decide_tx(opened: Position, outputs: List<Output>) -> Transaction {
+  Transaction {
+    ..placeholder,
+    inputs: [input(1, position_output(opened))],
+    reference_inputs: [settings(params())],
+    outputs,
+  }
+}
+
+/// The trader is paid at output 0 and the vault's part waits at output 1.
+fn paid_and_left(price: SignedPrice) -> MarketAction {
+  Decide { price, payout_out: 0, rest_out: 1 }
+}
+
+fn run_decide(opened: Position, action: MarketAction, tx: Transaction) -> Bool {
+  market.spend(
+    config(),
+    Some(PositionState { position: opened }),
+    action,
+    ref(1),
+    tx,
+  )
+}
+
+fn won_tx() -> Transaction {
+  decide_tx(
+    higher(),
+    [stable_output(wallet(owner), stake + reserve), decided_output(0)],
+  )
+}
+
+test decide_a_win_pays_the_trader() {
+  run_decide(higher(), paid_and_left(price_above), won_tx())
+}
+
+test decide_a_loss_leaves_it_all_for_the_vault() {
+  let tx = decide_tx(higher(), [decided_output(stake + reserve)])
+  run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_a_tie_returns_both_sides() {
+  let tx = decide_tx(
+    higher(),
+    [stable_output(wallet(owner), stake), decided_output(reserve)],
+  )
+  run_decide(higher(), paid_and_left(price_equal), tx)
+}
+
+test decide_lower_wins_below_the_strike() {
+  let lower = position(Lower, to_wallet())
+  let tx = decide_tx(
+    lower,
+    [stable_output(wallet(owner), stake + reserve), decided_output(0)],
+  )
+  run_decide(lower, paid_and_left(price_below), tx)
+}
+
+test decide_a_win_into_the_trading_account() {
+  let mine = position(Higher, to_account())
+  let paid = Output {
+    ..stable_output(account_address(), stake + reserve),
+    datum: InlineDatum(fixtures.account()),
+  }
+  let tx = decide_tx(mine, [paid, decided_output(0)])
+  run_decide(mine, paid_and_left(price_above), tx)
+}
+
+test decide_account_payout_needs_the_account_datum() {
+  let mine = position(Higher, to_account())
+  let tx = decide_tx(
+    mine,
+    [stable_output(account_address(), stake + reserve), decided_output(0)],
+  )
+  !run_decide(mine, paid_and_left(price_above), tx)
+}
+
+test decide_refuses_a_forged_price() {
+  // The losing price with its number changed: the signature no longer fits.
+  let forged = SignedPrice { ..price_below, price: 45_300_000 }
+  !run_decide(higher(), paid_and_left(forged), won_tx())
+}
+
+test decide_needs_the_price_of_the_expiry() {
+  // The price is the oracle's, but of another moment than the expiry.
+  let other = Position { ..higher(), expiry: expiry + 60_000 }
+  let tx = decide_tx(
+    other,
+    [stable_output(wallet(owner), stake + reserve), decided_output(0)],
+  )
+  !run_decide(other, paid_and_left(price_above), tx)
+}
+
+test decide_needs_the_price_of_the_feed() {
+  let other = Position { ..higher(), feed: "BTC/USD" }
+  let tx = decide_tx(
+    other,
+    [stable_output(wallet(owner), stake + reserve), decided_output(0)],
+  )
+  !run_decide(other, paid_and_left(price_above), tx)
+}
+
+test decide_reads_the_settings() fail {
+  let tx = Transaction { ..won_tx(), reference_inputs: [] }
+  run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_checks_the_price_against_the_settings_key() {
+  // The Settings name another oracle key: the same price proves nothing.
+  let other = Params {
+    ..params(),
+    oracle: #"0000000000000000000000000000000000000000000000000000000000000001",
+  }
+  let tx = Transaction { ..won_tx(), reference_inputs: [settings(other)] }
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_must_pay_the_winner_in_full() {
+  let tx = decide_tx(
+    higher(),
+    [stable_output(wallet(owner), stake + reserve - 1), decided_output(0)],
+  )
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_must_pay_the_right_address() {
+  let tx = decide_tx(
+    higher(),
+    [
+      stable_output(wallet(fixtures.stranger), stake + reserve),
+      decided_output(0),
+    ],
+  )
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_needs_the_payout_output() fail {
+  // The winner's payout is said to be at an output that does not exist.
+  let tx = decide_tx(higher(), [decided_output(0)])
+  run_decide(
+    higher(),
+    Decide { price: price_above, payout_out: 5, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_cannot_keep_part_of_a_loss() {
+  // Whoever closes the position keeps 1 unit of the losing stake.
+  let tx = decide_tx(higher(), [decided_output(stake + reserve - 1)])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_cannot_keep_the_reserve_of_a_tie() {
+  let tx = decide_tx(
+    higher(),
+    [stable_output(wallet(owner), stake), decided_output(reserve - 1)],
+  )
+  !run_decide(higher(), paid_and_left(price_equal), tx)
+}
+
+test decide_leaves_the_vaults_part_at_the_script() {
+  let elsewhere = Output {
+    ..decided_output(stake + reserve),
+    address: wallet(fixtures.stranger),
+  }
+  let tx = decide_tx(higher(), [elsewhere])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_leaves_no_staking_part() {
+  // The same script with a staking key of the closer's is another address.
+  let staked = Output {
+    ..decided_output(stake + reserve),
+    address: market_address()
+      |> address.with_delegation_key(fixtures.stranger),
+  }
+  let tx = decide_tx(higher(), [staked])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_keeps_the_position_token() {
+  // The vault's part without the token: nothing would mark it as genuine.
+  let bare = Output {
+    ..decided_output(0),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(stable_policy, stable_name, stake + reserve),
+  }
+  let tx = decide_tx(higher(), [bare])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_keeps_the_reserve_to_release() {
+  let wrong = Output {
+    ..decided_output(stake + reserve),
+    datum: InlineDatum(DecidedState { reserve: reserve - 1 }),
+  }
+  let tx = decide_tx(higher(), [wrong])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_cannot_leave_an_open_position() {
+  // What is left carries a position datum again: it could be closed twice.
+  let again = Output {
+    ..decided_output(stake + reserve),
+    datum: InlineDatum(PositionState { position: higher() }),
+  }
+  let tx = decide_tx(higher(), [again])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_attaches_no_script() {
+  let heavy = Output {
+    ..decided_output(stake + reserve),
+    reference_script: Some(market_hash),
+  }
+  let tx = decide_tx(higher(), [heavy])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_holds_no_foreign_token() {
+  let stuffed = Output {
+    ..decided_output(stake + reserve),
+    value: decided_output(stake + reserve).value
+      |> assets.add(stable_policy, "junk", 1),
+  }
+  let tx = decide_tx(higher(), [stuffed])
+  !run_decide(
+    higher(),
+    Decide { price: price_below, payout_out: 0, rest_out: 0 },
+    tx,
+  )
+}
+
+test decide_one_position_at_a_time() {
+  // Two winners of 18 each and one payout of 18: each input would count it.
+  let tx = Transaction {
+    ..won_tx(),
+    inputs: [
+      input(1, position_output(higher())),
+      input(2, position_output(higher())),
+    ],
+  }
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_does_not_ride_with_the_vault() {
+  let tx = Transaction {
+    ..won_tx(),
+    inputs: [input(0, opened_vault()), input(1, position_output(higher()))],
+  }
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test decide_burns_nothing() {
+  let tx = won_tx() |> minting(position_name, -1)
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test a_position_datum_without_the_token_cannot_be_decided() {
+  let fake = Output {
+    ..position_output(higher()),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(stable_policy, stable_name, stake + reserve),
+  }
+  let tx = Transaction { ..won_tx(), inputs: [input(1, fake)] }
+  !run_decide(higher(), paid_and_left(price_above), tx)
+}
+
+test vault_refuses_the_decide_redeemer() {
+  let tx = settle_tx(
+    opened_vault(),
+    [higher()],
+    [vault(liquid + stake, shares, 0)],
+  )
+  !run_vault(opened_vault(), paid_and_left(price_below), tx)
+}
+
+test request_input_refuses_the_decide_redeemer() {
+  !run_request_input(paid_and_left(price_above), honest_pay_tx())
+}
+
+// ------------------------------------------- taking in a decided position
+
+/// The vault (reference 0) with decided positions among the inputs.
+fn take_in_tx(
+  before: Output,
+  decided: List<Output>,
+  outputs: List<Output>,
+) -> Transaction {
+  let decided_inputs = list.indexed_map(
+    decided,
+    fn(index, output) { input(index + 1, output) },
+  )
+  Transaction {
+    ..placeholder,
+    inputs: [input(0, before), ..decided_inputs],
+    reference_inputs: [settings(params())],
+    outputs,
+  }
+    |> minting(position_name, -list.length(decided))
+}
+
+fn run_decided_input(action: MarketAction, tx: Transaction) -> Bool {
+  market.spend(config(), Some(DecidedState { reserve }), action, ref(1), tx)
+}
+
+test settle_takes_in_a_decided_loss() {
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(stake + reserve)],
+    [vault(liquid + stake, shares, 0)],
+  )
+  run_vault(before, settle([]), tx) && run_decided_input(Close, tx)
+}
+
+test settle_takes_in_a_decided_win() {
+  // The trader was paid everything: the vault only releases the reserve.
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(0)],
+    [vault(liquid - reserve, shares, 0)],
+  )
+  run_vault(before, settle([]), tx)
+}
+
+test settle_takes_in_a_decided_tie() {
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(reserve)],
+    [vault(liquid, shares, 0)],
+  )
+  run_vault(before, settle([]), tx)
+}
+
+test settle_closes_and_takes_in_together() {
+  // An open winner paid now, next to a loser decided before.
+  let before = vault(liquid - 2 * reserve, shares, 2 * reserve)
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [
+      input(0, before),
+      input(1, position_output(higher())),
+      input(2, decided_output(stake + reserve)),
+    ],
+    reference_inputs: [settings(params())],
+    outputs: [
+      vault(liquid - 2 * reserve + stake + reserve, shares, 0),
+      stable_output(wallet(owner), stake + reserve),
+    ],
+  }
+    |> minting(position_name, -2)
+  run_vault(before, settle([price_above]), tx)
+}
+
+test take_in_gives_the_vault_all_of_it() {
+  // Whoever submits keeps 1 unit of what the decided position held.
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(stake + reserve)],
+    [vault(liquid + stake - 1, shares, 0)],
+  )
+  !run_vault(before, settle([]), tx)
+}
+
+test take_in_releases_the_reserve() {
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(stake + reserve)],
+    [vault(liquid + stake, shares, reserve)],
+  )
+  !run_vault(before, settle([]), tx)
+}
+
+test take_in_releases_no_more_than_the_reserve() {
+  // Two positions are open; one was decided. Only its reserve is released.
+  let before = vault(liquid - 2 * reserve, shares, 2 * reserve)
+  let tx = take_in_tx(
+    before,
+    [decided_output(stake + reserve)],
+    [vault(liquid - 2 * reserve + stake + reserve, shares, 0)],
+  )
+  !run_vault(before, settle([]), tx)
+}
+
+test take_in_burns_the_token() {
+  let before = opened_vault()
+  let tx = Transaction {
+    ..take_in_tx(
+      before,
+      [decided_output(stake + reserve)],
+      [vault(liquid + stake, shares, 0)],
+    ),
+    mint: assets.zero,
+  }
+  !run_vault(before, settle([]), tx) && !run_decided_input(Close, tx)
+}
+
+test a_decided_position_is_never_refunded() {
+  // After the delay someone "refunds" a decided loss: stake to the trader.
+  let before = opened_vault()
+  let tx = Transaction {
+    ..take_in_tx(
+      before,
+      [decided_output(stake + reserve)],
+      [vault(liquid, shares, 0), stable_output(wallet(owner), stake)],
+    ),
+    validity_range: interval.after(expiry + 600_000),
+  }
+  !run_vault(before, Refund { vault_out: 0, payouts_from: 1 }, tx)
+}
+
+test refund_takes_in_a_decided_position_as_it_is() {
+  let before = opened_vault()
+  let tx = Transaction {
+    ..take_in_tx(
+      before,
+      [decided_output(stake + reserve)],
+      [vault(liquid + stake, shares, 0)],
+    ),
+    validity_range: interval.after(expiry + 600_000),
+  }
+  run_vault(before, Refund { vault_out: 0, payouts_from: 1 }, tx)
+}
+
+test decided_input_cannot_be_spent_without_the_vault() {
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [input(1, decided_output(stake + reserve))],
+    outputs: [stable_output(wallet(fixtures.stranger), stake + reserve)],
+  }
+    |> minting(position_name, -1)
+  !run_decided_input(Close, tx)
+}
+
+test decided_input_cannot_ride_along_a_deposit() {
+  let before = opened_vault()
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [input(0, before), input(1, decided_output(stake + reserve))],
+    outputs: [
+      vault(liquid - reserve + 100_000_000, shares + 100_000_000, reserve),
+      stable_output(wallet(fixtures.stranger), stake + reserve),
+    ],
+  }
+    |> minting(share_name, 100_000_000)
+  !run_decided_input(Close, tx)
+}
+
+test a_decided_position_cannot_be_decided_again() {
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [input(1, decided_output(stake + reserve))],
+    reference_inputs: [settings(params())],
+    outputs: [stable_output(wallet(owner), stake + reserve), decided_output(0)],
+  }
+  !run_decided_input(paid_and_left(price_above), tx)
+}
+
+test decided_input_takes_only_the_close_redeemer() {
+  let before = opened_vault()
+  let tx = take_in_tx(
+    before,
+    [decided_output(stake + reserve)],
+    [vault(liquid + stake, shares, 0)],
+  )
+  !run_decided_input(Deposit { vault_out: 0 }, tx)
 }

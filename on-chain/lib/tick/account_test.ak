@@ -6,10 +6,10 @@ use cardano/assets
 use cardano/transaction.{InlineDatum, Output, Transaction, placeholder}
 use tick/account
 use tick/fixtures.{
-  account_address, account_output, input, lands_by, market_hash, opened_at,
-  owner, position, position_output, ref, reserve, session, stable_name,
-  stable_output, stable_policy, stake, stranger, to_account, to_wallet,
-  tx_between, wallet,
+  account_address, account_output, decided_output, input, lands_by, market_hash,
+  opened_at, owner, position, position_output, ref, reserve, session,
+  stable_name, stable_output, stable_policy, stake, stranger, to_account,
+  to_wallet, tx_between, wallet,
 }
 use tick/market.{position_name}
 use tick/types.{
@@ -265,4 +265,19 @@ test position_marker_name() {
   position_name == "POS" && PositionState { position: mine() } != PositionState {
     position: position(Higher, to_wallet()),
   }
+}
+
+test a_trade_does_not_ride_with_a_decided_position() fail {
+  // A position decided without the vault pays its trader in the same
+  // transaction. If a trade could ride along, that payout into the account
+  // would count as what the account gets back.
+  let tx = Transaction {
+    ..trade_tx(session, account_output(balance - stake, ada), mine()),
+    outputs: [
+      account_output(balance - stake, ada),
+      position_output(mine()),
+      decided_output(0),
+    ],
+  }
+  run(Trade, tx)
 }

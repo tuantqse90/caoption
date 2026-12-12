@@ -408,9 +408,12 @@ export function defaultParams(oracle: string, name: NetworkName): Params {
     // provider asked to leave has ended before they are paid.
     maxDurationMs: name === "devnet" ? 3_600_000 : 1_200_000,
     maxQuoteAgeMs: 150_000,
-    // A stale position waits ten minutes for the oracle on a public network;
-    // on a devnet one minute is enough to try the refund path.
-    refundDelayMs: name === "devnet" ? 60_000 : 600_000,
+    // A position the oracle never priced is refunded without a signature, so
+    // the wait before that is what the oracle and the keeper are given to
+    // close it properly: six hours on a public network, as far back as the
+    // price history the service keeps. On a devnet one minute is enough to
+    // try the refund path.
+    refundDelayMs: name === "devnet" ? 60_000 : 21_600_000,
     // Leaving the vault takes half an hour's notice; on a devnet, long enough
     // to try paying early.
     withdrawDelayMs: name === "devnet" ? 20_000 : 1_800_000,

@@ -56,6 +56,12 @@ pause: _install
 unpause: _install
     npm run --silent start -- unpause
 
+# Change one numeric protocol parameter in Settings: propose, wait out the
+# notice, apply. Names as in src/protocol/codec.ts (`Params`), values in the
+# parameter's own unit: `just set refundDelayMs 21600000` is six hours.
+set name value: _install
+    npm run --silent start -- set {{name}} {{value}}
+
 # Play a whole session against a running service, over its API only: a new
 # wallet takes from the faucet, funds a trading account, places <trades>
 # one-tap trades, waits for them to settle and withdraws; then it deposits

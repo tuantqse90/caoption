@@ -60,7 +60,9 @@ export type Withdrawal = {
 export type MarketDatum =
   | { kind: "vault"; vault: VaultState }
   | { kind: "position"; position: Position }
-  | { kind: "withdrawal"; withdrawal: Withdrawal };
+  | { kind: "withdrawal"; withdrawal: Withdrawal }
+  /** A position decided without the vault: the reserve the vault releases when it takes it in. */
+  | { kind: "decided"; reserve: bigint };
 
 export type SignedPrice = {
   feed: string;
@@ -257,6 +259,11 @@ export function positionDatum(position: Position): Data {
   return mConStr(1, [positionData(position)]);
 }
 
+/** What a position decided without the vault leaves at the market, next to its token. */
+export function decidedDatum(reserve: bigint): Data {
+  return mConStr(3, [reserve]);
+}
+
 export function withdrawalDatum(withdrawal: Withdrawal): Data {
   return mConStr(2, [
     mConStr(0, [
@@ -303,11 +310,17 @@ export function decodeMarketDatum(datumCbor: string, networkId: number): MarketD
   if (kind === 2) {
     return { kind: "withdrawal", withdrawal: decodeWithdrawal(field(json, 0), networkId) };
   }
+  if (kind === 3) {
+    return { kind: "decided", reserve: int(field(json, 0)) };
+  }
   throw new Error("Not a market datum");
 }
 
 export const MINT_INIT: Data = mConStr(0, []);
 export const MINT_FOLLOW: Data = mConStr(1, []);
+
+const signedPriceData = (p: SignedPrice): Data =>
+  mConStr(0, [textToHex(p.feed), p.time, p.price, p.signature]);
 
 export const marketAction = {
   deposit: (vaultOut: number): Data => mConStr(0, [vaultOut]),
@@ -315,16 +328,19 @@ export const marketAction = {
   withdraw: (vaultOut: number, payoutsFrom: number): Data => mConStr(1, [vaultOut, payoutsFrom]),
   open: (vaultOut: number, positionOut: number): Data => mConStr(2, [vaultOut, positionOut]),
   settle: (vaultOut: number, payoutsFrom: number, prices: SignedPrice[]): Data =>
-    mConStr(3, [
-      vaultOut,
-      payoutsFrom,
-      prices.map((p) => mConStr(0, [textToHex(p.feed), p.time, p.price, p.signature])),
-    ]),
+    mConStr(3, [vaultOut, payoutsFrom, prices.map(signedPriceData)]),
   refund: (vaultOut: number, payoutsFrom: number): Data => mConStr(4, [vaultOut, payoutsFrom]),
-  /** The redeemer of a position input and of a withdrawal request input. */
+  /** The redeemer of a position input, decided or not, and of a withdrawal request input. */
   close: (): Data => mConStr(5, []),
   request: (vaultOut: number, requestOut: number): Data => mConStr(6, [vaultOut, requestOut]),
   cancel: (vaultOut: number): Data => mConStr(7, [vaultOut]),
+  /**
+   * The redeemer of a position input closed on its own, without the vault, at
+   * the oracle's price for its expiry: the trader is paid at `payoutOut`, the
+   * vault's part waits at `restOut`.
+   */
+  decide: (price: SignedPrice, payoutOut: number, restOut: number): Data =>
+    mConStr(8, [signedPriceData(price), payoutOut, restOut]),
 };
 
 // ----------------------------------------------------------------- settings

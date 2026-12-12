@@ -4,6 +4,7 @@ import type { NodeProvider } from "../node.js";
 import { chainTime } from "../protocol/settings.js";
 import {
   type AccountView,
+  type DecidedView,
   outRefId,
   type PositionView,
   type RequestView,
@@ -27,9 +28,20 @@ export type Pending = {
   delivered: boolean;
 };
 
-export type PollResult = { confirmed: Pending[]; failed: Pending[] };
+export type PollResult = {
+  confirmed: Pending[];
+  /** Transactions that can no longer land, and everything built on them. */
+  failed: Pending[];
+  /**
+   * Hashes, among `failed`, of the transactions that did not run out of time:
+   * someone else spent the vault output they stood on.
+   */
+  outrun: Set<string>;
+};
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** How many vault transactions back an outrun transaction is looked for. */
+const MAX_WALK = 8;
 
 /** Why a node refused, in one short line for the log. */
 function reason(error: unknown): string {
@@ -40,6 +52,8 @@ function reason(error: unknown): string {
 export class Chain {
   private pending: Pending[] = [];
   private settingsCache: { utxo: Utxo; at: number } | null = null;
+  /** Which vault output a transaction in a block spent: read once, it never changes. */
+  private readonly vaultSpent = new Map<string, string | null>();
 
   constructor(
     private readonly tick: Tick,
@@ -140,6 +154,15 @@ export class Chain {
     return utxos.map((u) => this.tick.positionView(u)).filter((p): p is PositionView => p !== null);
   }
 
+  /** The positions decided without the vault that it has not taken in yet. */
+  async decided(): Promise<DecidedView[]> {
+    const utxos = await this.utxosAt(
+      this.tick.scripts.market.address,
+      this.tick.scripts.market.positionUnit,
+    );
+    return utxos.map((u) => this.tick.decidedView(u)).filter((d): d is DecidedView => d !== null);
+  }
+
   /** The withdrawal requests waiting at the market. */
   async requests(): Promise<RequestView[]> {
     const utxos = await this.utxosAt(
@@ -188,13 +211,90 @@ export class Chain {
     this.pending.push({ built, until, submittedAt: Date.now(), delivered: false });
   }
 
+  /** The vault output a transaction spends, when it spends one. */
+  private vaultInput(built: BuiltTxData): Utxo | undefined {
+    const unit = this.tick.scripts.market.vaultUnit;
+    return built.inputs.find((input) => (input.value[unit] ?? 0n) > 0n);
+  }
+
+  /**
+   * The vault output a transaction in a block spent, as the provider reports
+   * that transaction's inputs; null when it spent none.
+   */
+  private async vaultSpentBy(txHash: string): Promise<string | null> {
+    const known = this.vaultSpent.get(txHash);
+    if (known !== undefined) return known;
+    const data = await this.provider.get(`txs/${txHash}/utxos`);
+    if (!Array.isArray(data?.inputs)) throw new Error("The provider does not report inputs");
+    const unit = this.tick.scripts.market.vaultUnit;
+    let spent: string | null = null;
+    for (const input of data.inputs) {
+      if (input?.collateral === true || input?.reference === true) continue;
+      const holds = Array.isArray(input?.amount) && input.amount.some((a: { unit?: string }) => a?.unit === unit);
+      if (holds && typeof input.tx_hash === "string" && Number.isInteger(input.output_index)) {
+        spent = `${input.tx_hash}#${input.output_index}`;
+      }
+    }
+    if (this.vaultSpent.size > 500) this.vaultSpent.clear();
+    this.vaultSpent.set(txHash, spent);
+    return spent;
+  }
+
+  /**
+   * The tracked transactions that someone else has outrun: the vault output
+   * they spend was spent first, by a transaction that is not ours and is in a
+   * block. Their validity may have minutes left, but they can never land, so
+   * they are given up at once and the service builds again on the vault as it
+   * now is, or closes the positions without it.
+   *
+   * Nothing is given up on a guess. The vault the provider shows is followed
+   * back, one spent vault output at a time, through the inputs of the
+   * transactions that made it; only when that walk arrives at the output a
+   * waiting transaction stands on is that transaction dead. A provider that
+   * lags, or does not answer, proves nothing, and the transaction then simply
+   * waits for the end of its validity as before.
+   */
+  private async outrunBy(): Promise<Pending[]> {
+    const unconfirmed = new Set(
+      this.pending.filter((p) => p.confirmedAt === undefined).map((p) => p.built.txHash),
+    );
+    // Those standing on a vault output that is in a block: the rest stand on
+    // these, and fall with them.
+    const waiting = this.pending.filter((p) => {
+      if (p.confirmedAt !== undefined) return false;
+      const input = this.vaultInput(p.built);
+      return input !== undefined && !unconfirmed.has(input.txHash);
+    });
+    if (waiting.length === 0) return [];
+    const standsOn = (id: string) => waiting.filter((p) => outRefId(this.vaultInput(p.built)!) === id);
+    try {
+      const { address, vaultUnit } = this.tick.scripts.market;
+      const found = (await this.read(address, vaultUnit))[0];
+      if (found === undefined || standsOn(outRefId(found)).length > 0) return [];
+      let maker = found.txHash;
+      for (let step = 0; step < MAX_WALK; step++) {
+        // Made by a transaction of ours: nobody came in between.
+        if (this.has(maker)) return [];
+        const spent = await this.vaultSpentBy(maker);
+        if (spent === null) return [];
+        const dead = standsOn(spent);
+        if (dead.length > 0) return dead;
+        maker = spent.slice(0, 64);
+      }
+    } catch {
+      // No proof this time.
+    }
+    return [];
+  }
+
   /**
    * Look at every tracked transaction: which are now in a block, and which
-   * can no longer land. A dead transaction takes with it every transaction
-   * built on its outputs.
+   * can no longer land, because their validity ended or because someone else
+   * spent the vault they stood on. A dead transaction takes with it every
+   * transaction built on its outputs.
    */
   async poll(): Promise<PollResult> {
-    const result: PollResult = { confirmed: [], failed: [] };
+    const result: PollResult = { confirmed: [], failed: [], outrun: new Set() };
     if (this.pending.length === 0) return result;
     const now = Date.now();
     let tip: number | null = null;
@@ -227,6 +327,12 @@ export class Chain {
         // Dead once the chain itself is past the end of its validity.
         if (tip > p.until) result.failed.push(p);
       }
+    }
+
+    for (const p of await this.outrunBy()) {
+      if (result.failed.includes(p)) continue;
+      result.failed.push(p);
+      result.outrun.add(p.built.txHash);
     }
 
     if (result.failed.length > 0) {

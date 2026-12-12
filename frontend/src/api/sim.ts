@@ -878,7 +878,7 @@ export class SimService implements ApiClient {
         minLeadMs: 30_000,
         maxDurationMs: 3_600_000,
         maxQuoteAgeMs: 180_000,
-        refundDelayMs: 600_000,
+        refundDelayMs: 21_600_000,
         withdrawDelayMs: WITHDRAW_DELAY_MS,
         autoPayMaxBps: AUTO_PAY_MAX_BPS,
       },

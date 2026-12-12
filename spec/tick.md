@@ -16,6 +16,9 @@ result from the providers who stay (see *Two prices*).
 
 Prices come from an **oracle** key. It co-signs every trade when it opens, which
 fixes the entry price, and signs the price at expiry, which decides the trade.
+With that signed price a position can be closed in a transaction of its own,
+one that does not touch the vault, so nobody who keeps the vault busy can keep
+a result from landing (see *`Decide`*).
 
 An **operator** owns a Settings instance of the
 [contracts-library](https://github.com/input-output-hk/contracts-library)
@@ -35,7 +38,7 @@ is what makes a trade one tap, with no wallet popup.
 | Trading key | A key the trader names in their account. It can open positions that pay back into that account, until the account's `session_expiry`. |
 | Liquidity provider | Deposits the stablecoin into the vault for shares. To withdraw, locks shares in a request, which is paid after the notice period or cancelled. |
 | Oracle | An Ed25519 key in the Settings. Signs each opening transaction and signs expiry prices. |
-| Keeper | Anyone. Submits the transactions that settle or refund expired positions, and that pay withdrawal requests that are due. |
+| Keeper | Anyone. Submits the transactions that settle, decide or refund expired positions, and that pay withdrawal requests that are due. |
 | Operator | Owns the Settings: proposes and applies parameter changes, including the pause. |
 
 ## Units
@@ -54,7 +57,7 @@ script, which is also the payment credential of the market address.
 |-------|------|---------|
 | State token | `VAULT` | Exactly one exists. The UTxO holding it is the vault. |
 | Share | `TICK-LP` | A claim on the vault: `shares` in the vault datum is the supply. |
-| Position token | `POS` | One per open position, held in the position's UTxO, burnt when it closes. |
+| Position token | `POS` | One per position the vault has not closed. Held in the position's UTxO, then, if the position is decided without the vault, in the UTxO that leaves behind. Burnt when the vault closes the position or takes it in. |
 | Request token | `WDR` | One per withdrawal request, held in the request's UTxO, burnt when it is paid or cancelled. It never leaves the market address. |
 | Stablecoin | `tUSD` | Under the `tusd` policy. A test token with a public faucet. |
 
@@ -73,7 +76,7 @@ it as a reference input, identified by the settings NFT, and use only its
 | `max_exposure_bps` | The most the vault may have reserved, relative to its net asset value. |
 | `min_lead_ms`, `max_duration_ms` | The shortest and longest time from the quote to the expiry. |
 | `max_quote_age_ms` | How old the quote may be at the end of the transaction's validity. |
-| `refund_delay_ms` | How long after expiry a position without a price may be refunded. |
+| `refund_delay_ms` | How long after expiry a position may be refunded without a price. It is the time the oracle and the keeper have to close it at its price: see *Trust and known limits*. |
 | `withdraw_delay_ms` | The notice a withdrawal gives: the least time between a request and its payment. |
 | `auto_pay_max_bps` | A request that is due is paid without its owner's signature only while at most this part of the vault is reserved. |
 
@@ -108,6 +111,7 @@ Datum, on every UTxO at the market address:
 MarketDatum = VaultState { shares: Int, reserved: Int }      -- constructor 0
             | PositionState { position: Position }           -- constructor 1
             | WithdrawalState { withdrawal: Withdrawal }     -- constructor 2
+            | DecidedState { reserve: Int }                  -- constructor 3
 
 Position { owner: VerificationKeyHash,
            payout: Payout { address: Address, datum: Option<Data> },
@@ -120,9 +124,10 @@ Withdrawal { owner: VerificationKeyHash,
              shares: Int, claimable_at: Int }
 ```
 
-`reserved` is the sum of the reserves of the open positions. The vault's **net
-asset value** is `NAV = liquid + reserved`, where `liquid` is the stablecoin in
-the vault UTxO.
+`reserved` is the sum of the reserves of the positions the vault has not closed:
+the open ones, and the ones decided without it that it has not taken in yet (a
+`DecidedState` carries the reserve for that). The vault's **net asset value** is
+`NAV = liquid + reserved`, where `liquid` is the stablecoin in the vault UTxO.
 
 **Two prices.** `NAV` counts an open position as if it were a draw. Each one
 really ends one of two ways: the vault gets its reserve back with the trader's
@@ -143,6 +148,10 @@ it: the difference stays with the providers who remain. `NAV / shares` is the
 share price the vault reports and its return is measured on; nothing is paid
 at it.
 
+A decided position the vault has not taken in is counted exactly like an open
+one, and the bounds hold for it: what it left for the vault is between nothing
+(the trader won) and `stake + reserve` (the trader lost).
+
 Mint redeemer `MintAction`:
 
 | Redeemer | Must hold |
@@ -151,8 +160,9 @@ Mint redeemer `MintAction`:
 | `Follow` | The vault is among the inputs. The vault's spend action then fixes the exact mint. |
 
 Spend redeemer `MarketAction`. A UTxO with a `VaultState` datum must hold the
-state token and is spent with any action but `Close`. A UTxO with a
-`PositionState` or a `WithdrawalState` datum is spent with `Close`. A UTxO
+state token and is spent with any action but `Close` and `Decide`. A UTxO with
+a `PositionState` datum is spent with `Close` or with `Decide`. A UTxO with a
+`DecidedState` or a `WithdrawalState` datum is spent with `Close`. A UTxO
 without a datum cannot be spent (reference scripts are stored that way).
 
 Every vault action names the output that continues the vault (`vault_out`).
@@ -169,7 +179,8 @@ script. Below, `liquid'`, `shares'` and `reserved'` are its values.
 | `Open { vault_out, position_out }` | See below. |
 | `Settle { vault_out, payouts_from, prices }` | Every price in `prices` is signed by the oracle key. Positions close as described below, each at the price for its `feed` whose `time` is its `expiry`; a position without such a price fails the transaction. A position pays the trader `stake + reserve` if it won, nothing if it lost, and `stake` if the price equals the strike; the rest of `stake + reserve` goes to the vault. |
 | `Refund { vault_out, payouts_from }` | The validity range starts at or after `expiry + refund_delay_ms` of every position closed. Each pays the trader `stake` and the vault `reserve`. |
-| `Close` | Only for a position input or a request input: the vault is among the inputs and tokens of that kind (`POS`, or `WDR`) are burnt in the transaction. Every vault action fixes its mint exactly, so a position can only ride with `Settle` or `Refund`, and a request only with `Withdraw` or `Cancel`. |
+| `Close` | Only for a position input, decided or not, or a request input: the vault is among the inputs and tokens of that kind (`POS`, or `WDR`) are burnt in the transaction. Every vault action fixes its mint exactly, so a position can only ride with `Settle` or `Refund`, and a request only with `Withdraw` or `Cancel`. |
+| `Decide { price, payout_out, rest_out }` | Only for a position input that is not decided yet, in a transaction without the vault. See below. |
 
 **`Open`** must hold all of:
 
@@ -196,15 +207,51 @@ holds a position token is a position being closed. If it pays its trader, it
 takes the next output from `payouts_from` on, which must be at the position's
 payout address, hold at least the amount in the stablecoin, and carry the payout
 datum inline when there is one. An output is therefore never counted for two
-positions. Then:
+positions. An input with a `DecidedState` datum is a position that has already
+paid its trader (see `Decide`): under either action it pays nobody, all the
+stablecoin it holds goes to the vault, and the `reserve` in its datum is
+released. It needs no price and no delay. Then:
 
-- At least one position is closed, and exactly that many position tokens are
-  burnt and nothing else under the policy.
+- At least one position is closed or taken in, and exactly that many position
+  tokens are burnt and nothing else under the policy.
 - `shares' = shares`.
 - `liquid' = liquid + (the sum paid to the vault)`.
 - `reserved' = reserved - (the sum of the closed positions' reserves)`.
 
-Neither action checks who submits it or whether the protocol is paused.
+Neither action checks who submits it or whether the protocol is paused. A
+`Settle` with no prices and only decided inputs is how the vault takes them in
+when there is nothing else to settle.
+
+**`Decide`** closes one position at the oracle's price without the vault. The
+vault is a single UTxO that anyone can spend (a deposit of one base unit does
+it), so a close that needs the vault can be outrun, block after block, by
+someone who would rather see the position refunded. `Decide` spends the
+position and nothing else of the market's, so only the chain itself can delay
+it. It must hold all of:
+
+- The input holds one position token and carries a `PositionState` datum.
+- It is the only input of the transaction at the market's script. So the vault
+  is not there, and two positions cannot share one payout or one remainder.
+- Nothing is minted or burnt under the market's policy: the position token
+  moves on.
+- `price` is signed by the oracle key in the Settings, its `feed` is the
+  position's and its `time` is the position's `expiry`.
+- The result is the one `Settle` would give: the trader gets `stake + reserve`
+  if the position won, nothing if it lost, `stake` if the price equals the
+  strike. When that is more than zero, the output `payout_out` is at the
+  position's payout address, holds at least the amount in the stablecoin, and
+  carries the payout datum inline when there is one.
+- The output `rest_out` is at the position's own address (the market, no
+  staking part), has no reference script, carries the datum
+  `DecidedState { reserve }` with the position's reserve, and holds, ADA aside,
+  exactly the position token and the rest of `stake + reserve`: the vault's
+  part. Nothing else may be in it.
+
+It checks no signer, no time and no pause: the oracle signs a price only once
+its moment has passed. The UTxO it leaves can only be spent together with the
+vault, by `Settle` or `Refund`, which take it in as described above. Until then
+the vault's `reserved` still counts its reserve. It cannot be decided again and
+it is never refunded to the trader.
 
 **`Request`** locks shares for the notice period. It must hold all of:
 
@@ -323,8 +370,9 @@ scripts for `market` and `account` are stored at the market address.
 | Withdraw from account | account UTxOs (`Manage`) | none | tUSD to the trader, optionally a new account UTxO | owner |
 | Open from a wallet | vault (`Open`), trader's tUSD; Settings as reference | `POS` +1 (`Follow`) | vault, position | trader, oracle |
 | Open from an account | vault (`Open`), account UTxOs (`Trade`); Settings as reference | `POS` +1 (`Follow`) | vault, position, account change | trading key (or owner), oracle, fee payer |
-| Settle | vault (`Settle`), positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
-| Refund | vault (`Refund`), positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position | keeper |
+| Settle | vault (`Settle`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
+| Decide | one position (`Decide`); Settings as reference | none | the trader's payout when there is one, the vault's part with the position token and a `DecidedState` datum | keeper |
+| Refund | vault (`Refund`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position refunded | keeper |
 | Pause, unpause, change parameters | Settings | none | Settings (propose, then apply) | operator |
 
 ## Invariants
@@ -335,7 +383,8 @@ scripts for `market` and `account` are stored at the market address.
    from the moment it opens, so a win can always be paid: the vault can never
    owe more than is already locked.
 3. **Reserved is exact.** The vault's `reserved` equals the sum of `reserve`
-   over the UTxOs holding a position token.
+   over the UTxOs holding a position token: the positions, and what decided
+   positions left for the vault.
 4. **Exposure is capped** when a position opens: reserves are at most
    `max_exposure_bps` of the net asset value.
 5. **Entering and leaving never take from those who stay.** A deposit never
@@ -350,17 +399,26 @@ scripts for `market` and `account` are stored at the market address.
 7. **A due withdrawal can always be paid.** It takes its part of what is free
    and never touches the reserves, so no open position can block it and it can
    never leave a position unpaid. Only the last shares wait for the positions
-   to close.
+   to close and to be taken in.
 8. **A request is its owner's.** Only the owner can cancel it, and it pays only
    the address it names. Paid or cancelled, its token is burnt.
 9. **A position ends one of three ways**: at the oracle's price for its feed at
    its expiry, by refund after the delay, or not at all. Nobody, the operator
-   included, can take its funds another way.
+   included, can take its funds another way. At the oracle's price it ends
+   through the vault (`Settle`) or on its own (`Decide`), with the same result
+   either way. The refund asks for no price: it is the right ending only for a
+   position nobody could close at its price within `refund_delay_ms`, which is
+   an assumption about the oracle and the keeper, stated under *Trust and
+   known limits*.
 10. **A trading key cannot withdraw.** Funds leave an account without the
    owner's signature only into positions that pay back into the account.
-11. **A pause stops new risk only.** Settling, refunding, depositing, asking
-    for and paying withdrawals, and withdrawing from accounts work while
+11. **A pause stops new risk only.** Settling, deciding, refunding, depositing,
+    asking for and paying withdrawals, and withdrawing from accounts work while
     paused.
+12. **Nobody can hold up a result.** A position that has a signed price can be
+    closed in a transaction that spends only that position and its submitter's
+    own funds. Spending the vault, however often, does not delay it; and what
+    a decided position leaves for the vault can go nowhere but into the vault.
 
 ## Trust and known limits
 
@@ -374,6 +432,30 @@ scripts for `market` and `account` are stored at the market address.
   applying a change.
 - **If the oracle disappears**, positions are refunded after
   `refund_delay_ms`: traders get their stake, the vault its reserve.
+- **A refund needs no signature, so it rests on time.** `Refund` cannot tell a
+  position the oracle never priced from one whose price did not reach the chain
+  in time, and a trader who lost is better off refunded. The rule is therefore
+  only as good as this assumption: *for every position the oracle has priced,
+  a `Settle` or a `Decide` lands within `refund_delay_ms` of its expiry.* A
+  `Settle` alone could not carry that: it spends the vault, and whoever spends
+  the vault first, for the price of a small deposit, sends it back to be built
+  again. That is what `Decide` is for: it spends nothing anyone else can spend,
+  so the assumption comes down to the oracle signing the price, somebody
+  submitting it (anyone who has the signed price can), and the chain taking one
+  transaction, all within the delay. The delay is a parameter and should be
+  long against any outage one expects to notice and repair: six hours in the
+  deployed instance, which is also how far back the operator service can still
+  price a position. An outage of the oracle or of every keeper that outlasts it
+  turns the trades that expired in it into refunds, lost ones included; the
+  vault then misses those stakes, up to `max_exposure_bps` of it.
+- **A decided position waits for the vault.** Until a `Settle` or a `Refund`
+  takes it in, its reserve stays in `reserved`: it counts against the exposure
+  cap, it is left out of the exit value, and the last shares wait for it. Its
+  trader is already paid. Anyone can take it in, and keeping the vault busy
+  only postpones that.
+- **A signed price is public once used.** It is in the transaction that settled
+  or decided with it, and anyone may use it to decide another position of the
+  same feed and expiry. That changes no result.
 - **The gap between the two prices grows with what is open.** With the vault
   at its exposure cap, leaving gives up the reserved part (up to
   `max_exposure_bps`) and entering pays a similar premium; both go to the
@@ -396,8 +478,11 @@ scripts for `market` and `account` are stored at the market address.
   `max_quote_age_ms`; the operator service holds a quote for a few seconds for
   the trading key and about twenty for a wallet.
 - **Contention.** Every deposit, withdrawal request, payment, cancellation,
-  open and close spends the one vault UTxO, so they are sequential. The operator service orders them and chains
-  transactions on unconfirmed outputs; independent builders must retry.
+  open and settlement spends the one vault UTxO, so they are sequential. The
+  operator service orders them and chains transactions on unconfirmed outputs;
+  independent builders must retry. Someone spending the vault on purpose can
+  hold those up for as long as they pay for it: trades fail to open and
+  withdrawals are paid later, but no position's result depends on it (`Decide`).
 - **tUSD is a test token** anyone can mint. The market is parameterised over
   the stablecoin; a deployment with real value needs a real one.
 - The contracts-library is pre-release and not audited. Neither is this

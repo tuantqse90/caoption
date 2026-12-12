@@ -65,7 +65,9 @@ pub fn spend(
       )
       // What is staked: positions the market accepted in this transaction
       // (they hold its position token) that are this owner's and pay back
-      // to this very account.
+      // to this very account. The token under any other datum is a position
+      // decided without the vault: a trade never rides with one, and the
+      // transaction fails.
       let back_here = Payout { address: own.address, datum: Some(own_datum) }
       let staked = list.foldl(
         tx.outputs,

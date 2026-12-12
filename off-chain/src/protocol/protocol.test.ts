@@ -4,10 +4,12 @@ import { describe, expect, it } from "vitest";
 import {
   type Account,
   accountDatumCbor,
+  decidedDatum,
   decodeAccount,
   decodeMarketDatum,
   decodeParams,
   hexToText,
+  marketAction,
   type Params,
   paramsData,
   type PlutusJson,
@@ -98,6 +100,13 @@ describe("datum codecs", () => {
     };
     const decoded = decodeMarketDatum(serializeData(withdrawalDatum(withdrawal)), 0);
     expect(decoded).toEqual({ kind: "withdrawal", withdrawal });
+  });
+
+  it("round-trips what a position closed without the vault leaves behind", () => {
+    const decoded = decodeMarketDatum(serializeData(decidedDatum(8_000_000n)), 0);
+    expect(decoded).toEqual({ kind: "decided", reserve: 8_000_000n });
+    // It is not a position: nothing that reads positions takes it for one.
+    expect(decoded.kind).not.toBe("position");
   });
 
   it("round-trips the protocol parameters", () => {
@@ -223,6 +232,32 @@ describe("vault arithmetic (the same as on-chain/lib/tick/math.ak)", () => {
     for (const wanted of ["tusd.tusd.mint", "market.market.mint", "market.market.spend", "account.account.spend"]) {
       expect(titles).toContain(wanted);
     }
+  });
+
+  it("numbers the datums and redeemers as the validator does", () => {
+    type Constructor = { index: number; title: string; fields: { title?: string }[] };
+    const definitions = (bundledBlueprint as unknown as { definitions: Record<string, { anyOf: Constructor[] }> })
+      .definitions;
+    const named = (type: string, title: string) =>
+      definitions[`tick/types/${type}`]!.anyOf.find((c) => c.title === title)!;
+    const shape = (data: unknown) => {
+      const json = deserializeDatum<PlutusJson>(serializeData(data as Parameters<typeof serializeData>[0]));
+      return json as unknown as { constructor: number; fields: unknown[] };
+    };
+    const price = { feed: "ADA/USD", time: 1_800_000_000_000, price: 101n, signature: "ab".repeat(64) };
+
+    const decide = named("MarketAction", "Decide");
+    expect(decide.fields.map((f) => f.title)).toEqual(["price", "payout_out", "rest_out"]);
+    const sent = shape(marketAction.decide(price, 1, 2));
+    expect(Number(sent.constructor)).toBe(decide.index);
+    expect(sent.fields).toHaveLength(3);
+
+    const decided = named("MarketDatum", "DecidedState");
+    expect(decided.fields.map((f) => f.title)).toEqual(["reserve"]);
+    expect(Number(shape(decidedDatum(1n)).constructor)).toBe(decided.index);
+
+    expect(Number(shape(marketAction.close()).constructor)).toBe(named("MarketAction", "Close").index);
+    expect(Number(shape(marketAction.settle(0, 1, [price])).constructor)).toBe(named("MarketAction", "Settle").index);
   });
 
   it("derives one script hash for the market's policy and address", () => {
