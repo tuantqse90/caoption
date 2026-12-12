@@ -28,6 +28,7 @@ caoption/
 ├── Justfile                    # Top-level task orchestration (build/test/clean)
 ├── AGENTS.md / CLAUDE.md       # This guidance
 ├── .env                        # Shared connection vars (the .env seam)
+├── .env.example                # What a user provides (a preprod provider key): copied to .env.local, never to .env
 ├── on-chain/                   # Aiken — validators / smart-contract logic (produces the blueprint)
 ├── off-chain/                  # MeshJS — protocol library + operator service (API, oracle, keeper)
 ├── frontend/                   # Vite + React — the CAOPTION web app (talks to the operator service over HTTP)
@@ -72,7 +73,7 @@ The protocol library (`src/protocol/`: one method per transaction) and the opera
 
 ### Frontend — Vite + React (`frontend/`, TypeScript)
 
-The CAOPTION web app. It never builds a transaction and never reads the chain: it calls the operator service at `API_URL` (contract: `docs/init-prompt.md` §5.5) and signs what the service built, with a CIP-30 wallet, an in-browser wallet, or the trading key. It does not import from `off-chain/`; the HTTP contract is the seam. With no service it runs a built-in simulation (`src/api/sim.ts`) and says so on screen.
+The CAOPTION web app. It never builds a transaction and never reads the chain: it calls the operator service at `API_URL` (contract: `docs/init-prompt.md` §5.5) and signs what the service built, with a CIP-30 wallet, an in-browser wallet, or the trading key. It does not import from `off-chain/`; the HTTP contract is the seam. With no service it runs a built-in simulation (`src/api/sim.ts`) and says so on screen. A service that is still setting up its first instance says so in `GET /v1/health` (`ok: false`, `setup`: its wallet waits for funds, then it deploys); the app then opens on a page that shows it (`src/ui/Setup.tsx`) and carries on when the API is there.
 
 ### Devnet — Yaci DevKit (`devnet/`, TypeScript)
 
@@ -117,4 +118,4 @@ Then run `/cardano-context` to persist Cardano directives into this project. (Ot
 - **Keep the interface contract intact.** If you add or swap a component, make it read/write the same `blueprint/` and `.env` keys — that's what keeps the stack composable without per-pair glue.
 - **Don't add a top-level `dev` target** or make one component import another's source. Cross-component coupling belongs in the contract, not the code.
 - **Don't run `yaci-devkit --version`**: it starts a devnet process instead of printing a version.
-- **Secrets live in `off-chain/.env.local`** (gitignored): the operator mnemonic, the oracle key, the provider key. Never print or commit them.
+- **Secrets live in `off-chain/.env.local`** (gitignored): the operator mnemonic, the oracle key, the provider key. Never print or commit them. A provider key may also sit in a root `.env.local` (made from `.env.example`, gitignored too): the service reads both, and a blank `KEY=` in one file does not hide a value in the next.

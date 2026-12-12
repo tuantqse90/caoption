@@ -12,12 +12,33 @@ export type Side = "higher" | "lower";
  */
 export type Settlement = { due: number; late: number; oldestMs: number };
 
-export type Health = {
-  ok: true;
-  network: Network;
-  tip: { slot: number; time: number };
-  settlement?: Settlement;
+/**
+ * What a service that is still setting up its instance is waiting for. On its
+ * first run on a public network the operator wallet has to be funded, and the
+ * deployment then takes minutes. Amounts are lovelace, as decimal strings.
+ */
+export type Setup = {
+  /** "funding": the operator wallet waits for ADA. "deploying": the instance is going on chain. */
+  phase: "funding" | "deploying";
+  /** The operator wallet's address: where the ADA is sent. */
+  address: string;
+  needed: string;
+  held: string;
+  /** Where test ADA comes from. null where the service funds itself (a devnet). */
+  faucet: string | null;
+  /** The steps the deployment has finished, oldest first. */
+  log: string[];
+  /** What the service is doing now. */
+  doing: string;
 };
+
+/**
+ * `ok: true`: the API is there. `ok: false`: the service is up but still
+ * setting up its instance, and every other route answers 503 `SETTING_UP`.
+ */
+export type Health =
+  | { ok: true; network: Network; tip: { slot: number; time: number }; settlement?: Settlement }
+  | { ok: false; network: Network; setup: Setup };
 
 export type Feed = {
   /** "ADA/USD" */

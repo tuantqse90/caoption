@@ -3,12 +3,14 @@
 //   1. Read API_URL from the project's shared ../.env (default
 //      http://127.0.0.1:8787).
 //   2. If no operator service answers GET /v1/health there, start one through
-//      its own entry point (`just -f ../off-chain/Justfile dev`) and wait for
-//      it for as long as it keeps running: the first time it deploys the
+//      its own entry point (`just -f ../off-chain/Justfile dev`) and wait
+//      until it answers. Its output is shown here. ../.env is re-read while
+//      waiting: the service writes its URL there when it starts. If it stops
+//      without answering, step 3 runs without it.
+//      A service answers before it is ready: the first time it deploys the
 //      protocol (about a minute on a devnet; on preprod it first waits for you
-//      to fund its wallet, then takes about five). Its output is shown here.
-//      ../.env is re-read while waiting: the service writes its URL there
-//      when it starts. If it stops without serving, step 3 runs without it.
+//      to fund its wallet, then takes about five), and says so in its health
+//      answer. That is enough to go on: the web UI shows what it waits for.
 //   3. Start the web UI (Vite) with VITE_API_URL set. With no service, the UI
 //      runs on its built-in simulation and says so on screen.
 //
@@ -42,14 +44,19 @@ function apiUrl() {
   return (fromEnv || DEFAULT_API).replace(/\/+$/, "");
 }
 
-async function healthy(url) {
+/**
+ * Who answers at `url`: "ready" (the API is there), "setup" (a service that
+ * is still setting up its instance and says what it waits for), or null.
+ */
+async function probe(url) {
   try {
     const res = await fetch(`${url}/v1/health`, { signal: AbortSignal.timeout(2500) });
-    if (!res.ok) return false;
+    if (!res.ok) return null;
     const body = await res.json();
-    return body?.ok === true;
+    if (body?.ok === true) return "ready";
+    return body?.ok === false && typeof body.setup === "object" && body.setup !== null ? "setup" : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -98,7 +105,7 @@ process.on("exit", stopAll);
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Start the operator service and wait until it answers. Returns its URL, or null. */
+/** Start the operator service and wait until it answers. Returns its URL and state, or null. */
 async function startService() {
   const justfile = resolve(root, "off-chain", "Justfile");
   if (!existsSync(justfile)) {
@@ -136,7 +143,8 @@ async function startService() {
   let lastNote = Date.now();
   while (!exited && !stopping) {
     const url = apiUrl();
-    if (await healthy(url)) return url;
+    const state = await probe(url);
+    if (state) return { url, state };
     if (Date.now() - lastNote > 60_000) {
       lastNote = Date.now();
       console.log("Still waiting for the operator service to come up (Ctrl-C to stop) ...");
@@ -152,20 +160,32 @@ async function main() {
     console.log("Simulation only: no operator service is contacted.");
   } else {
     const configured = apiUrl();
-    if (await healthy(configured)) {
+    let state = await probe(configured);
+    if (state) {
       url = configured;
       console.log(`Operator service found at ${url}.`);
     } else {
-      url = await startService();
+      const started = await startService();
       if (stopping) return;
-      if (url) console.log(`Operator service is up at ${url}.`);
+      if (started) {
+        ({ url, state } = started);
+        if (state === "ready") console.log(`Operator service is up at ${url}.`);
+      }
+    }
+    if (state === "setup") {
+      console.log("");
+      console.log("The operator service is still setting up its instance. The app opens now and");
+      console.log("shows what it is waiting for; it carries on by itself when the service is ready.");
+      console.log("");
     }
     if (!url) {
       console.log("");
       console.log("No operator service is reachable. The app will run on its built-in SIMULATION:");
       console.log("prices, balances and trades are made up and nothing touches a chain.");
-      console.log("For the real thing, start a devnet (`just -f devnet/Justfile dev`) or configure");
-      console.log("preprod in off-chain/.env.local, then run this command again.");
+      console.log("For the real thing, start a devnet (`just -f devnet/Justfile dev`) or put a preprod");
+      console.log("provider key in .env.local (see .env.example), then run this command again.");
+      console.log("Or run against the hosted service on preprod, with nothing to set up:");
+      console.log("  API_URL=https://caoption.nerfdev.com just frontend");
       console.log("");
     }
   }

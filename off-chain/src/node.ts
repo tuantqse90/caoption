@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { config as loadDotenv } from "dotenv";
+import { parse as parseDotenv } from "dotenv";
 import {
   BlockfrostProvider,
   type BuiltTx,
@@ -78,14 +78,27 @@ function devnetKeys(): { mnemonic: string[]; oracleKey: string } {
   return keys;
 }
 
+/** Give `env` the values it has none for. A blank value counts as none. */
+export function fillEnv(env: NodeJS.ProcessEnv, values: Record<string, string>): void {
+  for (const [key, value] of Object.entries(values)) {
+    if ((env[key] ?? "") === "") env[key] = value;
+  }
+}
+
 /**
  * Read the environment. Never throws: reports what is missing so callers can
  * degrade to guidance.
  */
 export function loadEnv(): EnvResult {
-  for (const file of ["../.env", ".env.local", ".env"]) {
+  // The process environment first, then the shared ../.env (connection
+  // details), this component's .env.local, and a .env.local in the project
+  // root (made from ../.env.example). The first to give a key a value wins. A
+  // blank `KEY=` gives none (the examples are full of them), so a key left
+  // blank in one file can still be filled in by the next.
+  for (const file of ["../.env", ".env.local", "../.env.local", ".env"]) {
     const path = resolve(PACKAGE_DIR, file);
-    if (existsSync(path)) loadDotenv({ path, override: false });
+    if (!existsSync(path)) continue;
+    fillEnv(process.env, parseDotenv(readFileSync(path)));
   }
 
   const network = (process.env.CARDANO_NETWORK ?? "preprod") as Network;
