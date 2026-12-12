@@ -10,6 +10,8 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 
 **Try it:** [caoption.nerfdev.com](https://caoption.nerfdev.com), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
 
+**Pitch:** [`pitch.pdf`](pitch.pdf), eight pages: the product on screen, the architecture, the protocol, the vault, security, profitability, and how the hackathon's tools are used. Its source is [`docs/pitch/pitch.html`](docs/pitch/pitch.html).
+
 <p>
   <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, a Higher trade of one dollar open on it, the Higher and Lower buttons, the open trade in the table below, and next to it a live column with what everybody has just done, three of its four lines by bots marked BOT" width="72%">
   <img src="docs/screens/phone.png" alt="The same screen at phone width, with the same indicators and the open trade on the chart, and above the ticket one line saying that a bot has just added 10,000 dollars to the vault" width="22%">
@@ -42,6 +44,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | `just build` and `just test` pass, devnet end-to-end included | [Tests](#tests) |
 | Tests of our own validators | 151 Aiken tests in [`on-chain/lib/tick/`](on-chain/lib/tick/) and [`on-chain/validators/tusd.ak`](on-chain/validators/tusd.ak) |
 | Pre-existing and open-source code identified | [Credits and pre-existing code](#credits-and-pre-existing-code) |
+| A pitch that shows the possible profitability | [`pitch.pdf`](pitch.pdf): the margin, the measured cost of a trade and the risk are on page 7 |
 | Team and overview | This page |
 
 ### Team
@@ -992,8 +995,9 @@ caoption/
 ├── devnet/         Yaci DevKit: local chain and the end-to-end test runner
 ├── blueprint/      plutus.json, written by the on-chain build
 ├── spec/           tick.md: the protocol specification
-├── docs/           init-prompt.md: the build brief (architecture, HTTP API contract); vault-prompt.md: the vault as a business
+├── docs/           init-prompt.md: the build brief (architecture, HTTP API contract); vault-prompt.md: the vault as a business; pitch/: the source of pitch.pdf
 ├── deploy/         how the hosted instance runs: container, reverse-proxy block
+├── pitch.pdf       the pitch, eight pages
 └── AGENTS.md       guidance for AI coding agents (CLAUDE.md imports it)
 ```
 
@@ -1003,7 +1007,7 @@ caoption/
 | `off-chain/` | About 9,400 lines of TypeScript, 2,400 of them tests. |
 | `frontend/` | About 11,900 lines of TypeScript and 2,800 of CSS, 2,100 of them tests. |
 
-The folders cardano-init generated (`on-chain/`, `off-chain/`, `devnet/`, `blueprint/`, `spec/`) are where it put them. Three were added: `frontend/`, a component like the others with its own `Justfile` (`build`, `test`, `clean`, `dev`); `docs/`, the build briefs and the screenshots; and `deploy/`, how the hosted instance runs. The last two are not needed to build, test or run the project.
+The folders cardano-init generated (`on-chain/`, `off-chain/`, `devnet/`, `blueprint/`, `spec/`) are where it put them. Three were added: `frontend/`, a component like the others with its own `Justfile` (`build`, `test`, `clean`, `dev`); `docs/`, the build briefs, the screenshots and the source of the pitch; and `deploy/`, how the hosted instance runs. The last two are not needed to build, test or run the project.
 
 `tick` in the code (`lib/tick/`, the `Tick` class) and in on-chain names (the `TICK-LP` token, the `TICK` prefix of an oracle message) is the project's working name. The deployed validators carry it, so it stays there.
 
