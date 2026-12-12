@@ -1102,6 +1102,10 @@ A session on the deployed instance, played through the hosted service's API by a
 
 The faucet grant, the account funding and the three trades are in one block, that of 15:41:06 UTC: the trades were sent in 11.8 seconds, each built on the unconfirmed outputs of the one before, the first on those of the account funding. Between the two requests the script asked to be paid at once; the service refused (`NOT_DUE`), as the validator would have. The last request was due at 16:20:59 and is paid in the block of 16:21:17.
 
+### The protocol's fee, collected
+
+The keeper collected the protocol's fee for the first time at 16:23 UTC: 1.11 tUSD from the vault to the treasury, in a transaction the treasury's key signed ([`b40ac1f3…c99b79`](https://preprod.cardanoscan.io/transaction/b40ac1f3665b702b4d43b8e83ea3f10e6a8b1fab6c8ee029d69aac41cdc99b79)). Nothing else moves at the market in it.
+
 ### The review's attack, replayed
 
 The [finding of the security review](#security-review) was that a trader who lost could keep the keeper's settlement out of the chain, by spending the vault first, until an unsigned refund opened. On this instance a stranger's wallet did that, through the public API and the chain, on 12 December from 16:08 UTC. It is the play of the devnet scenario in [`service.integration.test.ts`](off-chain/src/service/service.integration.test.ts), against the hosted service:
