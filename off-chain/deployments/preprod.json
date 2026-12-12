@@ -1,38 +1,38 @@
 {
   "settings": {
     "seedUtxo": {
-      "txHash": "468ceb9be45916d8e4e0ba11b35458d6a7e3964eba6cf105d3e25de6d3f9164f",
-      "outputIndex": 4
+      "txHash": "7823ad63d5d55bddd7ae06d4ffd81175cc8a11930be5d7dcd8798133a2452761",
+      "outputIndex": 1
     },
     "authKeyHash": "c5e01b5d35428fb328138d0ef0aeb8bf98bf3b98fb1314d9bb811d58",
     "applyDelay": 0
   },
   "market": {
     "seed": {
-      "txHash": "17fa087e400a681e3573a0602a3b63e250941f3830c7826b69d4545b33d23ac1",
+      "txHash": "a7f7c9173a2def3d8445b091cda4ebc65edc00190a57d3284ab0a026cf236da6",
       "outputIndex": 1
     }
   },
   "referenceScripts": {
     "market": {
-      "txHash": "8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87",
+      "txHash": "c98cc7c3009dc4a5c387d6c02e66328d5dbf8e555885b3bad70afe64c37a4225",
       "outputIndex": 0
     },
     "account": {
-      "txHash": "8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87",
+      "txHash": "c98cc7c3009dc4a5c387d6c02e66328d5dbf8e555885b3bad70afe64c37a4225",
       "outputIndex": 1
     }
   },
   "network": "preprod",
   "oracle": "5c90811b4b4d58059cb7d2da836baddaa5192465461268650913fdd4680cc1e9",
-  "deployedAt": "2026-12-12T09:57:12.546Z",
+  "deployedAt": "2026-12-12T15:28:37.898Z",
   "addresses": {
-    "settings": "addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79",
-    "settingsPolicy": "a0ef0d95e1e57bfaf99a79bad28e0215c6904a23cb2c80e8ff316f93",
-    "market": "addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g",
-    "marketPolicy": "b2293a4e81e635e254bebc0801433ad431c7027940a030e58527361b",
-    "account": "addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h",
-    "accountScriptHash": "b2e51085851f5ec090a9551453411b43c9dbfbce36df82f867f3d966",
+    "settings": "addr_test1wpglnx9uqvm64ktmktsdaa7wfceq8tu3w7894f4lswraqhgwv948r",
+    "settingsPolicy": "51f998bc0337aad97bb2e0def7ce4e3203af91778e5aa6bf8387d05d",
+    "market": "addr_test1wpxgl7hvt5qh6gvsladdszs77cgu7shqv9seyvxs7v3ylycer3580",
+    "marketPolicy": "4c8ffaec5d017d2190ff5ad80a1ef611cf42e061619230d0f3224f93",
+    "account": "addr_test1wzurpatznfdlr7wg9zclahs22en424s7au4f347fcs2ysxgzz6aex",
+    "accountScriptHash": "b830f5629a5bf1f9c828b1fede0a566755561eef2a98d7c9c4144819",
     "tusdPolicy": "e3b7948ecdc2dfb7b81c8b6749cc88c79fc786748812d04ed7efb516"
   }
 }

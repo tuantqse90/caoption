@@ -55,21 +55,21 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 
 ## Deployed on preprod
 
-Deployed on 12 December 2026 (UTC). The record is [`off-chain/deployments/preprod.json`](off-chain/deployments/preprod.json).
+Deployed on 12 December 2026 at 15:28 UTC from the validators as they are in this repository, the fix of the [security review](#security-review) and the protocol's fee included. The record is [`off-chain/deployments/preprod.json`](off-chain/deployments/preprod.json). It replaces the instance of that morning, the one the review read (market `addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g`), which stays on chain and is no longer served.
 
 | Script | Address | Policy ID / script hash |
 |--------|---------|-------------------------|
-| `market` (vault, positions, withdrawal requests, LP shares) | [`addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g`](https://preprod.cardanoscan.io/address/addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g) | `b2293a4e81e635e254bebc0801433ad431c7027940a030e58527361b` (tokens `VAULT`, `TICK-LP`, `POS`, `WDR`) |
-| `account` (trading accounts) | [`addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h`](https://preprod.cardanoscan.io/address/addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h) | `b2e51085851f5ec090a9551453411b43c9dbfbce36df82f867f3d966` |
+| `market` (vault, positions, what a decided position leaves, withdrawal requests, LP shares) | [`addr_test1wpxgl7hvt5qh6gvsladdszs77cgu7shqv9seyvxs7v3ylycer3580`](https://preprod.cardanoscan.io/address/addr_test1wpxgl7hvt5qh6gvsladdszs77cgu7shqv9seyvxs7v3ylycer3580) | `4c8ffaec5d017d2190ff5ad80a1ef611cf42e061619230d0f3224f93` (tokens `VAULT`, `TICK-LP`, `POS`, `WDR`) |
+| `account` (trading accounts) | [`addr_test1wzurpatznfdlr7wg9zclahs22en424s7au4f347fcs2ysxgzz6aex`](https://preprod.cardanoscan.io/address/addr_test1wzurpatznfdlr7wg9zclahs22en424s7au4f347fcs2ysxgzz6aex) | `b830f5629a5bf1f9c828b1fede0a566755561eef2a98d7c9c4144819` |
 | `tusd` (test stablecoin, minting policy) | none: a minting policy | `e3b7948ecdc2dfb7b81c8b6749cc88c79fc786748812d04ed7efb516` (token `tUSD`, 6 decimals) |
-| Settings (contracts-library, precompiled) | [`addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79`](https://preprod.cardanoscan.io/address/addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79) | `a0ef0d95e1e57bfaf99a79bad28e0215c6904a23cb2c80e8ff316f93` (settings NFT) |
+| Settings (contracts-library, precompiled) | [`addr_test1wpglnx9uqvm64ktmktsdaa7wfceq8tu3w7894f4lswraqhgwv948r`](https://preprod.cardanoscan.io/address/addr_test1wpglnx9uqvm64ktmktsdaa7wfceq8tu3w7894f4lswraqhgwv948r) | `51f998bc0337aad97bb2e0def7ce4e3203af91778e5aa6bf8387d05d` (settings NFT) |
 
 | Deployment transaction | Hash |
 |------------------------|------|
-| Settings launched | [`f7ac3dcc…dda9f0`](https://preprod.cardanoscan.io/transaction/f7ac3dcc9185158354c9c4a50d01d82333e3234a70085e1336c3a0ed43dda9f0) |
-| Market created (vault state token minted) | [`8dab4421…3a1a31`](https://preprod.cardanoscan.io/transaction/8dab4421dacf3cee2a6469183dbdb3a0a756df3acd517034efcb421c4b3a1a31) |
-| Reference scripts stored | [`8e512c92…c58e87`](https://preprod.cardanoscan.io/transaction/8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87) |
-| Vault seeded with 50,000 tUSD | [`a7f7c917…236da6`](https://preprod.cardanoscan.io/transaction/a7f7c9173a2def3d8445b091cda4ebc65edc00190a57d3284ab0a026cf236da6) |
+| Settings launched | [`68d3cab4…4d1895`](https://preprod.cardanoscan.io/transaction/68d3cab422900123115e0f0dbff7b3c7bfdc4c87634ea49a419fee82c44d1895) |
+| Market created (vault state token minted) | [`8699b238…9254e3`](https://preprod.cardanoscan.io/transaction/8699b2389d8e8e1705d95ce20ac6b721c1879e3bbf184eff0730de03409254e3) |
+| Reference scripts stored | [`c98cc7c3…7a4225`](https://preprod.cardanoscan.io/transaction/c98cc7c3009dc4a5c387d6c02e66328d5dbf8e555885b3bad70afe64c37a4225) |
+| Vault seeded with 50,000 tUSD | [`dfc49717…0fed57`](https://preprod.cardanoscan.io/transaction/dfc4971728341620be0003eb37cbeb26b9a58fc09f2dafa6d96eb5b6fe0fed57) |
 
 The oracle's public key in the Settings is `5c90811b4b4d58059cb7d2da836baddaa5192465461268650913fdd4680cc1e9`.
 
@@ -84,7 +84,7 @@ The parameters this instance runs with, as its Settings hold them:
 | `max_exposure_bps` | 25% | The most of the vault that may be locked in open trades. |
 | `min_lead_ms` to `max_duration_ms` | 20 s to 20 min | From the quote to the expiry. Rounds of 3, 5 and 15 minutes are sold. |
 | `max_quote_age_ms` | 150 s | How old the quote may be when the transaction can last land. |
-| `refund_delay_ms` | 10 min | After this long without a price, anyone may refund a position. |
+| `refund_delay_ms` | 6 h | After this long without a price, anyone may refund a position. It is what the oracle and a keeper are given to close a priced one: see [Known limits](#known-limits). |
 | `withdraw_delay_ms` | 30 min | The notice a liquidity provider gives. Longer than the longest trade. |
 | `auto_pay_max_bps` | 1% | A due withdrawal is paid without its owner's signature only while at most this much of the vault is locked. |
 | `protocol_fee_bps` | 0.5% | The protocol's part of every stake, set aside in the vault when a position opens. The validator refuses more than 2%. See [What the protocol takes](#what-the-protocol-takes). |
@@ -612,7 +612,7 @@ flowchart LR
   V3 --> B1[("Next blocks<br/>the chain lands in order")]
 ```
 
-Every deposit, trade, settlement and withdrawal spends the one vault UTxO, so they are sequential by construction. The service turns that into a queue. It keeps the transactions it has submitted that are not in a block yet ([`chain.ts`](off-chain/src/service/chain.ts)), treats their outputs as spendable and their inputs as gone, and builds the next transaction on top: the vault output, the trader's account outputs and its own change. A pending transaction that passes the end of its validity without landing is dropped together with everything built on it, and the trades it carried are reported as not placed. One that has been outrun is dropped sooner: when the vault on chain was made by a transaction that is not the service's, the service follows that transaction's inputs back, and if they lead to the vault output its own pending transaction stands on, that transaction can never land and is given up at once, not at the end of its validity. Nothing is given up on a guess: a provider that lags or does not answer proves nothing. On a public network a refused submit is not final: a node that has not yet seen the parent takes the child a moment later, so the service keeps offering it until its validity ends.
+Every deposit, trade, settlement and withdrawal spends the one vault UTxO, so they are sequential by construction. The service turns that into a queue. It keeps the transactions it has submitted that are not in a block yet ([`chain.ts`](off-chain/src/service/chain.ts)), treats their outputs as spendable and their inputs as gone, and builds the next transaction on top: the vault output, the trader's account outputs and its own change. A pending transaction that passes the end of its validity without landing is dropped together with everything built on it, and the trades it carried are reported as not placed. One that has been outrun is dropped sooner: when the vault on chain was made by a transaction that is not the service's, the service follows that transaction's inputs back, and if they lead to the vault output its own pending transaction stands on, that transaction can never land and is given up at once, not at the end of its validity. Nothing is given up on a guess: a provider that lags or does not answer proves nothing. On a public network a refused submit is not final: a node that has not yet seen the parent takes the child a moment later, so the service keeps offering it. For 45 seconds, when everything it stands on is already in a block; until its validity ends, while it waits for another transaction of the service's.
 
 ### A trade's life, on chain and on screen
 
@@ -666,7 +666,7 @@ flowchart TD
 
 The keeper is a loop in the operator service, and it holds no special right: `Settle`, `Refund` and `Withdraw` check prices, times and amounts, never who submits. Anyone holding a signed price can settle, and anyone can refund, or pay a due request while the vault is quiet. The keeper is there so that nobody has to: a win arrives in the trading account and a withdrawal in the wallet without another signature. A request the keeper has failed to pay three times is left to its owner.
 
-A settlement is the one thing the keeper does that somebody gains by stopping, so it is not left to luck. The batch through the vault is the normal path: one transaction for up to six positions. A position whose settlement did not land, because someone spent the vault first, because a node refused it, or because its validity ran out, is not put in another batch. It is closed on its own with [`Decide`](#decide-a-result-nobody-can-hold-up), and so is any priced position still open 90 seconds after its expiry (15 on a devnet). What those leave for the vault goes in with the next settlement, or after a minute in a transaction made for it. A priced position still open three minutes after its expiry is written to the log as an alert, and `GET /v1/health` reports how many are waiting and how many are late (`settlement.late`, which should be 0). With `refund_delay_ms` at hours, that is a signal with time to act on.
+A settlement is the one thing the keeper does that somebody gains by stopping, so it is not left to luck. The batch through the vault is the normal path: one transaction for up to six positions. A position whose settlement did not land, because someone spent the vault first, because a node refused it, or because its validity ran out, is not put in another batch. It is closed on its own with [`Decide`](#decide-a-result-nobody-can-hold-up), and so is any priced position still open 90 seconds after its expiry (15 on a devnet). A settlement that finds its position already closed, by anyone who held the signed price, is dropped as soon as a transaction in a block is seen to have spent that position, and the result is recorded from the oracle's price. And a transaction the ledger refuses, when it stands on nothing of the service's own that is still waiting, is given up after 45 seconds, not at the end of its validity: nothing built behind it waits longer than that. What those leave for the vault goes in with the next settlement, or after a minute in a transaction made for it. A priced position still open three minutes after its expiry is written to the log as an alert, and `GET /v1/health` reports how many are waiting and how many are late (`settlement.late`, which should be 0). With `refund_delay_ms` at hours, that is a signal with time to act on.
 
 ### The vault: two prices and notice
 
@@ -979,7 +979,7 @@ On 12 December 2026 the validators were read line by line at commit [`c1b1c85`](
 
 In scope: [`on-chain/validators/`](on-chain/validators), [`on-chain/lib/tick/`](on-chain/lib/tick) and [`on-chain/lib/protocol_settings.ak`](on-chain/lib/protocol_settings.ak), read against [`spec/tick.md`](spec/tick.md). Off chain, only what a conclusion depended on: where the oracle key signs an `Open`, and how the keeper submits a settlement. The Settings validator of the contracts-library was not reviewed. Line numbers are those of that commit.
 
-**Result.** No way was found to take funds from the vault, a position, a withdrawal request or a trading account, to mint shares or markers without backing, to make one output count twice, or to act without the signature the spec asks for. One finding stood, of medium severity. It has been fixed in the code since, as described under it. The fix was then given to a separate reviewer whose only task was to break it; it found no way through the new path and two gaps of low severity in the older payout rule, both closed the same day ([below](#two-more-of-low-severity-found-while-reviewing-the-fix)).
+**Result.** No way was found to take funds from the vault, a position, a withdrawal request or a trading account, to mint shares or markers without backing, to make one output count twice, or to act without the signature the spec asks for. One finding stood, of medium severity. It has been fixed since, as described under it, and the fixed validators are the ones [deployed](#deployed-on-preprod). The fix was then given to a separate reviewer whose only task was to break it; it found no way through the new path and two gaps of low severity in the older payout rule, both closed the same day ([below](#two-more-of-low-severity-found-while-reviewing-the-fix)).
 
 #### Finding: a lost trade can be refunded when its settlement does not land in time
 
@@ -987,7 +987,7 @@ In scope: [`on-chain/validators/`](on-chain/validators), [`on-chain/lib/tick/`](
 |---|---|
 | Severity | Medium on this instance, where the stablecoin is a faucet token. With a real one it would be high. |
 | Where | `Refund` in [`market.ak`, lines 442 to 464](https://github.com/tuantqse90/caoption/blob/c1b1c854a9dce9502a7c1f1fc1638ac3c01e08db/on-chain/lib/tick/market.ak#L442-L464) |
-| Status | Fixed in the code on 12 December: see *How it was closed*. The instance under [Deployed on preprod](#deployed-on-preprod) still runs the validators as reviewed until it is redeployed. |
+| Status | Fixed on 12 December: see *How it was closed*. The instance under [Deployed on preprod](#deployed-on-preprod) runs the fixed validators. The one the review read is no longer served. |
 
 `Refund` asks one thing of each position: that the transaction's validity starts at or after `expiry + refund_delay_ms`. It needs no signature, and it cannot tell a position the oracle never priced from one whose settlement has not landed yet. The spec presented the refund as the path for a silent oracle; the validator enforces only the delay.
 
@@ -1000,16 +1000,16 @@ What could be taken was bounded by the exposure cap: the reserves of one round, 
 **How it was closed.** Three changes, made together:
 
 - **On chain: a position closes at its signed price without the vault.** A new redeemer on the position, [`Decide`](#decide-a-result-nobody-can-hold-up), in a transaction that has no other script input: the same price proof as `Settle`, the same result, the trader paid in the same transaction. The vault's part stays at the market under the position token, with a datum of its own (`DecidedState`), and the only thing that can spend it is a `Settle` or a `Refund`, which takes all of it into the vault and releases the reserve. So the one transaction that has to land within the delay now spends nothing an attacker can spend ([`decide` and `close_positions` in `market.ak`](on-chain/lib/tick/market.ak)).
-- **Off chain: the keeper does not wait for a settlement that cannot land.** When the vault on chain was made by somebody else's transaction, the service follows that transaction's inputs back to the vault output its own settlement stands on; if they meet, the settlement is given up at once instead of being offered again until its validity ends ([`chain.ts`](off-chain/src/service/chain.ts)). Positions whose settlement missed, and any priced position still open 90 seconds after its expiry, are closed with `Decide`, one transaction each. A priced position still open after three minutes is logged as an alert and counted in `GET /v1/health` ([`service.ts`](off-chain/src/service/service.ts)).
+- **Off chain: the keeper does not wait for a settlement that cannot land.** When the vault on chain was made by somebody else's transaction, the service follows that transaction's inputs back to the vault output its own settlement stands on; if they meet, the settlement is given up at once instead of being offered again until its validity ends ([`chain.ts`](off-chain/src/service/chain.ts)). The same when it is the position that is gone: a `Decide` is anyone's to send, so a settlement can find its position already closed. It is dropped as soon as a transaction in a block is seen to have spent the position, and the result is recorded from the oracle's price. That case was found by running the service, not by reading it: the hosted one, restarted with a settlement on its way, went on offering a settlement of a position that was no longer there. Its first fix was wrong in a way only a public network showed, and is told under [Proof on preprod](#proof-on-preprod). Positions whose settlement missed, and any priced position still open 90 seconds after its expiry, are closed with `Decide`, one transaction each. A priced position still open after three minutes is logged as an alert and counted in `GET /v1/health` ([`service.ts`](off-chain/src/service/service.ts)).
 - **The parameter and the spec.** `refund_delay_ms` goes from 10 minutes to 6 hours on a public network (`just -f off-chain/Justfile set refundDelayMs <ms>` changes it on a running instance). The assumption the refund rests on is now written down: [`spec/tick.md`](spec/tick.md), invariants 9 and 12 and *Trust and known limits*.
 
 **What is left of it.** The refund still asks for no signature, so it is still a rule about time: a position the oracle priced must be closed within the delay. Nobody else can run that clock down any more, so what remains is an assumption about the operator's own side: the oracle and at least one keeper are not both away for six hours. If they are, the trades that expired in that time are refunded, lost ones included. Spending the vault on purpose still delays what needs the vault (new trades, deposits, withdrawals and the vault's own bookkeeping of decided positions) for as long as someone pays for it; it no longer changes any result.
 
-**How the fix was checked.** The new code was read against the spec the same way, and then by a separate reviewer that was given the code and the spec, not the conclusion, and asked to break it: it tried forged and replayed prices, look-alike UTxOs, index tricks, a `Decide` next to every other action, and stranding or double counting what a decided position leaves, about forty mutations and thirteen adversarial tests of its own, and got through none of them. What it did find is in the next section. The fix has 68 Aiken tests of its own, listed in the [attack table](#attacks-and-the-tests-that-refuse-them). A mutation check removes or weakens each check of `decide`, of the taking in and of the payout rule, 26 in all, one at a time: every mutant fails at least one test (the first run of it let one through, a test that passed for the wrong reason; the test was rewritten). On a devnet, the protocol run decides a win and a loss without the vault, refuses a forged price, and has the vault take both in; and the service run replays the attack, a stranger's deposit landing ahead of the keeper's settlement, and requires that the keeper notices on the chain, does not wait for the settlement's validity to end, closes the position in a transaction with no vault input, and that the vault's books come out exact.
+**How the fix was checked.** The new code was read against the spec the same way, and then by a separate reviewer that was given the code and the spec, not the conclusion, and asked to break it: it tried forged and replayed prices, look-alike UTxOs, index tricks, a `Decide` next to every other action, and stranding or double counting what a decided position leaves, about forty mutations and thirteen adversarial tests of its own, and got through none of them. What it did find is in the next section. The fix has 68 Aiken tests of its own, listed in the [attack table](#attacks-and-the-tests-that-refuse-them). A mutation check removes or weakens each check of `decide`, of the taking in and of the payout rule, 26 in all, one at a time: every mutant fails at least one test (the first run of it let one through, a test that passed for the wrong reason; the test was rewritten). On a devnet, the protocol run decides a win and a loss without the vault, refuses a forged price, and has the vault take both in; and the service run replays the attack, a stranger's deposit landing ahead of the keeper's settlement, and requires that the keeper notices on the chain, does not wait for the settlement's validity to end, closes the position in a transaction with no vault input, and that the vault's books come out exact. In the same run a stranger then closes the player's next position with the oracle's price before the keeper's settlement lands: the keeper has to let go of its settlement at once, record the result, and take in what the stranger's transaction left. On preprod the attack was then played against the deployed instance and its hosted service, with the same end: [the review's attack, replayed](#the-reviews-attack-replayed).
 
 #### Two more, of low severity, found while reviewing the fix
 
-Both are in the rule that says what a payout output is, which the first review had passed. Neither needs `Decide`, but `Decide` made both cheaper to use, because it needs no vault. Both are closed in the validators of 12 December, and wait for the same redeployment as the fix above.
+Both are in the rule that says what a payout output is, which the first review had passed. Neither needs `Decide`, but `Decide` made both cheaper to use, because it needs no vault. Both are closed in the validators of 12 December, deployed with the fix above.
 
 | | One payout for two markets | A payout with something added |
 |---|---|---|
@@ -1083,26 +1083,63 @@ A pause stops new trades only. Open positions still settle, refunds still work, 
 
 ## Proof on preprod
 
-A session on the deployed instance, played through the hosted service's API by a script that only signs (`just -f off-chain/Justfile smoke https://caoption.nerfdev.com 3 wait`), with live prices:
+A session on the deployed instance, played through the hosted service's API by a script that only signs (`just -f off-chain/Justfile smoke https://caoption.nerfdev.com 3 wait`), with live prices, on 12 December 2026 from 15:40 UTC:
 
 | Step | Transaction |
 |------|-------------|
-| Faucet: 1,000 tUSD and test ADA to a new wallet | [`498e5453…52a6e6`](https://preprod.cardanoscan.io/transaction/498e5453c697d89226ac09df6c0a2c0c7e1d728ffdc2c059f17f045f5b52a6e6) |
-| Trading account opened with 100 tUSD and a trading key | [`bba6a6c1…a428a4`](https://preprod.cardanoscan.io/transaction/bba6a6c165a03d10dd9c4a2654d54e4a493036b8e4f4f18c02e02969b6a428a4) |
-| One tap: ADA/USD Higher, 5 tUSD at 0.12505 | [`57fdcd89…7e7ac1`](https://preprod.cardanoscan.io/transaction/57fdcd8967994110232d9d37f116b999066b2594bf8ff79dca3429602d7e7ac1) |
-| One tap: BTC/USD Lower, 5 tUSD at 47,644.61 | [`ddfd5bb9…583505`](https://preprod.cardanoscan.io/transaction/ddfd5bb9827e70acde5ebe311c4d2b918af7bcc033ff67ab603589af00583505) |
-| One tap: ETH/USD Higher, 5 tUSD at 1,462.24 | [`5948c83f…4684f0`](https://preprod.cardanoscan.io/transaction/5948c83fd2099292d59c6e6ab6b2db6a8c95d95d6d4b5ad30f995974064684f0) |
-| Settlement of all three at 10:12:00 UTC: a tie (stake back), a loss (5 tUSD to the vault), a win (9.10 tUSD) | [`b86b1d99…3292ba`](https://preprod.cardanoscan.io/transaction/b86b1d99c7bf565d12d22a3c33e49d46a70f95a535ef0b9172ba7ffa763292ba) |
-| Account withdrawn to the wallet: 99.10 tUSD | [`05c98e53…31a0a0`](https://preprod.cardanoscan.io/transaction/05c98e53c592d2ea3327e2add0f1440d17ce641934e940f49649a1c33b31a0a0) |
-| Liquidity: 200 tUSD into the vault for shares | [`7765d64d…114a39`](https://preprod.cardanoscan.io/transaction/7765d64da4d409e349865426438ef556c065bd851b6e4037072c438741114a39) |
-| Withdrawal requested for half of the shares, payable from 10:47:41 UTC | [`ecf7c76b…02fe58`](https://preprod.cardanoscan.io/transaction/ecf7c76b0b2b5a6bdd2d9abdafd59196e8b7461ab28516193d33a5c74f02fe58) |
-| Request cancelled by its owner: the shares are back | [`d3af3ec1…cc2dc2`](https://preprod.cardanoscan.io/transaction/d3af3ec17185edc3deb3535c7ae4a5524032c79c3e3a09647ba8e87761cc2dc2) |
-| Withdrawal requested for all of the shares, payable from 10:47:44 UTC | [`6de1a19f…76185d`](https://preprod.cardanoscan.io/transaction/6de1a19f5fe3a459399f2c62da25f63fbdd26da4600d3b2abeaf3a68a276185d) |
-| Paid by the keeper at 10:50 UTC: 200.32 tUSD to the wallet, which signed nothing | [`49d1fa3f…2b645b`](https://preprod.cardanoscan.io/transaction/49d1fa3f858ff567023be4fee29659a52f02ce7de43f00698f46d408b92b645b) |
+| Faucet: 1,000 tUSD and test ADA to a new wallet | [`21748d7b…30bb5c`](https://preprod.cardanoscan.io/transaction/21748d7b452677d6c68ad48b725a5d33bea798014cee2efddb1033398b30bb5c) |
+| Trading account opened with 100 tUSD and a trading key | [`161aa1c6…7451e3`](https://preprod.cardanoscan.io/transaction/161aa1c679d2bc3401c79b526cd38e90f7e7da0a7e4e6b1bfa6fd555e67451e3) |
+| One tap: ADA/USD Higher, 5 tUSD at 0.12585 | [`85cf1d4e…18d4a6`](https://preprod.cardanoscan.io/transaction/85cf1d4e78cafc0ae4e9004b15525dc5261edcdae5407458265a2ff11b18d4a6) |
+| One tap: BTC/USD Lower, 5 tUSD at 48,127.99 | [`7193cd29…aea099`](https://preprod.cardanoscan.io/transaction/7193cd29b1ac3e55109f9774c0779f91a6a4ae019c7367ffdffdfb67b2aea099) |
+| One tap: ETH/USD Higher, 5 tUSD at 1,472.71 | [`9ea82b3a…74e4a5`](https://preprod.cardanoscan.io/transaction/9ea82b3a13d481d2cbe1388f326064834c24d86acced7f66d9de3f9c5274e4a5) |
+| Settlement of all three, ended at 15:45:00 UTC: a tie (stake back), a win (9.50 tUSD), a loss (5 tUSD to the vault) | [`7490182a…8b4647`](https://preprod.cardanoscan.io/transaction/7490182ad6556b1bf44f789ed8e4a8db3a1f1c077d0360ed48b1663c038b4647) |
+| Account withdrawn to the wallet: 99.50 tUSD | [`3fd52803…e43ddd`](https://preprod.cardanoscan.io/transaction/3fd5280394e650f31c958dbe5d79c06fecd60f6d7a15d1839672dbc485e43ddd) |
+| Liquidity: 200 tUSD into the vault for 199.95 shares | [`9d990fb4…65930d`](https://preprod.cardanoscan.io/transaction/9d990fb4ad3bcd20fa51c3768d608a5c69a458dd1e797ca7cebed2f67565930d) |
+| Withdrawal requested for half of the shares, payable from 16:20:57 UTC | [`ec018c8b…815ea2`](https://preprod.cardanoscan.io/transaction/ec018c8b4b8c953f6d533dbcf42380d09995ffcf02d2642e3565585c60815ea2) |
+| Request cancelled by its owner: the shares are back | [`c265cfce…da7ce3`](https://preprod.cardanoscan.io/transaction/c265cfceddc6f8123cf0130500e6a7d91df364d69eb4a2baaf9cfa0cffda7ce3) |
+| Withdrawal requested for all of the shares, payable from 16:20:59 UTC | [`900cbb2e…53fa9c`](https://preprod.cardanoscan.io/transaction/900cbb2e632e7ef307bade3425a4b1dbf70ac3d5f8c05aacdbd1e8c11e53fa9c) |
+| Paid by the keeper: 200.01 tUSD to the wallet, which signed nothing | [`9d6ce8a0…6e240e`](https://preprod.cardanoscan.io/transaction/9d6ce8a0e7a6bfa34655493501e4f0802664be7db04c0828b4219086146e240e) |
 
-The three trades were sent within six seconds, each built on the unconfirmed outputs of the one before, the first on those of the account funding. Between the two requests the script asked to be paid at once; the service refused (`NOT_DUE`), as the validator would have.
+The faucet grant, the account funding and the three trades are in one block, that of 15:41:06 UTC: the trades were sent in 11.8 seconds, each built on the unconfirmed outputs of the one before, the first on those of the account funding. Between the two requests the script asked to be paid at once; the service refused (`NOT_DUE`), as the validator would have. The last request was due at 16:20:59 and is paid in the block of 16:21:17.
 
-The last request was due at 10:47:44 and paid at 10:50, and that gap is the owner rule at work. Two opposite trades of 500 tUSD, placed through the hosted app, were open from 10:44 to 10:50: 840 tUSD set aside, more than 1% of the vault, and an exit price of 0.9835 against a share price of 1.0000. The keeper is not allowed to pay anyone out at that price, so it waited, and paid in the transaction after their settlement. A request made in the app that came due in the same minutes shows the other half of the rule: its owner could, and did, take it at once.
+### The review's attack, replayed
+
+The [finding of the security review](#security-review) was that a trader who lost could keep the keeper's settlement out of the chain, by spending the vault first, until an unsigned refund opened. On this instance a stranger's wallet did that, through the public API and the chain, on 12 December from 16:08 UTC. It is the play of the devnet scenario in [`service.integration.test.ts`](off-chain/src/service/service.integration.test.ts), against the hosted service:
+
+| Step | Transaction |
+|------|-------------|
+| A trade from a new trading account: ADA/USD Higher, 5 tUSD, ending 16:12:00 UTC | [`95938651…bc6b60`](https://preprod.cardanoscan.io/transaction/95938651f273348f325811bdb6fd30cfc36587d991f725165542c1ba58bc6b60) |
+| The attacker's deposit of 1 tUSD into the vault, sent six seconds before the end | [`56a94f4e…11a3b1`](https://preprod.cardanoscan.io/transaction/56a94f4eba633761a8cfae4093fb2b558639dbaa8b4e0794bc86e038d411a3b1) |
+| The trade, a loss, closed by `Decide` at the oracle's price: no vault among its inputs | [`ad318d0f…d4171a`](https://preprod.cardanoscan.io/transaction/ad318d0f08086379016b39ef07554b86aea3256a7706c2ff36b6adbb31d4171a) |
+| Two other positions of that round, closed the same way: a tie and a loss | [`bad61af3…0550ab`](https://preprod.cardanoscan.io/transaction/bad61af3f8e6f92b5f19d93e73588cfc6fe89084899198da5c6f5fa5690550ab), [`b5ed37ae…9acc7f`](https://preprod.cardanoscan.io/transaction/b5ed37ae1a24a82f6d35326931a4306d781a85e2e1364432c7ce425aa69acc7f) |
+| The attacker's second deposit, in the same block as the three closes | [`d61c5414…eb348f`](https://preprod.cardanoscan.io/transaction/d61c541463a43ac8be7d687f320db978c36f9d69b4f02eb242d58d1de4eb348f) |
+| What the three left, 26.30 tUSD, taken into the vault by the keeper, and the three position tokens burnt | [`2ebe8ced…acc531`](https://preprod.cardanoscan.io/transaction/2ebe8ced45866bc0621ceb0e026a6d775df00f0f33b8825884e0ba3ac2acc531) |
+
+The keeper's settlement of that round (`5d4be093…`, in no block) stood on the vault output the first deposit spent, and the node refused it. By 16:12:19 the service had found the deposit on chain among the transactions that made the vault, and dropped the settlement; by 16:12:22 it had sent the three `Decide`s. They are in the next block, at 16:13:06. The second deposit is in that block too, and changed nothing: a `Decide` spends nothing a stranger can spend.
+
+### What preprod showed that the devnet had not
+
+Two faults of the service in this instance's first hour. Neither is in the validators, and no funds moved wrongly.
+
+- **Two live transactions given up.** At 15:46:04 UTC the service dropped the cancellation and the second request of the session above, seconds after sending them. Both are in the block of 15:46:26. The check for a position or a request that somebody else has spent believed a listing that did not show an output yet: the provider's listing of an address ran 8 to 15 seconds behind its own index of transactions. The check now asks for a transaction in a block that spent the output (`goneBy` in [`chain.ts`](off-chain/src/service/chain.ts)).
+- **One refused transaction held the rest.** From 15:46:53 a node refused a trade (`e44e4828…`, in no block). The service offered it again until its validity ended, two and a half minutes, and built four more trades and a settlement behind it. None reached a block, and no stake left an account. The position that came due meanwhile was closed without the vault as soon as the settlement was given up ([`99814640…2fb891`](https://preprod.cardanoscan.io/transaction/99814640c8ae5274b9eaf8bbab389a6c033769be60bf52d40dd7bd8d1d2fb891)), and taken in ([`49d7fc37…ea976e`](https://preprod.cardanoscan.io/transaction/49d7fc374e8f438a0cd1b7258add81cb02e0f8951cccf2b25c8fd5ded0ea976e)). Why the node refused that trade is not known: the log kept the library's sentence, not the node's. It now keeps the node's own words, and a refused transaction that stands on nothing of the service's own is given up after 45 seconds.
+
+The service was rebuilt with both changes at 16:08 UTC, before the replay above.
+
+### The pause switch
+
+Exercised on the deployed instance through the contracts-library Settings (`just -f off-chain/Justfile pause`, then `unpause`). The instance is unpaused.
+
+| Settings update | Transaction |
+|-----------------|-------------|
+| Propose `pause_protocol = true` | [`39c778d2…a8f348`](https://preprod.cardanoscan.io/transaction/39c778d2a37d8a051fdaa92ddef314c14856d67b12f823bc2648e131b1a8f348) |
+| Apply it: the protocol is paused | [`bc66ee9b…9fddf2`](https://preprod.cardanoscan.io/transaction/bc66ee9b0b4d4e1adfc0a0900d394b20fe4f8092739c3431231772d61c9fddf2) |
+| Propose `pause_protocol = false` | [`5b9e4a48…d04977`](https://preprod.cardanoscan.io/transaction/5b9e4a4845266c244497c54718ea3ea55d90b7dc923ca9d90f8aac2060d04977) |
+| Apply it: trading is open again | [`73202ba6…4baf7f`](https://preprod.cardanoscan.io/transaction/73202ba6836665429c67081ced3679659a6d38b3e6c02ddb544afe6eff4baf7f) |
+
+### The owner rule, on the instance this one replaced
+
+The same script, on the previous instance earlier that day, showed the keeper holding a payment back: a request due at 10:47:44 UTC ([`6de1a19f…76185d`](https://preprod.cardanoscan.io/transaction/6de1a19f5fe3a459399f2c62da25f63fbdd26da4600d3b2abeaf3a68a276185d)) was paid at 10:50 ([`49d1fa3f…2b645b`](https://preprod.cardanoscan.io/transaction/49d1fa3f858ff567023be4fee29659a52f02ce7de43f00698f46d408b92b645b)). Two opposite trades of 500 tUSD, placed through the hosted app, were open from 10:44 to 10:50: 840 tUSD set aside, more than 1% of the vault, and an exit price of 0.9835 against a share price of 1.0000. The keeper is not allowed to pay anyone out at that price, so it waited, and paid in the transaction after their settlement. A request made in the app that came due in the same minutes shows the other half of the rule: its owner could, and did, take it at once.
 
 | In the app, while those trades were open | Transaction |
 |------------------------------------------|-------------|
@@ -1110,15 +1147,6 @@ The last request was due at 10:47:44 and paid at 10:50, and that gap is the owne
 | Lower, 500 tUSD on BTC/USD | [`9d031e96…7ba179`](https://preprod.cardanoscan.io/transaction/9d031e96a81b86f92f50205a3e2ef538b3257b46cf9a00d6c63defe1c97ba179) |
 | A due request taken by its owner at the exit price: 98.36 tUSD for 100.02 shares | [`c4fd082c…a0e589`](https://preprod.cardanoscan.io/transaction/c4fd082c49ea2074705a2faa7e3caf288a7861177fb182ccd94683cfa6a0e589) |
 | Settlement of the two trades at 10:50:00 UTC | [`e644bfae…591c41`](https://preprod.cardanoscan.io/transaction/e644bfaef374f64ffead98c49cf0658b9ecf135349151244b5002ce21b591c41) |
-
-The pause switch, exercised on the same instance through the contracts-library Settings (`just -f off-chain/Justfile pause`, then `unpause`). The instance is unpaused.
-
-| Settings update | Transaction |
-|-----------------|-------------|
-| Propose `pause_protocol = true` | [`22ee0873…427348`](https://preprod.cardanoscan.io/transaction/22ee0873e1fc9e38d62a3a9900b3d24b69ae65c20e45343eab4e0285d8427348) |
-| Apply it: the protocol is paused | [`3800a500…cc7b76`](https://preprod.cardanoscan.io/transaction/3800a5003411546aad8bc9e707f21b9fb605c152bd7b51a56a49f59109cc7b76) |
-| Propose `pause_protocol = false` | [`ec4b8dc5…04dc88`](https://preprod.cardanoscan.io/transaction/ec4b8dc552a4be80f39607218227b81656aec8faa17aa82404b1d974d604dc88) |
-| Apply it: trading is open again | [`dba0b218…1a8074`](https://preprod.cardanoscan.io/transaction/dba0b2188e18ff6c1603ea5bb81083566b1ba814d53048aed8da2102f71a8074) |
 
 ## Tests
 
