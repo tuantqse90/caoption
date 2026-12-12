@@ -4,7 +4,8 @@ import { clock, durationLabel } from "../lib/grid";
 import { toBig, usd } from "../lib/money";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { priceSourceText, type Route } from "../store/store";
-import { Coin, IconChart, IconChevron, IconCoins, IconHistory, IconMenu, IconPortfolio, IconUser, IconVault, IconWallet, Logo, Wordmark } from "./icons";
+import { Coin, IconChart, IconChevron, IconCoins, IconHistory, IconMenu, IconPortfolio, IconTrophy, IconUser, IconVault, IconWallet, Logo, Wordmark } from "./icons";
+import { Avatar } from "./Social";
 import { Spark } from "./Screens";
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -12,6 +13,7 @@ const MONTHS = ["January", "February", "March", "April", "May", "June", "July", 
 const RAIL: { route: Route; label: string; icon: typeof IconChart }[] = [
   { route: "trade", label: "Trade", icon: IconChart },
   { route: "history", label: "History", icon: IconHistory },
+  { route: "leaders", label: "Leaders", icon: IconTrophy },
   { route: "vault", label: "Vault", icon: IconVault },
   { route: "wallet", label: "Wallet", icon: IconWallet },
   { route: "account", label: "Account", icon: IconUser },
@@ -57,7 +59,7 @@ function FeedTabs() {
 
 function Header() {
   const store = useStore();
-  const { wallet } = useAppState();
+  const { wallet, social } = useAppState();
   const { total, label } = useBalance();
   return (
     <header className="top">
@@ -68,8 +70,13 @@ function Header() {
       <span className="grow" />
       {wallet ? (
         <>
-          <button className="avatar q" onClick={() => store.go("account")} aria-label="Account">
-            <IconUser size={20} />
+          <button
+            className="avatar q"
+            onClick={() => store.open({ kind: "profile" })}
+            aria-label={social?.you ? `Your profile: ${social.you.name}` : "Your profile"}
+            title={social?.you?.name}
+          >
+            {social?.you ? <Avatar player={social.you} size={40} /> : <IconUser size={20} />}
           </button>
           <button className="balance q" onClick={() => store.go("wallet")}>
             <span>{label}</span>

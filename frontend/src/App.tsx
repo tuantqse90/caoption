@@ -6,9 +6,10 @@ import { Logo, Spinner } from "./ui/icons";
 import { AccountScreen, HistoryScreen, VaultScreen, WalletScreen, Welcome } from "./ui/Screens";
 import { Sheets } from "./ui/Sheets";
 import { Notices, Shell, SimBanner } from "./ui/Shell";
+import { LeadersScreen } from "./ui/Social";
 import { TradeScreen } from "./ui/Trade";
 
-const ROUTES: readonly Route[] = ["trade", "history", "vault", "wallet", "account"];
+const ROUTES: readonly Route[] = ["trade", "history", "leaders", "vault", "wallet", "account"];
 
 function routeOfHash(): Route | null {
   const name = window.location.hash.replace(/^#\/?/, "");
@@ -37,7 +38,7 @@ export function App() {
   if (state.phase === "loading") {
     return (
       <div className="splash">
-        <Logo size={44} />
+        <Logo size={52} />
         <Spinner size={22} />
       </div>
     );
@@ -58,6 +59,9 @@ export function App() {
   switch (state.route) {
     case "history":
       screen = <HistoryScreen />;
+      break;
+    case "leaders":
+      screen = <LeadersScreen />;
       break;
     case "vault":
       screen = <VaultScreen />;

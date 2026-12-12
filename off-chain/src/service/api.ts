@@ -102,6 +102,12 @@ export function createApi(
           return service.listPositions(keyHash(query.get("owner")));
         case "GET /v1/vault":
           return service.vault(query.get("address") ?? undefined);
+        case "GET /v1/social": {
+          const owner = query.get("owner");
+          return service.socialOf(owner === null ? undefined : keyHash(owner));
+        }
+        case "POST /v1/profile":
+          return service.setProfile(await readJson(request));
         case "POST /v1/faucet":
           return service.faucet(await readJson(request), clientOf(request, options.trustProxy === true));
         case "POST /v1/tx/build":

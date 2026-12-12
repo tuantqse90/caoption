@@ -61,6 +61,8 @@ export type Config = {
   faucet: { tusd: string; ada: string | null };
   /** Expected time to a block. */
   blockTimeMs: number;
+  /** The pictures a profile can wear. */
+  avatars: string[];
 };
 
 export type PositionState =
@@ -122,6 +124,8 @@ export type VaultDay = {
   kept: string;
   /** What the vault added to winning trades' stakes. */
   paid: string;
+  /** How many of those trades were the service's own bots'. */
+  bots: number;
 };
 
 /** Shares on their way out of the vault: locked until `claimableAt`, then paid. */
@@ -163,6 +167,77 @@ export type Vault = {
 
 /** A withdrawal request was paid. */
 export type WithdrawalPaid = { id: string; shares: string; amount: string; txHash: string };
+
+/** Who somebody is on screen. A name is a label: only `owner` identifies. */
+export type Player = {
+  /** Payment key hash. */
+  owner: string;
+  name: string;
+  /** One character: an emoji. */
+  avatar: string;
+  /** One of the service's own bots. */
+  bot: boolean;
+};
+
+export type Profile = Player & {
+  /** Whether the owner chose this name; false: the default for their key. */
+  custom: boolean;
+};
+
+/** Something that just happened, as everybody sees it. */
+export type FeedEvent = Player & {
+  id: string;
+  t: number;
+  kind: "open" | "won" | "lost" | "tie" | "deposit";
+  feed: string | null;
+  side: Side | null;
+  /** What was staked, for a trade. */
+  stake: string | null;
+  /** A win: what the vault added to the stake. A deposit: what went in. */
+  amount: string | null;
+  txHash: string | null;
+};
+
+export type LeaderWindow = "day" | "week" | "all";
+
+export type LeaderRow = Player & {
+  rank: number;
+  trades: number;
+  wins: number;
+  staked: string;
+  /** Winnings less lost stakes over the window; can be negative. */
+  pnl: string;
+  /** Wins in a row, up to now. */
+  streak: number;
+};
+
+export type Social = {
+  /** Newest first. */
+  feed: FeedEvent[];
+  /** The top of each window, the most profit first. */
+  leaders: Record<LeaderWindow, LeaderRow[]>;
+  /** The owner asked about: their profile and their own rows; null: nobody. */
+  you: (Profile & { rows: Record<LeaderWindow, LeaderRow | null> }) | null;
+  /** Apps listening right now. */
+  online: number;
+  /** Owners with a trade on record. */
+  players: number;
+  /** How many of the names are the service's own bots. */
+  bots: number;
+};
+
+/**
+ * A change of name and picture, signed over `profileMessage` by the owner's
+ * key or by the trading key the owner's account names.
+ */
+export type ProfileRequest = {
+  owner: string;
+  name: string;
+  avatar: string;
+  issuedAt: number;
+  vkey: string;
+  signature: string;
+};
 
 export type PricePoint = [t: number, price: number];
 export type PriceEvent = { feed: string; price: number; t: number };
@@ -227,6 +302,10 @@ export type StreamHandlers = {
   balance?: (balance: Balance) => void;
   vault?: (vault: Vault) => void;
   withdrawal?: (paid: WithdrawalPaid) => void;
+  /** Somebody traded, a trade ended, liquidity went in: everybody hears it. */
+  feed?: (event: FeedEvent) => void;
+  /** Somebody changed their name or picture. */
+  profile?: (profile: Profile) => void;
   /** The connection opened (true) or dropped (false). */
   status?: (connected: boolean) => void;
 };
@@ -277,4 +356,7 @@ export interface ApiClient {
   submitTx(request: SubmitRequest): Promise<SubmitResponse>;
   trade(request: TradeRequest): Promise<TradeResponse>;
   tradeSign(request: TradeSignRequest): Promise<{ position: Position }>;
+  /** The feed and the leaderboard; with an owner, their profile and rows too. */
+  social(owner?: string): Promise<Social>;
+  setProfile(request: ProfileRequest): Promise<{ profile: Profile }>;
 }

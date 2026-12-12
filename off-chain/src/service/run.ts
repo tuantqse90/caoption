@@ -24,6 +24,7 @@ import { keyPairFrom } from "../oracle/sign.js";
 import { BinanceSource, FEEDS, Oracle, type PriceSource, SimSource } from "../oracle/source.js";
 import { Tick } from "../protocol/tick.js";
 import { createApi } from "./api.js";
+import { Bots, PERSONAS } from "./bots.js";
 import { NO_LIMITS, PUBLIC_LIMITS } from "./limits.js";
 import { type Duration, PRICE_HISTORY_SECONDS, Service } from "./service.js";
 
@@ -244,6 +245,43 @@ export function publishEnv(values: Record<string, string>): void {
   writeFileSync(path, text.length > 0 ? `${text}\n` : "");
 }
 
+/** The house bots a service runs. Left out, or a count of 0 and no target: none. */
+export type BotsConfig = {
+  /** How many of the traders run. */
+  count: number;
+  /** One trade about this often, all bots together. */
+  everyMs: number;
+  /** The liquidity bot deposits until the vault holds this much; 0: no liquidity bot. */
+  vaultTarget: bigint;
+  /** The bots stand still while the operator holds less ADA than this. */
+  minOperatorLovelace: bigint;
+};
+
+/**
+ * The bots asked for in the environment: `BOTS` (how many trade, up to
+ * eight), `BOTS_EVERY_SECONDS` (one trade about this often, default 180),
+ * `BOTS_VAULT_TARGET` (tUSD the liquidity bot fills the vault to) and
+ * `BOTS_MIN_OPERATOR_ADA` (default 1500). Nothing set: no bots.
+ */
+export function botsFromEnv(env: NodeJS.ProcessEnv = process.env): BotsConfig | undefined {
+  const number = (key: string, fallback: number): number => {
+    const text = (env[key] ?? "").trim();
+    if (text === "") return fallback;
+    const value = Number(text);
+    if (!Number.isFinite(value) || value < 0) throw new Error(`${key} is a number, 0 or more`);
+    return value;
+  };
+  const count = Math.min(PERSONAS.length, Math.floor(number("BOTS", 0)));
+  const vaultTarget = BigInt(Math.floor(number("BOTS_VAULT_TARGET", 0))) * TUSD;
+  if (count === 0 && vaultTarget === 0n) return undefined;
+  return {
+    count,
+    everyMs: Math.max(5, number("BOTS_EVERY_SECONDS", 180)) * 1000,
+    vaultTarget,
+    minOperatorLovelace: BigInt(Math.floor(number("BOTS_MIN_OPERATOR_ADA", 1_500))) * 1_000_000n,
+  };
+}
+
 export type Running = {
   service: Service;
   oracle: Oracle;
@@ -265,6 +303,8 @@ export type ServeOptions = {
    * of failing.
    */
   autoDeploy?: boolean;
+  /** The house bots to run. Left out: none. */
+  bots?: BotsConfig;
 };
 
 /** Start the service on a deployed instance: API, price feed and keeper. */
@@ -338,6 +378,28 @@ export async function startService(
     devnet ? 1_000 : 5_000,
   );
 
+  // The house bots, when asked for: players like any other, marked as bots.
+  let botsTimer: ReturnType<typeof setInterval> | undefined;
+  if (options.bots !== undefined) {
+    const bots = new Bots({
+      host: service,
+      // Their keys come from the oracle's secret, hashed: the same bots after
+      // every restart, and no further secret to keep.
+      seed: env.oracleKey,
+      networkId: env.networkId,
+      ...options.bots,
+      waitMs: devnet ? 4_000 : 45_000,
+      log,
+    });
+    const profiles = bots.profiles();
+    service.social.setBots(profiles);
+    botsTimer = setInterval(
+      () => void bots.step().catch((error) => log(`Bots: ${error instanceof Error ? error.message : String(error)}`)),
+      devnet ? 1_000 : 5_000,
+    );
+    log(`House bots: ${profiles.map((p) => p.name).join(", ")}`);
+  }
+
   // TRUST_PROXY=1: the service sits behind a reverse proxy or a tunnel, and the
   // caller's address is the one the proxy reports.
   const server = createApi(service, log, { trustProxy: (process.env.TRUST_PROXY ?? "").trim() === "1" });
@@ -366,6 +428,7 @@ export async function startService(
     url,
     stop: async () => {
       clearInterval(keeper);
+      clearInterval(botsTimer);
       oracle.stop();
       if (options.publish) publishEnv({ API_URL: "", API_PORT: "" });
       server.closeAllConnections();

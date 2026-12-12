@@ -203,6 +203,8 @@ funds can always leave.
 | `src/service/chain.ts` | Pending overlay: spent and created outputs of unconfirmed transactions. |
 | `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle and refund in batches, pay the withdrawal requests that are due). |
 | `src/service/performance.ts` | The vault's record: share price samples, the yearly figure, the last day of trades. |
+| `src/service/social.ts` | Names and pictures, the feed of what everybody does, and the leaderboard (24 hours, 7 days, all time). |
+| `src/service/bots.ts` | The house bots, off unless asked for (`BOTS`): demo traders with their own keys that trade through the same calls as the web app, and a liquidity bot. Marked as bots wherever they show. |
 | `src/service/api.ts` | HTTP + SSE server. |
 | `src/service/run.ts` | Start-up: connect, deploy on a devnet, publish `API_URL`. |
 | `src/node.ts`, `src/cli.ts` | Environment, deployment file, commands. |
@@ -274,7 +276,8 @@ GET  /v1/config            -> {
   durations: [{ seconds: 180, cutoff: 90 }, { seconds: 300, cutoff: 90 }, { seconds: 900, cutoff: 120 }],
   quoteHoldMs: number,                // how long a wallet-signed quote is held
   faucet:  { tusd: string, ada: string | null },
-  blockTimeMs: number                 // expected time to a block, for the UI
+  blockTimeMs: number,                // expected time to a block, for the UI
+  avatars: string[]                   // the pictures a profile may take
 }
 
 GET  /v1/stream?owner=<keyHash>       (text/event-stream)
@@ -284,6 +287,9 @@ GET  /v1/stream?owner=<keyHash>       (text/event-stream)
   event: vault     data: Vault         // the listener's own when it holds shares or
                                        //   requests (address set), else the shared one
   event: withdrawal data: { id, shares, amount, txHash }   // the owner's request was paid
+  event: feed      data: FeedEvent     // to everybody: a trade was sent or ended,
+                                       //   liquidity went into the vault
+  event: profile   data: Profile       // to everybody: somebody took a name
 
 GET  /v1/prices?feed=<id>&seconds=<n> -> { feed, points: [[t, price], ...] }
   // n up to 21,600: the six hours the chart can be dragged back through
@@ -317,7 +323,8 @@ GET  /v1/vault?address=<addr>         -> Vault
             autoPay: boolean,          // a due request is paid without its owner right now
             openPositions: number, exposureBps: number,
             performance: { since, sharePriceThen, change, apy: number | null } | null,
-            day: { trades: number, staked, kept, paid },    // trades ended in the last 24 h
+            day: { trades: number, staked, kept, paid,      // trades ended in the last 24 h
+                   bots: number },                          //   how many of them the house bots placed
             yourShares: string, yourValue: string,          // at the exit price
             requests: [{ id, shares, value, claimableAt, state: "waiting" | "due" }] }
 
@@ -354,6 +361,36 @@ POST /v1/trade      { owner, feed, side, stake, duration }
                                       -> { id, txHash, position: Position }   // state "sending"
 POST /v1/trade/sign { id, vkey, signature }       // Ed25519 signature of the 32 bytes of txHash
                                       -> { position: Position }
+
+Everybody else: names, the feed, the leaderboard.
+
+GET  /v1/social?owner=<keyHash>       -> {
+  feed:    FeedEvent[],               // the last 40, newest first, under each player's current name
+  leaders: { day: LeaderRow[], week: LeaderRow[], all: LeaderRow[] },   // 20 each, by profit
+  you:     (Profile & { rows: { day, week, all: LeaderRow | null } }) | null,   // with `owner`
+  online:  number,                    // streams open right now
+  players: number,                    // everybody with a finished trade
+  bots:    number                     // how many house bots this service runs
+}
+  Player    = { owner, name, avatar, bot: boolean }
+  Profile   = Player & { custom: boolean }          // false: the name made from the key
+  FeedEvent = Player & { id, t, kind: "open" | "won" | "lost" | "tie" | "deposit",
+                         feed: string | null, side: "higher" | "lower" | null,
+                         stake: string | null,
+                         amount: string | null,     // won: what the vault added; deposit: how much
+                         txHash: string | null }
+  LeaderRow = Player & { rank, trades, wins, staked, pnl, streak }
+              // pnl: what the vault added to winning trades, less the stakes of losing ones
+
+POST /v1/profile  { owner, name, avatar, issuedAt, vkey, signature }   -> { profile: Profile }
+  The signature is Ed25519 over the UTF-8 bytes of
+    "CAOPTION profile\n<owner>\n<issuedAt>\n<avatar>\n<name>"
+  by the owner's payment key, or by the trading key its account names now.
+  `issuedAt` is within ten minutes of the service's clock (else 400 STALE) and
+  later than the owner's last change (else 409 STALE), so a signed change
+  cannot be sent twice. 400 BAD_SIGNATURE, 403 NOT_YOURS, 400 BAD_NAME (2 to
+  20 letters, digits, spaces, dots, dashes, underscores; not a bot's name),
+  400 BAD_AVATAR, 429 SLOW_DOWN (six changes an hour).
 ```
 
 `owner` is a payment key hash (28 bytes hex). A CIP-30 wallet signs with
@@ -415,7 +452,15 @@ Welcome and connect; Trade (chart, ticket, open positions, history); One tap
 setup; Wallet with deposit and withdraw between wallet and trading account;
 test faucet; Vault with its record (APY, the last day), deposit, withdrawal
 requests and their countdown; trade details with both
-transactions; Account. Desktop and phone layouts.
+transactions; Account; Leaderboard with the live feed and the profile sheet.
+Desktop and phone layouts.
+
+What everybody does shows on everybody's screen: a live column next to the
+open trades (one line above the ticket on a phone), fed by the stream's `feed`
+events. Every wallet has a name and a picture made from its key, and can take
+its own: the change is signed by the trading key, or by the wallet kept in the
+browser; a CIP-30 wallet signs transactions only, so it turns one tap on first.
+A house bot carries a BOT tag wherever its name shows.
 
 Wallets: CIP-30 (`window.cardano.*`) and a wallet in the browser (an Ed25519
 key in localStorage with an enterprise address) so the app is usable without an

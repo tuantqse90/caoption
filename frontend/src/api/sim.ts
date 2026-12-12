@@ -1,7 +1,8 @@
 import { expiryFor } from "../lib/grid";
 import { isHex } from "../lib/hex";
-import { keyHash, paymentKeyHash, verifyTxHash } from "../lib/keys";
+import { keyHash, paymentKeyHash, verifyText, verifyTxHash } from "../lib/keys";
 import { mulBps, toBig, tusd } from "../lib/money";
+import { AVATARS, defaultProfile, nameProblem, profileMessage } from "../lib/social";
 import {
   ApiError,
   type ApiClient,
@@ -11,11 +12,17 @@ import {
   type Config,
   type Draft,
   type FaucetResponse,
+  type FeedEvent,
   type Health,
+  type LeaderRow,
+  type Player,
   type Position,
   type PricePoint,
+  type Profile,
+  type ProfileRequest,
   type Session,
   type Side,
+  type Social,
   type StreamHandlers,
   type SubmitRequest,
   type SubmitResponse,
@@ -48,7 +55,29 @@ export type SimOptions = {
   latencyMs?: number;
   /** Share of submits answered with "the vault moved, sign again", 0 to 1. */
   rebuildRate?: number;
+  /**
+   * Other players: made-up bots that trade now and then, so the feed and the
+   * leaderboard have somebody in them. Their trades are told and counted but
+   * never touch the vault. Off unless asked for.
+   */
+  crowd?: boolean;
 };
+
+/** The simulation's other players, named as the real service names its bots. */
+const CROWD: { name: string; avatar: string }[] = [
+  { name: "Charles Hodlskinson", avatar: "🧔" },
+  { name: "Bill Bytes", avatar: "💾" },
+  { name: "Elon Tusk", avatar: "🚀" },
+  { name: "Warren Bullfett", avatar: "🍔" },
+  { name: "Satoshi Nakamoon", avatar: "👻" },
+  { name: "Sam Altcoin", avatar: "🤖" },
+  { name: "Jensen Hashrate", avatar: "🧥" },
+  { name: "Vitalik Bullterin", avatar: "🦄" },
+];
+
+type Tally = { trades: number; wins: number; staked: bigint; pnl: bigint; streak: number };
+type CrowdTrade = { owner: string; feed: string; side: Side; stake: bigint; reserve: bigint; strike: number; expiry: number };
+const FEED_LIMIT = 60;
 
 type FeedState = {
   id: string;
@@ -173,6 +202,15 @@ export class SimService implements ApiClient {
   private shares = tusd(240_000);
   private requests: SimRequest[] = [];
   private readonly startedAt: number;
+  /** Names people chose, by owner. */
+  private readonly chosen = new Map<string, { name: string; avatar: string; at: number }>();
+  private readonly bots = new Map<string, { name: string; avatar: string }>();
+  private readonly tallies = new Map<string, Tally>();
+  private events: FeedEvent[] = [];
+  private crowdTrades: CrowdTrade[] = [];
+  private crowdNextAt = Number.POSITIVE_INFINITY;
+  /** The crowd's own dice: the trading above does not change with it. */
+  private readonly crowdRandom: () => number;
 
   constructor(options: SimOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -182,6 +220,25 @@ export class SimService implements ApiClient {
     this.latencyMs = options.latencyMs ?? 0;
     this.rebuildRate = options.rebuildRate ?? 0;
     this.startedAt = this.now();
+    this.crowdRandom = rng((options.seed ?? 20261212) ^ 0xc0de);
+    if (options.crowd) {
+      CROWD.forEach((bot, index) => {
+        const owner = (0xb0 + index).toString(16).repeat(28);
+        this.bots.set(owner, bot);
+        // A past, so the leaderboard is not empty on the first look.
+        const trades = 12 + Math.floor(this.crowdRandom() * 40);
+        const wins = Math.round(trades * (0.42 + this.crowdRandom() * 0.16));
+        const stake = tusd(4 + Math.floor(this.crowdRandom() * 10));
+        this.tallies.set(owner, {
+          trades,
+          wins,
+          staked: stake * BigInt(trades),
+          pnl: mulBps(stake, 8200) * BigInt(wins) - stake * BigInt(trades - wins),
+          streak: Math.floor(this.crowdRandom() * 3),
+        });
+      });
+      this.crowdNextAt = this.startedAt + 4_000;
+    }
     this.feeds = [
       { id: "BTC/USD", name: "Bitcoin", decimals: 2, payoutBps: 8400, base: 97_250, vol: 0.00016, price: 97_250, history: [] },
       { id: "ETH/USD", name: "Ethereum", decimals: 2, payoutBps: 8400, base: 3_642, vol: 0.0002, price: 3_642, history: [] },
@@ -302,6 +359,154 @@ export class SimService implements ApiClient {
     for (const request of [...this.requests]) {
       if (request.claimableAt <= t && this.quiet()) this.pay(request);
     }
+    this.crowdStep(t);
+  }
+
+  // --------------------------------------------------------------- social
+
+  private player(owner: string): Player {
+    const bot = this.bots.get(owner);
+    if (bot) return { owner, ...bot, bot: true };
+    const chosen = this.chosen.get(owner);
+    return { owner, ...(chosen ? { name: chosen.name, avatar: chosen.avatar } : defaultProfile(owner)), bot: false };
+  }
+
+  private profileOf(owner: string): Profile {
+    return { ...this.player(owner), custom: this.bots.has(owner) || this.chosen.has(owner) };
+  }
+
+  /** Tell everybody what just happened. */
+  private tell(owner: string, event: Omit<FeedEvent, "id" | "t" | keyof Player>): void {
+    const full: FeedEvent = { id: `e${++this.counter}`, t: this.now(), ...this.player(owner), ...event };
+    this.events.push(full);
+    if (this.events.length > FEED_LIMIT) this.events.splice(0, this.events.length - FEED_LIMIT);
+    this.emit(null, (h) => h.feed?.(full));
+  }
+
+  /** A trade ended: count it for the leaderboard and tell of it. */
+  private record(trade: {
+    owner: string;
+    feed: string;
+    side: Side;
+    stake: bigint;
+    reserve: bigint;
+    state: "won" | "lost" | "tie";
+    txHash: string | null;
+  }): void {
+    const tally = this.tallies.get(trade.owner) ?? { trades: 0, wins: 0, staked: 0n, pnl: 0n, streak: 0 };
+    tally.trades++;
+    tally.staked += trade.stake;
+    if (trade.state === "won") {
+      tally.wins++;
+      tally.pnl += trade.reserve;
+      tally.streak++;
+    } else if (trade.state === "lost") {
+      tally.pnl -= trade.stake;
+      tally.streak = 0;
+    }
+    this.tallies.set(trade.owner, tally);
+    this.tell(trade.owner, {
+      kind: trade.state,
+      feed: trade.feed,
+      side: trade.side,
+      stake: trade.stake.toString(),
+      amount: trade.state === "won" ? trade.reserve.toString() : null,
+      txHash: trade.txHash,
+    });
+  }
+
+  /** The other players: one of them trades now and then, and their rounds end. */
+  private crowdStep(t: number): void {
+    if (this.bots.size === 0) return;
+    for (const trade of [...this.crowdTrades]) {
+      if (t < trade.expiry) continue;
+      this.crowdTrades = this.crowdTrades.filter((x) => x !== trade);
+      const close = this.feed(trade.feed).price;
+      const won = trade.side === "higher" ? close > trade.strike : close < trade.strike;
+      this.record({ ...trade, state: close === trade.strike ? "tie" : won ? "won" : "lost", txHash: null });
+    }
+    if (t < this.crowdNextAt) return;
+    const random = this.crowdRandom;
+    this.crowdNextAt = t + 6_000 + Math.floor(random() * 22_000);
+    const owners = [...this.bots.keys()];
+    const owner = owners[Math.floor(random() * owners.length)]!;
+    const feed = this.feeds[Math.floor(random() * this.feeds.length)]!;
+    const side: Side = random() < 0.5 ? "higher" : "lower";
+    const stake = tusd(2 + Math.floor(random() * random() * 38));
+    this.crowdTrades.push({
+      owner,
+      feed: feed.id,
+      side,
+      stake,
+      reserve: mulBps(stake, feed.payoutBps),
+      strike: feed.price,
+      expiry: expiryFor(t, 180, 90),
+    });
+    this.tell(owner, { kind: "open", feed: feed.id, side, stake: stake.toString(), amount: null, txHash: null });
+  }
+
+  private rows(): LeaderRow[] {
+    return [...this.tallies]
+      .filter(([, tally]) => tally.trades > 0)
+      .sort(([a, x], [b, y]) => (y.pnl > x.pnl ? 1 : y.pnl < x.pnl ? -1 : a < b ? -1 : 1))
+      .map(([owner, tally], index) => ({
+        rank: index + 1,
+        ...this.player(owner),
+        trades: tally.trades,
+        wins: tally.wins,
+        staked: tally.staked.toString(),
+        pnl: tally.pnl.toString(),
+        streak: tally.streak,
+      }));
+  }
+
+  async social(owner?: string): Promise<Social> {
+    await this.lag();
+    // One session is all the simulation has: every window shows the same.
+    const rows = this.rows();
+    const top = rows.slice(0, 20);
+    const mine = owner ? (rows.find((row) => row.owner === owner) ?? null) : null;
+    return {
+      // Under the name each player has now.
+      feed: this.events
+        .slice(-40)
+        .reverse()
+        .map((event) => ({ ...event, ...this.player(event.owner) })),
+      leaders: { day: top, week: top, all: top },
+      you: owner ? { ...this.profileOf(owner), rows: { day: mine, week: mine, all: mine } } : null,
+      online: this.subscribers.size,
+      players: this.tallies.size,
+      bots: this.bots.size,
+    };
+  }
+
+  async setProfile(request: ProfileRequest): Promise<{ profile: Profile }> {
+    await this.lag();
+    const { owner, issuedAt } = request;
+    const message = profileMessage(owner, issuedAt, request.avatar, request.name);
+    if (!isHex(request.vkey, 32) || !verifyText(request.vkey, message, request.signature)) {
+      throw new ApiError("BAD_SIGNATURE", "The signature does not match");
+    }
+    const signer = keyHash(request.vkey);
+    const session = this.wallets.get(owner)?.session ?? null;
+    if (signer !== owner && !(session !== null && session.keyHash === signer && session.expiry > this.now())) {
+      throw new ApiError("NOT_YOURS", "Sign with this wallet's key or its trading key", 403);
+    }
+    if (Math.abs(this.now() - issuedAt) > 600_000 || issuedAt <= (this.chosen.get(owner)?.at ?? 0)) {
+      throw new ApiError("STALE", "This change was signed too long ago. Try again.");
+    }
+    const problem = nameProblem(request.name);
+    if (problem) throw new ApiError("BAD_NAME", problem);
+    const name = request.name.replace(/\s+/g, " ").trim();
+    if ([...this.bots.values()].some((bot) => bot.name.toLowerCase() === name.toLowerCase())) {
+      throw new ApiError("BAD_NAME", "This name is taken");
+    }
+    if (!AVATARS.includes(request.avatar)) throw new ApiError("BAD_AVATAR", "Pick one of the pictures on offer");
+    this.chosen.set(owner, { name, avatar: request.avatar, at: issuedAt });
+    const profile = this.profileOf(owner);
+    this.emit(null, (h) => h.profile?.(profile));
+    this.flush();
+    return { profile };
   }
 
   /** Is little enough of the vault set aside for a due request to be paid by itself? */
@@ -377,6 +582,7 @@ export class SimService implements ApiClient {
     p.closeTx = this.hash();
     this.live = this.live.filter((x) => x !== p);
     this.done.unshift(p);
+    this.record({ owner: p.owner, feed: p.feed, side: p.side, stake, reserve, state: p.state, txHash: p.closeTx });
     this.emitPosition(p);
     this.emitBalance(p.owner);
     this.emitVault();
@@ -571,6 +777,8 @@ export class SimService implements ApiClient {
         staked: day.staked.toString(),
         kept: day.kept.toString(),
         paid: day.paid.toString(),
+        // The crowd's trades are told and counted, but never touch this vault.
+        bots: 0,
       },
       openPositions: this.live.filter((p) => p.state === "open" || p.state === "settling").length,
       exposureBps: nav === 0n ? 0 : Number((this.reserved * 10_000n) / nav),
@@ -627,6 +835,7 @@ export class SimService implements ApiClient {
       faucet: { tusd: tusd(1000).toString(), ada: "50000000" },
       blockTimeMs: this.blockTimeMs,
       withdrawWaitMs: WITHDRAW_DELAY_MS,
+      avatars: AVATARS,
     };
   }
 
@@ -910,6 +1119,14 @@ export class SimService implements ApiClient {
             this.emitVault();
           },
         });
+        this.tell(wallet.owner, {
+          kind: "deposit",
+          feed: null,
+          side: null,
+          stake: null,
+          amount: amount.toString(),
+          txHash: build.txHash,
+        });
         break;
       }
       case "vault.withdraw": {
@@ -964,6 +1181,7 @@ export class SimService implements ApiClient {
         position.landAt = landAt;
         this.live.push(position);
         this.emitPosition(position);
+        this.told(position);
         break;
       }
     }
@@ -1027,7 +1245,21 @@ export class SimService implements ApiClient {
     position.signed = true;
     position.landAt = this.now() + Math.round(this.blockTimeMs * (0.6 + this.random() * 0.8));
     position.willFail = this.random() < this.failRate;
+    this.told(position);
+    this.flush();
     return { position: this.publicPosition(position) };
+  }
+
+  /** A trade was sent: everybody hears of it. */
+  private told(position: SimPosition): void {
+    this.tell(position.owner, {
+      kind: "open",
+      feed: position.feed,
+      side: position.side,
+      stake: position.stake,
+      amount: null,
+      txHash: position.openTx,
+    });
   }
 
   private rebuild(draft: Draft): ApiError {

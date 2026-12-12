@@ -1,4 +1,4 @@
-import { enterpriseAddress, keyHash, newKey, publicKey, signTxHash } from "../lib/keys";
+import { enterpriseAddress, keyHash, newKey, publicKey, signText, signTxHash } from "../lib/keys";
 import { isHex } from "../lib/hex";
 import type { KeyStore } from "../lib/storage";
 import type { Session } from "../api/types";
@@ -40,6 +40,7 @@ export function browserWallet(store: KeyStore, mainnet = false): WalletConnectio
     // The service reads this address's UTxOs itself.
     snapshot: async () => ({ changeAddress: address }),
     sign: async (_tx, txHash) => ({ signatures: [{ vkey, signature: signTxHash(privateKey, txHash) }] }),
+    signText: (text) => ({ vkey, signature: signText(privateKey, text) }),
   };
 }
 
@@ -50,6 +51,8 @@ export type TradingKey = {
   /** When the key stops working on chain (POSIX ms). */
   expiry: number;
   sign(txHash: string): string;
+  /** Sign a line of text: for what the service takes on this key's word. */
+  signText(text: string): string;
 };
 
 type StoredTradingKey = { key: string; expiry: number };
@@ -70,7 +73,13 @@ function read(store: KeyStore, owner: string): StoredTradingKey | null {
 
 function wrap(stored: StoredTradingKey): TradingKey {
   const vkey = publicKey(stored.key);
-  return { vkey, keyHash: keyHash(vkey), expiry: stored.expiry, sign: (txHash) => signTxHash(stored.key, txHash) };
+  return {
+    vkey,
+    keyHash: keyHash(vkey),
+    expiry: stored.expiry,
+    sign: (txHash) => signTxHash(stored.key, txHash),
+    signText: (text) => signText(stored.key, text),
+  };
 }
 
 /** The trading key this browser holds for an owner, if any. */

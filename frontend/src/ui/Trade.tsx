@@ -28,6 +28,7 @@ import {
   IconUp,
   Spinner,
 } from "./icons";
+import { LivePanel, LiveTicker } from "./Social";
 
 const STAKE_STEPS = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000].map((n) => BigInt(n) * 1_000_000n);
 
@@ -47,6 +48,7 @@ export function TradeScreen() {
           <Chart compact />
           <ChartTools />
         </div>
+        <LiveTicker />
         <PhoneTicket />
       </div>
     );
@@ -59,7 +61,10 @@ export function TradeScreen() {
           <Chart compact={false} />
           <ChartTools />
         </div>
-        <PositionsPanel open={showPositions} toggle={() => setShowPositions((v) => !v)} />
+        <div className="trade-bottom">
+          <PositionsPanel open={showPositions} toggle={() => setShowPositions((v) => !v)} />
+          <LivePanel open={showPositions} />
+        </div>
       </div>
       <Ticket />
     </div>

@@ -15,10 +15,13 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 
+import { ed25519 } from "@noble/curves/ed25519";
+import { hexToBytes } from "@noble/hashes/utils";
+
 import { type NetworkName, type NodeProvider, topupOnDevnet } from "../node.js";
 import { Buckets, type Limits, NO_LIMITS, Window } from "./limits.js";
 import { addSample, dayOf, performanceOf, readSamples, type Sample, SAMPLE_EVERY_MS } from "./performance.js";
-import { fromChainPrice, type KeyPair, toChainPrice } from "../oracle/sign.js";
+import { fromChainPrice, keyHashOf, type KeyPair, toChainPrice } from "../oracle/sign.js";
 import type { Oracle } from "../oracle/source.js";
 import type { Params } from "../protocol/codec.js";
 import {
@@ -41,6 +44,16 @@ import {
   type Tick,
 } from "../protocol/tick.js";
 import { Chain } from "./chain.js";
+import {
+  AVATARS,
+  type FeedEvent,
+  type LeaderRow,
+  type LeaderWindow,
+  profileMessage,
+  Social,
+  SocialError,
+  WINDOWS,
+} from "./social.js";
 
 // The operator service: it quotes prices, builds every transaction a client
 // asks for, adds the oracle's and the operator's signatures, submits, and
@@ -214,7 +227,10 @@ const REQUEST_ID = /^[0-9a-f]{64}#[0-9]{1,4}$/;
 const QUOTE_MARGIN_MS = 5_000;
 /** How long a wallet has to sign a transaction that is not a trade. */
 const WALLET_HOLD_MS = 95_000;
-const HISTORY_LIMIT = 400;
+/** Closed positions kept, in memory and between runs: a few days of them. */
+const HISTORY_LIMIT = 2_000;
+/** A signed profile change is taken this long after it was signed, and no later. */
+const PROFILE_FRESH_MS = 600_000;
 /** How far back `GET /v1/prices` goes: what the chart can be dragged through. */
 export const PRICE_HISTORY_SECONDS = 21_600;
 /** ADA a new trading account UTxO starts with: its minimum, with room. */
@@ -298,6 +314,9 @@ export class Service {
   private sharePrices: Sample[] = [];
   /** How often the keeper failed to pay a withdrawal request, by its id. */
   private readonly payFailures = new Map<string, number>();
+  /** Names, the feed everybody sees, and the leaderboard. */
+  social = new Social();
+  private readonly profileChanges = new Window(6, 3_600_000);
 
   private constructor(private readonly options: ServiceOptions) {
     this.chain = new Chain(
@@ -364,9 +383,13 @@ export class Service {
       const saved = JSON.parse(readFileSync(this.options.statePath, "utf-8")) as {
         closed?: ApiPosition[];
         sharePrices?: unknown;
+        social?: unknown;
       };
       for (const position of saved.closed ?? []) this.positions.set(position.id, position);
       this.sharePrices = readSamples(saved.sharePrices);
+      this.social = Social.from(saved.social);
+      // A record from before there was a leaderboard: build it from the trades.
+      if (saved.social === undefined) this.social.replay(saved.closed ?? []);
     } catch {
       // A broken state file only loses history.
     }
@@ -390,13 +413,16 @@ export class Service {
   }
 
   private saveState(): void {
-    const closed = [...this.positions.values()]
-      .filter((p) => ["won", "lost", "tie", "refunded"].includes(p.state))
-      .slice(-HISTORY_LIMIT)
-      .map((p) => this.publicPosition(p));
+    const done = [...this.positions.values()].filter((p) => ["won", "lost", "tie", "refunded"].includes(p.state));
+    // The oldest go, from memory too: a service that runs for weeks keeps days.
+    for (const old of done.slice(0, Math.max(0, done.length - HISTORY_LIMIT))) this.positions.delete(old.id);
+    const closed = done.slice(-HISTORY_LIMIT).map((p) => this.publicPosition(p));
     try {
       mkdirSync(dirname(this.options.statePath), { recursive: true });
-      writeFileSync(this.options.statePath, JSON.stringify({ closed, sharePrices: this.sharePrices }));
+      writeFileSync(
+        this.options.statePath,
+        JSON.stringify({ closed, sharePrices: this.sharePrices, social: this.social.toJSON() }),
+      );
     } catch (error) {
       this.log(`Could not save history: ${describe(error)}`);
     }
@@ -416,6 +442,11 @@ export class Service {
 
   private broadcast(event: string, data: unknown): void {
     for (const listener of this.listeners) listener.send(event, data);
+  }
+
+  /** Tell everybody what just happened. */
+  private announce(event: FeedEvent | null): void {
+    if (event !== null) this.broadcast("feed", event);
   }
 
   private changed(position: Tracked): void {
@@ -530,6 +561,8 @@ export class Service {
               : null,
       },
       blockTimeMs: this.options.blockTimeMs,
+      /** The pictures a profile can wear. */
+      avatars: [...AVATARS],
       // From signing a withdrawal request to its payment being due, at most:
       // the time the request has to land, then the notice.
       withdrawWaitMs: this.options.ttlMs + 2_000 + p.withdrawDelayMs,
@@ -670,7 +703,7 @@ export class Service {
       /** Whether a due request is paid without its owner right now. */
       autoPay: quiet(liquid, reserved, this.params.autoPayMaxBps),
       performance: performanceOf(this.sharePrices, now, price),
-      day: dayOf(this.positions.values(), now),
+      day: { ...dayOf(this.positions.values(), now), bots: this.social.botTrades(now) },
       openPositions: [...this.positions.values()].filter(
         (p) => p.state === "open" || p.state === "sending" || p.state === "settling",
       ).length,
@@ -1184,8 +1217,12 @@ export class Service {
       position.openTx = draft.built.txHash;
       this.watching.set(draft.built.txHash, { kind: "open", positionId: position.id });
       this.changed(position);
+      this.announce(this.social.opened(position, Date.now()));
     } else {
       this.watching.set(draft.built.txHash, { kind: "other", owner: draft.owner });
+      if (spec.action === "vault.deposit") {
+        this.announce(this.social.deposited(draft.owner, spec.amount, draft.built.txHash, Date.now()));
+      }
     }
     void this.fundsChanged(draft.owner);
     return position ? this.publicPosition(position) : null;
@@ -1213,38 +1250,176 @@ export class Service {
         this.faucetClients.record(client);
         this.faucetGrants.record("all");
         this.faucetAt.set(address, Date.now());
-        let ada: string | null = null;
-        const sendAda: bigint[] = [];
-        const { provider } = this.options;
-        if (provider instanceof YaciProvider) {
-          // The devnet has its own ADA faucet: one output for fees, one that
-          // can serve as collateral.
-          await topupOnDevnet(provider, address, "20");
-          await topupOnDevnet(provider, address, "10");
-          ada = "30000000";
-        } else if (this.options.faucet.ada.length > 0) {
-          const held = (await this.chain.utxosAt(address)).reduce((s, u) => s + u.value.lovelace, 0n);
-          if (held < 5_000_000n) {
-            sendAda.push(...this.options.faucet.ada);
-            ada = sendAda.reduce((a, b) => a + b, 0n).toString();
-          }
-        }
-        const until = Date.now() + this.options.ttlMs;
-        const built = await this.tick.faucet({
-          payer: this.walletAddress,
-          after: this.chain.after(),
-          until,
-          to: address,
-          amount: this.options.faucet.tusd,
-          ada: sendAda,
-        });
-        await built.sign({ signers: [this.options.wallet] });
-        await this.chain.submit(built, until);
-        this.watching.set(built.txHash, { kind: "other", owner: keyHash });
-        void this.fundsChanged(keyHash);
-        return { txHash: built.txHash, tusd: this.options.faucet.tusd.toString(), ada };
+        const given = await this.give(address, keyHash, this.options.faucet.tusd, true);
+        return { ...given, tusd: this.options.faucet.tusd.toString() };
       }),
     );
+  }
+
+  /**
+   * Test funds for the service's own bots: the faucet's transaction without
+   * its ration, since the bots' pace is the operator's own choice. There is no
+   * HTTP route to this.
+   */
+  grant(address: string, tusd: bigint) {
+    return this.locked(() =>
+      this.wrap(async () => {
+        const normal = normalizeAddress(address, this.tick.networkId);
+        return this.give(normal.address, normal.keyHash, tusd, false);
+      }),
+    );
+  }
+
+  /**
+   * Mint test tUSD to an address, with test ADA when it holds next to none.
+   * A devnet's own ADA faucet costs nothing, so there a person always gets
+   * some (`freely`); a bot only when it is short.
+   */
+  private async give(
+    address: string,
+    keyHash: string,
+    tusd: bigint,
+    freely: boolean,
+  ): Promise<{ txHash: string; ada: string | null }> {
+    let ada: string | null = null;
+    const sendAda: bigint[] = [];
+    const { provider } = this.options;
+    if (provider instanceof YaciProvider) {
+      // The devnet has its own ADA faucet: one output for fees, one that
+      // can serve as collateral.
+      const short =
+        freely || (await this.chain.utxosAt(address)).reduce((s, u) => s + u.value.lovelace, 0n) < 20_000_000n;
+      if (short) {
+        await topupOnDevnet(provider, address, "20");
+        await topupOnDevnet(provider, address, "10");
+        ada = "30000000";
+      }
+    } else if (this.options.faucet.ada.length > 0) {
+      const held = (await this.chain.utxosAt(address)).reduce((s, u) => s + u.value.lovelace, 0n);
+      if (held < 5_000_000n) {
+        sendAda.push(...this.options.faucet.ada);
+        ada = sendAda.reduce((a, b) => a + b, 0n).toString();
+      }
+    }
+    const until = Date.now() + this.options.ttlMs;
+    const built = await this.tick.faucet({
+      payer: this.walletAddress,
+      after: this.chain.after(),
+      until,
+      to: address,
+      amount: tusd,
+      ada: sendAda,
+    });
+    await built.sign({ signers: [this.options.wallet] });
+    await this.chain.submit(built, until);
+    this.watching.set(built.txHash, { kind: "other", owner: keyHash });
+    void this.fundsChanged(keyHash);
+    return { txHash: built.txHash, ada };
+  }
+
+  // ----------------------------------------------------------------- social
+
+  /** The ADA the operator holds: what pays for one-tap trades and settlements. */
+  async operatorLovelace(): Promise<bigint> {
+    return (await this.chain.utxosAt(this.walletAddress)).reduce((sum, u) => sum + u.value.lovelace, 0n);
+  }
+
+  /** What is open on each side of each market, everybody's stakes together. */
+  book(): Record<string, { higher: bigint; lower: bigint }> {
+    const book: Record<string, { higher: bigint; lower: bigint }> = {};
+    for (const p of this.positions.values()) {
+      if (p.state !== "open" && p.state !== "sending") continue;
+      const sides = (book[p.feed] ??= { higher: 0n, lower: 0n });
+      sides[p.side] += BigInt(p.stake);
+    }
+    return book;
+  }
+
+  /**
+   * What everybody sees: the latest events and the leaderboard. With an owner,
+   * also their profile and their own rows, wherever they rank.
+   */
+  socialOf(owner?: string) {
+    const now = Date.now();
+    const per = <T>(read: (window: LeaderWindow) => T) =>
+      Object.fromEntries(WINDOWS.map((window) => [window, read(window)])) as Record<LeaderWindow, T>;
+    return {
+      feed: this.social.recent(),
+      leaders: per<LeaderRow[]>((window) => this.social.leaders(window, now)),
+      you:
+        owner === undefined
+          ? null
+          : {
+              ...this.social.profile(owner),
+              rows: per<LeaderRow | null>((window) => this.social.rowOf(owner, window, now)),
+            },
+      /** Apps listening right now. */
+      online: this.listeners.size,
+      /** Owners with a trade on record. */
+      players: this.social.players,
+      /** How many of the names are the service's own bots. */
+      bots: this.social.botCount,
+    };
+  }
+
+  /**
+   * Change an owner's name and picture. The change is signed, over
+   * `profileMessage`, by the owner's own key or by the trading key the
+   * owner's account names on chain: either shows the owner is asking.
+   */
+  async setProfile(body: {
+    owner?: unknown;
+    name?: unknown;
+    avatar?: unknown;
+    issuedAt?: unknown;
+    vkey?: unknown;
+    signature?: unknown;
+  }) {
+    const owner = String(body.owner ?? "");
+    if (!/^[0-9a-f]{56}$/.test(owner)) throw new ApiError(400, "BAD_OWNER", "owner is a 28-byte key hash");
+    const vkey = String(body.vkey ?? "").toLowerCase();
+    const signature = String(body.signature ?? "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(vkey) || !/^[0-9a-f]{128}$/.test(signature)) {
+      throw new ApiError(400, "BAD_SIGNATURE", "vkey and signature are an Ed25519 key and signature in hex");
+    }
+    const issuedAt = Number(body.issuedAt);
+    const now = Date.now();
+    if (!Number.isSafeInteger(issuedAt) || Math.abs(now - issuedAt) > PROFILE_FRESH_MS) {
+      throw new ApiError(400, "STALE", "This change was signed too long ago. Try again.");
+    }
+    if (issuedAt <= this.social.profileAt(owner)) {
+      throw new ApiError(409, "STALE", "A newer change is already in place");
+    }
+    const message = new TextEncoder().encode(
+      profileMessage(owner, issuedAt, String(body.avatar ?? ""), String(body.name ?? "")),
+    );
+    let valid = false;
+    try {
+      valid = ed25519.verify(hexToBytes(signature), message, hexToBytes(vkey));
+    } catch {
+      valid = false;
+    }
+    if (!valid) throw new ApiError(400, "BAD_SIGNATURE", "The signature does not match");
+    const signer = keyHashOf(vkey);
+    if (signer !== owner) {
+      const session = (await this.accountGroups(owner))[0]?.[0]?.account;
+      if (session === undefined || session.session !== signer || session.sessionExpiry <= now) {
+        throw new ApiError(403, "NOT_YOURS", "Sign with this wallet's key or its trading key");
+      }
+    }
+    if (!this.profileChanges.allows(owner)) {
+      throw new ApiError(429, "SLOW_DOWN", "That is a lot of changes. Try again later.");
+    }
+    try {
+      const profile = this.social.setProfile(owner, body.name, body.avatar, issuedAt);
+      this.profileChanges.record(owner);
+      this.saveState();
+      this.broadcast("profile", profile);
+      return { profile };
+    } catch (error) {
+      if (error instanceof SocialError) throw new ApiError(400, error.code, error.message);
+      throw error;
+    }
   }
 
   // ----------------------------------------------------------------- keeper
@@ -1277,6 +1452,7 @@ export class Service {
             position.closeTx = pending.built.txHash;
             position.view = undefined;
             this.changed(position);
+            this.announce(this.social.closed(position, now));
             owners.add(position.owner);
           }
           this.saveState();
@@ -1458,6 +1634,7 @@ export class Service {
       }
       position.view = undefined;
       this.changed(position);
+      this.announce(this.social.closed(position, now));
       this.saveState();
     }
   }

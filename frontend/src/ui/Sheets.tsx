@@ -21,6 +21,7 @@ import {
   IconClose,
   IconHistory,
   IconShield,
+  IconTrophy,
   IconUser,
   IconVault,
   IconWallet,
@@ -28,6 +29,7 @@ import {
   Wordmark,
   Spinner,
 } from "./icons";
+import { ProfileSheet } from "./Social";
 import { ClosedList, outcome, PositionList } from "./Trade";
 
 /** Whichever sheet the store says is open. */
@@ -57,6 +59,8 @@ export function Sheets() {
       return <PositionsSheet onClose={close} />;
     case "menu":
       return <MenuSheet onClose={close} />;
+    case "profile":
+      return <ProfileSheet onClose={close} />;
   }
 }
 
@@ -917,6 +921,7 @@ function PositionsSheet({ onClose }: { onClose: () => void }) {
 const MENU: { route: Route; label: string; icon: typeof IconChart }[] = [
   { route: "trade", label: "Trade", icon: IconChart },
   { route: "history", label: "History", icon: IconHistory },
+  { route: "leaders", label: "Leaderboard", icon: IconTrophy },
   { route: "vault", label: "Vault", icon: IconVault },
   { route: "wallet", label: "Wallet", icon: IconWallet },
   { route: "account", label: "Account", icon: IconUser },

@@ -13,6 +13,14 @@ services:
     environment:
       # Behind the reverse proxy: the caller is the address the proxy reports.
       TRUST_PROXY: "1"
+      # The house bots (off-chain/src/service/bots.ts), so the demo is never
+      # empty: eight traders placing one trade about every three minutes
+      # between them, and a liquidity bot that fills the vault to 500 000 test
+      # tUSD. They stand still while the operator holds under 1 500 ADA.
+      BOTS: "8"
+      BOTS_EVERY_SECONDS: "180"
+      BOTS_VAULT_TARGET: "500000"
+      BOTS_MIN_OPERATOR_ADA: "1500"
     ports:
       - "127.0.0.1:7710:8787"
     volumes:

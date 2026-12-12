@@ -9,10 +9,13 @@ import {
   type Config,
   type Draft,
   type Feed,
+  type FeedEvent,
   type Position,
   type PriceEvent,
   type PricePoint,
+  type Profile,
   type Side,
+  type Social,
   type SubmitResponse,
   type Vault,
   type WithdrawalPaid,
@@ -29,6 +32,7 @@ import {
 } from "../lib/chart";
 import { readIndicators, type IndicatorId, type IndicatorSettings } from "../lib/indicators";
 import { toBig, usd } from "../lib/money";
+import { nameProblem, profileMessage } from "../lib/social";
 import type { KeyStore } from "../lib/storage";
 import {
   browserWallet,
@@ -48,7 +52,7 @@ import { WalletDeclined, type WalletConnection } from "../wallet/types";
 // which screen), and `live` for prices, which change several times a second
 // and are read by the chart on its own clock.
 
-export type Route = "trade" | "history" | "vault" | "wallet" | "account";
+export type Route = "trade" | "history" | "leaders" | "vault" | "wallet" | "account";
 
 export type Sheet =
   | { kind: "connect" }
@@ -61,6 +65,7 @@ export type Sheet =
   | { kind: "indicators" }
   | { kind: "positions" }
   | { kind: "menu" }
+  | { kind: "profile" }
   | null;
 
 export type Notice = {
@@ -91,6 +96,11 @@ export type AppState = {
   wallet: WalletConnection | null;
   balance: Balance | null;
   vault: Vault | null;
+  /**
+   * Everybody: the feed of what is happening, the leaderboard, and this
+   * wallet's own name and rows. Null until first read.
+   */
+  social: Social | null;
   /** Sending, open and settling, oldest first. */
   positions: Position[];
   /** Finished, newest first. */
@@ -225,6 +235,7 @@ export class Store {
       wallet: null,
       balance: null,
       vault: null,
+      social: null,
       positions: [],
       closed: [],
       feed: "",
@@ -318,6 +329,7 @@ export class Store {
       this.set({ phase: "ready" });
       void this.loadDeep(feed);
       await this.reconnect();
+      void this.refreshSocial();
       if (this.timers) this.poll = setInterval(() => void this.refresh(), 8000);
     } catch (err) {
       this.set({ phase: "error", error: describeError(err) });
@@ -332,6 +344,8 @@ export class Store {
       balance: (balance) => this.onBalance(balance),
       vault: (vault) => this.onVault(vault),
       withdrawal: (paid) => this.onWithdrawal(paid),
+      feed: (event) => this.onFeed(event),
+      profile: (profile) => this.onProfile(profile),
       status: (online) => {
         if (online !== this.state.online) this.set({ online });
       },
@@ -503,8 +517,88 @@ export class Store {
     this.savePrefs();
   }
 
+  // --------------------------------------------------------------- social
+
+  /** Read the feed, the leaderboard and this wallet's own profile again. */
+  async refreshSocial(): Promise<void> {
+    const wallet = this.state.wallet;
+    try {
+      const social = await this.api.social(wallet?.keyHash);
+      if (this.state.wallet !== wallet) return;
+      this.set({ social });
+    } catch {
+      // What is on screen stays; the next read corrects it.
+    }
+  }
+
+  private socialTimer = false;
+
+  /** Somebody traded, a trade ended, liquidity went in. */
+  private onFeed(event: FeedEvent): void {
+    const social = this.state.social;
+    if (social === null || social.feed.some((e) => e.id === event.id)) return;
+    this.set({ social: { ...social, feed: [event, ...social.feed].slice(0, 40) } });
+    // A result moves the leaderboard: read it again, once for a burst of them.
+    if (event.kind === "open" || event.kind === "deposit" || this.socialTimer) return;
+    this.socialTimer = true;
+    this.later(1500, () => {
+      this.socialTimer = false;
+      void this.refreshSocial();
+    });
+  }
+
+  /** Somebody changed their name: show it wherever they already are. */
+  private onProfile(profile: Profile): void {
+    const social = this.state.social;
+    if (social === null) return;
+    const rename = <T extends { owner: string }>(item: T): T =>
+      item.owner === profile.owner ? { ...item, name: profile.name, avatar: profile.avatar } : item;
+    this.set({
+      social: {
+        ...social,
+        feed: social.feed.map(rename),
+        leaders: {
+          day: social.leaders.day.map(rename),
+          week: social.leaders.week.map(rename),
+          all: social.leaders.all.map(rename),
+        },
+        you: social.you && social.you.owner === profile.owner ? { ...social.you, ...profile } : social.you,
+      },
+    });
+  }
+
+  /**
+   * Whether this wallet can sign a profile change here: with the trading key
+   * its account names, or with its own key when it is the wallet in this
+   * browser. Another wallet turns one tap on first.
+   */
+  canSetProfile(): boolean {
+    return this.tradingKey() !== null || this.state.wallet?.signText !== undefined;
+  }
+
+  /** Take a name and a picture. Signed here, checked by the service. */
+  async saveProfile(name: string, avatar: string): Promise<void> {
+    const wallet = this.state.wallet;
+    if (!wallet) throw new Error("Connect a wallet first.");
+    const problem = nameProblem(name);
+    if (problem) throw new Error(problem);
+    const clean = name.replace(/\s+/g, " ").trim();
+    const issuedAt = this.now();
+    const message = profileMessage(wallet.keyHash, issuedAt, avatar, clean);
+    const key = this.tradingKey();
+    let signed: { vkey: string; signature: string };
+    if (key !== null) signed = { vkey: key.vkey, signature: key.signText(message) };
+    else if (wallet.signText) signed = wallet.signText(message);
+    else throw new Error("Turn on one tap first: its trading key signs your name.");
+    const { profile } = await this.api.setProfile({ owner: wallet.keyHash, name: clean, avatar, issuedAt, ...signed });
+    this.onProfile(profile);
+    this.notify("info", `You are ${profile.avatar} ${profile.name}`, "Everybody sees this name next to your trades");
+    void this.refreshSocial();
+  }
+
   go(route: Route): void {
     this.set({ route, sheet: null, entered: true });
+    if (route === "leaders") void this.refreshSocial();
   }
 
   /** Leave the welcome screen without a wallet. */
@@ -556,6 +650,7 @@ export class Store {
     this.storage.set(CONNECTED_KEY, remember);
     this.openStream(wallet.keyHash);
     await this.refresh();
+    void this.refreshSocial();
   }
 
   async connectBrowser(): Promise<void> {
@@ -583,11 +678,15 @@ export class Store {
       entered: false,
     });
     this.openStream(null);
+    void this.refreshSocial();
   }
 
   /** Read balances, positions and the vault again. */
   async refresh(): Promise<void> {
     const wallet = this.state.wallet;
+    // The leaderboard is read again while it is on screen; elsewhere the
+    // stream's events keep the feed going.
+    if (this.state.route === "leaders") void this.refreshSocial();
     try {
       if (!wallet) {
         this.set({ vault: await this.api.vault() });

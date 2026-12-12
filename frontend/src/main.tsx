@@ -36,7 +36,7 @@ async function pickClient(): Promise<ApiClient> {
       // No service: fall through to the simulation.
     }
   }
-  const sim = new SimService({ failRate: 0.04, rebuildRate: 0.06, latencyMs: 90, blockTimeMs: 6000 });
+  const sim = new SimService({ failRate: 0.04, rebuildRate: 0.06, latencyMs: 90, blockTimeMs: 6000, crowd: true });
   sim.start();
   return sim;
 }

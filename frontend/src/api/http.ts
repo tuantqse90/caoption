@@ -10,6 +10,9 @@ import {
   type Health,
   type Position,
   type PricePoint,
+  type Profile,
+  type ProfileRequest,
+  type Social,
   type StreamHandlers,
   type SubmitRequest,
   type SubmitResponse,
@@ -97,6 +100,8 @@ export class HttpClient implements ApiClient {
     on("balance", handlers.balance);
     on("vault", handlers.vault);
     on("withdrawal", handlers.withdrawal);
+    on("feed", handlers.feed);
+    on("profile", handlers.profile);
     source.onopen = () => handlers.status?.(true);
     // EventSource reconnects by itself; this only reports the gap.
     source.onerror = () => handlers.status?.(false);
@@ -138,5 +143,13 @@ export class HttpClient implements ApiClient {
 
   tradeSign(request: TradeSignRequest): Promise<{ position: Position }> {
     return this.request("POST", "/v1/trade/sign", request);
+  }
+
+  social(owner?: string): Promise<Social> {
+    return this.request("GET", `/v1/social${owner ? `?owner=${encodeURIComponent(owner)}` : ""}`);
+  }
+
+  setProfile(request: ProfileRequest): Promise<{ profile: Profile }> {
+    return this.request("POST", "/v1/profile", request);
   }
 }

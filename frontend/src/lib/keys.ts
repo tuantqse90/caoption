@@ -80,3 +80,20 @@ export function verifyTxHash(publicKeyHex: string, txHash: string, signature: st
     return false;
   }
 }
+
+/**
+ * Ed25519 signature of a text (its UTF-8 bytes), as hex. Never of a bare
+ * transaction hash: what is signed here is a readable line that starts with
+ * what it is for, so it cannot pass for a transaction.
+ */
+export function signText(privateKey: string, text: string): string {
+  return toHex(ed25519.sign(new TextEncoder().encode(text), fromHex(privateKey)));
+}
+
+export function verifyText(publicKeyHex: string, text: string, signature: string): boolean {
+  try {
+    return ed25519.verify(fromHex(signature), new TextEncoder().encode(text), fromHex(publicKeyHex));
+  } catch {
+    return false;
+  }
+}

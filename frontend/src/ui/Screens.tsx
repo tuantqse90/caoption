@@ -9,6 +9,7 @@ import { depositSources } from "../store/store";
 import { AmountField, blockWait, CopyText, ErrorNote, FaucetButton, TxLink, useAction, Working } from "./common";
 import { Coin, IconBolt, IconCheck, IconDown, IconUp, Logo, Wordmark } from "./icons";
 import { WalletChoices } from "./Sheets";
+import { Avatar } from "./Social";
 import { ClosedList, HistoryTable } from "./Trade";
 
 function sparkPath(points: [number, number][], width: number, height: number): string {
@@ -451,6 +452,14 @@ export function VaultScreen() {
                   {day.trades}, {usd(day.staked)} staked
                 </dd>
               </div>
+              {day.bots > 0 ? (
+                <div>
+                  <dt>Of them, by the house bots</dt>
+                  <dd>
+                    {day.bots} <span className="tag tag-bot">BOT</span>
+                  </dd>
+                </div>
+              ) : null}
               <div>
                 <dt>Kept from losing trades</dt>
                 <dd>{usd(day.kept)}</dd>
@@ -643,7 +652,7 @@ export function VaultScreen() {
 
 export function AccountScreen() {
   const store = useStore();
-  const { wallet, balance, config, oneTapOn, sim } = useAppState();
+  const { wallet, balance, config, oneTapOn, sim, social } = useAppState();
   const now = useNow(5000);
   const { stage, run } = useAction();
   if (!wallet || !config) return <NeedWallet what="Your account is your wallet: there is nothing else to sign up for." />;
@@ -656,6 +665,24 @@ export function AccountScreen() {
       <div className="page-head">
         <h1>Account</h1>
       </div>
+      {social?.you ? (
+        <div className="card">
+          <div className="acct">
+            <Avatar player={social.you} size={46} />
+            <div>
+              <b>{social.you.name}</b>
+              <span className="muted">
+                {social.you.custom
+                  ? "Your name and picture in the feed and on the leaderboard."
+                  : "A name made for your wallet. Everybody sees it next to your trades; you can choose your own."}
+              </span>
+            </div>
+            <button className="btn btn-outline" onClick={() => store.open({ kind: "profile" })}>
+              Edit profile
+            </button>
+          </div>
+        </div>
+      ) : null}
       <div className="card">
         <div className="acct">
           <span className="acct-avatar">{wallet.kind === "browser" ? <Logo size={30} /> : wallet.icon ? <img src={wallet.icon} alt="" width={30} height={30} /> : null}</span>

@@ -67,7 +67,7 @@ Smart-contract / validator logic. Its `build` is the **producer** of `blueprint/
 
 ### Off-chain — MeshJS (`off-chain/`, TypeScript)
 
-The protocol library (`src/protocol/`: one method per transaction) and the operator service (`src/service/`, `src/oracle/`: HTTP API, price oracle, transaction chaining, settlement keeper). It **consumes** `blueprint/plutus.json` and reads `.env` for its chain connection (falling back to a public provider when the local vars are blank). Its `dev` is also a **provider**: it publishes `API_URL` / `API_PORT`. `deployments/<network>.json` records a deployed instance. Official docs: https://meshjs.dev
+The protocol library (`src/protocol/`: one method per transaction) and the operator service (`src/service/`, `src/oracle/`: HTTP API, price oracle, transaction chaining, settlement keeper). It **consumes** `blueprint/plutus.json` and reads `.env` for its chain connection (falling back to a public provider when the local vars are blank). Its `dev` is also a **provider**: it publishes `API_URL` / `API_PORT`. `deployments/<network>.json` records a deployed instance. The service also keeps names, a feed and a leaderboard (`src/service/social.ts`), and can run house bots that trade through its own API (`src/service/bots.ts`, off unless `BOTS` is set; they are on in the hosted instance, see `deploy/compose.yml`). Official docs: https://meshjs.dev
 
 ### Frontend — Vite + React (`frontend/`, TypeScript)
 

@@ -19,6 +19,11 @@ export interface WalletConnection {
   snapshot(): Promise<WalletSnapshot>;
   /** Sign a transaction the service built. */
   sign(tx: string, txHash: string): Promise<Signed>;
+  /**
+   * Sign a line of text with the wallet's own key, where the wallet can do
+   * that without a transaction: the wallet in this browser.
+   */
+  signText?(text: string): TxSignature;
 }
 
 /** A person said no in their wallet. */

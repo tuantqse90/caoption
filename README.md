@@ -11,11 +11,11 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 **Try it:** [caoption.nerfdev.com](https://caoption.nerfdev.com), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
 
 <p>
-  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, the Higher and Lower buttons, and the notices of two trades that have just settled, one won and one lost" width="72%">
-  <img src="docs/screens/phone.png" alt="The same screen at phone width, with the same indicators and a Higher trade on the chart that is waiting for its block" width="22%">
+  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, a Higher trade of one dollar open on it, the Higher and Lower buttons, the open trade in the table below, and next to it a live column with what everybody has just done, three of its four lines by bots marked BOT" width="72%">
+  <img src="docs/screens/phone.png" alt="The same screen at phone width, with the same indicators and the open trade on the chart, and above the ticket one line saying that a bot has just added 10,000 dollars to the vault" width="22%">
 </p>
 
-*The hosted app on preprod: two BTC/USD trades have just settled, one won and one lost, under a moving average, Bollinger Bands and RSI (left), and the phone layout with a trade waiting for its block (right).*
+*The hosted app on preprod: a BTC/USD trade is open under a moving average, Bollinger Bands and RSI, and the live column on the right shows what everybody else has just done (left); the phone layout, with the same feed in one line (right).*
 
 ## At a glance
 
@@ -23,9 +23,9 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 |---|---|
 | **Live** | [caoption.nerfdev.com](https://caoption.nerfdev.com) on preprod. 24 transactions of the deployed instance are linked on this page: its deployment, a whole session, the pause switch. |
 | **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, 13 parameters. |
-| **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (11 JSON endpoints and an event stream), transaction chaining, a settlement keeper. |
-| **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, desktop and phone layouts. |
-| **Tests** | 151 validator tests, 66 off-chain, 100 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
+| **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
+| **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
+| **Tests** | 151 validator tests, 108 off-chain, 123 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
 | **Specified** | [`spec/tick.md`](spec/tick.md): 15 transactions, 11 invariants, and the known limits. |
 | **Run it** | `just frontend` |
 
@@ -246,8 +246,8 @@ flowchart LR
   subgraph TEST["just test, in this order"]
     direction LR
     T0["on-chain build<br/>the blueprint"] --> T1["on-chain<br/>151 Aiken tests"]
-    T1 --> T2["off-chain<br/>66 unit tests"]
-    T2 --> T3["frontend<br/>100 unit tests"]
+    T1 --> T2["off-chain<br/>108 unit tests"]
+    T2 --> T3["frontend<br/>123 unit tests"]
     T3 --> T4["devnet<br/>a throwaway Yaci chain,<br/>2 end-to-end runs"]
   end
   BUILD ~~~ TEST
@@ -643,10 +643,10 @@ stateDiagram-v2
 The Vault page shows the record: the share price's change on a yearly scale (APY) once there is a day of it, and what the last 24 hours of trades left behind. The reasoning, the rules and the limits are in [`docs/vault-prompt.md`](docs/vault-prompt.md).
 
 <p>
-  <img src="docs/screens/vault.png" alt="The Vault page of the hosted app: the vault's size, its return since launch, the share price and open trades; where the money is; the last 24 hours of trades; and, on the right, a withdrawal of $100.02 that is paid by itself in 33 minutes, above the wallet's share and the Withdraw form with the exit price" width="80%">
+  <img src="docs/screens/vault.png" alt="The Vault page of the hosted app: the vault's size, its return since launch, the share price and open trades; where the money is; the last 24 hours of trades, with how many of them the house bots placed; and, on the right, a withdrawal of $99.99 that is paid by itself in 34 minutes, above the wallet's share and the Withdraw form with the exit price" width="80%">
 </p>
 
-*The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature. The instance is minutes old here, so it shows the return since launch; the APY takes its place after a day of record.*
+*The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature. The instance is three hours old here, so it shows the return since launch; the APY takes its place after a day of record.*
 
 ### The operator service
 
@@ -661,17 +661,20 @@ One Node process ([`off-chain/`](off-chain/)). It holds the oracle key and a wal
 | [`service/chain.ts`](off-chain/src/service/chain.ts) | The overlay of unconfirmed transactions. |
 | [`service/service.ts`](off-chain/src/service/service.ts) | Quotes, drafts and signatures; the faucet; the keeper, which settles and refunds in batches and pays the withdrawals that are due. |
 | [`service/performance.ts`](off-chain/src/service/performance.ts) | The vault's record: share price samples, the yearly figure, the last day of trades. |
+| [`service/social.ts`](off-chain/src/service/social.ts) | Names and pictures, the feed of what everybody does, the leaderboard. |
+| [`service/bots.ts`](off-chain/src/service/bots.ts) | The house bots: demo traders and a liquidity bot, off unless asked for. See [below](#players-the-feed-and-the-house-bots). |
 | [`service/limits.ts`](off-chain/src/service/limits.ts) | Rationing of what the operator pays for, on a public network: 30 faucet grants an hour and 3 per caller, a burst of 10 one-tap trades per owner and one more every 20 seconds, and 200 ADA kept back for settlements and refunds. |
 | [`service/api.ts`](off-chain/src/service/api.ts) | The HTTP server. |
 
 | Call | What it is for |
 |------|----------------|
 | `GET /v1/health`, `/v1/config` | Liveness; the network, addresses, parameters, feeds and durations. |
-| `GET /v1/stream` | Server-sent events: prices, the owner's positions and balance, the vault, withdrawals paid. |
+| `GET /v1/stream` | Server-sent events: prices, the owner's positions and balance, the vault, withdrawals paid, and everybody's trades as they happen. |
 | `GET /v1/prices`, `/v1/balance`, `/v1/positions`, `/v1/vault` | Reads. |
 | `POST /v1/faucet` | Test tUSD, and test ADA for fees. |
 | `POST /v1/tx/build`, `/v1/tx/submit` | Actions the wallet signs: fund or withdraw the trading account, deposit, request, cancel or claim a withdrawal, a trade without one tap. |
 | `POST /v1/trade`, `/v1/trade/sign` | A one-tap trade: the draft, then the trading key's signature of its hash. |
+| `GET /v1/social`, `POST /v1/profile` | The feed, the leaderboard and the caller's own place; a name and a picture, signed by the wallet's key or its trading key. |
 
 Two answers of the signing calls are part of the flow and not failures: `409 REBUILD` carries the same draft rebuilt on a vault that has moved, and `410 QUOTE_EXPIRED` asks for a new quote. The whole contract is in [`docs/init-prompt.md`](docs/init-prompt.md) §5.5.
 
@@ -688,7 +691,7 @@ flowchart LR
   S --- ST[("trade history,<br/>share price record")]
 ```
 
-Between runs it keeps only its trade history and the vault's share price record.
+Between runs it keeps only its trade history, the vault's share price record, and the names people chose with the leaderboard's tallies.
 
 ### The web app
 
@@ -723,6 +726,30 @@ flowchart LR
 One `Store` holds the state and the trade and vault flows; the screens read it and call it. It talks to one `ApiClient`, which is either the HTTP client or the simulation, and to whatever signs: a CIP-30 extension, the wallet kept in the browser, or the trading key. Nothing in the app knows how a transaction is built.
 
 **The chart** is drawn by the app itself on a canvas ([`chart-draw.ts`](frontend/src/ui/chart-draw.ts)), with no charting library. Drag it to look back through the last six hours, scroll or pinch to zoom, drag the price axis to stretch it, double-click to come back to now. Candles come in six sizes from 5 seconds to 5 minutes, or as a line. Indicators: a moving average, an exponential one and Bollinger Bands on the prices; RSI, MACD and the stochastic oscillator in panes below ([`indicators.ts`](frontend/src/lib/indicators.ts)). A trader can also draw trend lines and price levels; these and the settings stay in the browser. The service keeps six hours of prices for it and, when it has just started, reads them from the exchange's one-second candles. That history is for the chart only: a trade is settled on a price the oracle recorded, or looked up for that very moment.
+
+### Players, the feed and the house bots
+
+A market nobody else seems to be on is a dull one, so what everybody does is on everybody's screen. All of it is the service's own bookkeeping ([`social.ts`](off-chain/src/service/social.ts)): nothing here is on chain, and nothing here can move funds.
+
+- **Names.** Every wallet has a name and a picture made from its key hash (`Rapid Wolf 86`), and can take its own. A change is a short text signed with Ed25519 by the wallet's key or by the trading key its account names on chain, with a time in it so it cannot be sent twice. A CIP-30 wallet signs transactions only, so it turns one tap on first.
+- **The feed.** A trade being sent, a trade ending, liquidity going into the vault: each goes to every open page over the event stream, into a live column next to the open trades (one line above the ticket on a phone).
+- **The leaderboard.** 24 hours, 7 days, all time, ranked by profit: what the vault added to winning trades, less the stakes of losing ones.
+
+<p>
+  <img src="docs/screens/leaders.png" alt="The Leaderboard page of the hosted app: the wallet's own name, place and record with an Edit profile button; six players ranked by profit over 24 hours, two of them bots marked BOT; and a live list of the latest trades and vault deposits" width="80%">
+</p>
+
+*The leaderboard on preprod, minutes after the bots were switched on: two of them have a finished trade, next to the wallets that traded earlier in the day.*
+
+**The house bots** ([`bots.ts`](off-chain/src/service/bots.ts)) are demo traders the operator can switch on (`BOTS`, see [`off-chain/.env.example`](off-chain/.env.example)) so that the hosted instance is never empty. They are on at [caoption.nerfdev.com](https://caoption.nerfdev.com) and off everywhere else by default.
+
+| | |
+|---|---|
+| What they are | Eight traders and one liquidity provider, each with its own key and its own trading account. They place real trades on preprod through the same calls the web app makes, sign with their own trading keys, and are settled by the same keeper. They know only what is public: the prices so far and what is open. |
+| How they are marked | `BOT`, next to the name, wherever one shows: the feed, the leaderboard, and the count of their trades on the Vault page. The names are jokes and nothing more. No bot is, speaks for, or is backed by anybody real, which is why none carries a real name or a face. |
+| How they trade | Eight styles, each with its opposite or a neutral one beside it (with the last minute and against it, with the last five minutes and against it, a coin toss, the lighter side of the book, a breakout, the majors), so together they lean neither way. They take turns: one trade about every three minutes between them, $2 to $40 each. |
+| What they are kept from | They stand still while trading is paused or the operator is low on ADA, and they hold at most half of what the vault may have at stake while it still pays withdrawals by itself, so a bot never keeps somebody waiting to leave. |
+| Where their money comes from | Test tUSD the operator mints for them from the faucet policy, as anybody can. The liquidity bot fills the demo vault to 500,000 tUSD the same way. So the growth of the hosted vault is the house edge on the bots' trades, paid in test tokens: it shows the mechanism at work, and it is not a yield anybody earned. |
 
 ### Design decisions
 
@@ -948,9 +975,9 @@ The pause switch, exercised on the same instance through the contracts-library S
 | Where | What | Run |
 |-------|------|-----|
 | `on-chain/` | 151 Aiken tests of our validators: 108 of the market, 23 of the trading account, 8 of the arithmetic, 7 of the oracle's proof, 5 of the stablecoin. Every action's happy path and the attacks on it, as listed under [Security](#attacks-and-the-tests-that-refuse-them). | `just test-on-chain` |
-| `off-chain/` | 66 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers. | `just test-off-chain` |
-| `frontend/` | 100 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, the HTTP client. | `just test-frontend` |
-| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself. | `just test-integration` |
+| `off-chain/` | 108 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature. | `just test-off-chain` |
+| `frontend/` | 123 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client. | `just test-frontend` |
+| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
 
@@ -973,8 +1000,8 @@ caoption/
 | Component | Size |
 |-----------|------|
 | `on-chain/` | About 1,300 lines of validators and rules, and 2,000 of tests and fixtures. |
-| `off-chain/` | About 7,600 lines of TypeScript, 1,800 of them tests. |
-| `frontend/` | About 10,200 lines of TypeScript and 2,400 of CSS, 1,600 of them tests. |
+| `off-chain/` | About 9,400 lines of TypeScript, 2,400 of them tests. |
+| `frontend/` | About 11,900 lines of TypeScript and 2,800 of CSS, 2,100 of them tests. |
 
 The folders cardano-init generated (`on-chain/`, `off-chain/`, `devnet/`, `blueprint/`, `spec/`) are where it put them. Three were added: `frontend/`, a component like the others with its own `Justfile` (`build`, `test`, `clean`, `dev`); `docs/`, the build briefs and the screenshots; and `deploy/`, how the hosted instance runs. The last two are not needed to build, test or run the project.
 
@@ -988,12 +1015,15 @@ The active network is `CARDANO_NETWORK` in [`.env`](.env) (preprod). Connection 
 - [contracts-library](https://github.com/input-output-hk/contracts-library) by IOG provides the Settings protocol, on-chain and off-chain.
 - Libraries: [Aiken stdlib](https://github.com/aiken-lang/stdlib), [MeshJS](https://meshjs.dev), [Yaci DevKit](https://devkit.yaci.xyz), [noble-curves and noble-hashes](https://paulmillr.com/noble/) (Ed25519, BLAKE2b), React, Vite, Vitest, and the Roboto typeface.
 - Prices on public networks are read from Binance's public market-data API.
+- The Bitcoin, Ethereum, Cardano and Solana logos in the app are drawn from the paths of [cryptocurrency-icons](https://github.com/spothq/cryptocurrency-icons) (CC0 1.0); the marks themselves belong to their projects.
 
 Everything else (the validators and their tests, the off-chain library and operator service, the web app, the spec) is new work for this hackathon, written with the help of an AI coding assistant.
 
 ## Status
 
 Working end to end on a local devnet and on preprod. On the instance above it was run through the service's API (the session above) and through the hosted app: the faucet, one tap, trades and their settlement, the withdrawal of the trading account, and the vault as it is now: a deposit at the entry price, a withdrawal request, a cancellation, and a request the keeper paid by itself after the notice.
+
+The feed, the leaderboard and the house bots were watched on the hosted instance on 12 December: the bots funded themselves, opened trading accounts, traded and were settled by the keeper; a name was taken with the wallet kept in the browser; a person's trade arrived on another page's event stream as it was sent; and the keeper paid a withdrawal by itself while the bots were trading.
 
 The first-run path (a fresh copy of this repository holding nothing but a provider key, which deploys an instance of its own) was run end to end on preprod before the vault's withdrawal rules changed. Since then the same deployment code has launched the instance above; the fresh-copy run itself was not repeated.
 

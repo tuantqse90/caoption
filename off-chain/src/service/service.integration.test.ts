@@ -10,8 +10,10 @@ import { generateKeyPair, signTxHash, toChainPrice } from "../oracle/sign.js";
 import { FEEDS, SimSource } from "../oracle/source.js";
 import { hasBundledBlueprint } from "../protocol/scripts.js";
 import { Tick } from "../protocol/tick.js";
+import { Bots } from "./bots.js";
 import { type Connection, seedVault, startService } from "./run.js";
 import type { ApiPosition } from "./service.js";
+import { type FeedEvent, type LeaderRow, profileMessage } from "./social.js";
 
 // The operator service end to end on a local devnet, driven over HTTP exactly
 // as the web app drives it: the client holds a wallet and a trading key and
@@ -267,6 +269,49 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(events.some((e) => e.event === "balance")).toBe(true);
       expect(events.some((e) => e.event === "vault")).toBe(true);
 
+      // ------------------------------------------------------------- social
+      // Everybody is told of every trade and every result, under a name, and
+      // the leaderboard adds them up: winnings less lost stakes.
+      const told = () => events.filter((e) => e.event === "feed").map((e) => e.data as FeedEvent);
+      await until(async () => told(), (feed) => feed.filter((e) => e.kind !== "open").length === all.length);
+      expect(told().filter((e) => e.kind === "open" && e.owner === owner)).toHaveLength(all.length);
+      const social = await ok(`/v1/social?owner=${owner}`);
+      expect(social.you).toMatchObject({ owner, bot: false, custom: false });
+      expect(social.you.name).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+ [1-9][0-9]$/);
+      expect(config.avatars).toContain(social.you.avatar);
+      expect(social.feed).toHaveLength(all.length * 2);
+      expect(social.feed[0].name).toBe(social.you.name);
+      expect(social.you.rows.all).toMatchObject({ rank: 1, trades: all.length, name: social.you.name });
+      expect(BigInt(social.you.rows.all.pnl)).toBe(expected - 200n * TUSD);
+      expect(social.leaders.day).toEqual([social.you.rows.day]);
+      expect(social.online).toBe(1);
+      expect((await ok("/v1/social")).you).toBeNull();
+
+      // A name of one's own. The change is signed by the trading key the
+      // account names on chain; nobody else's key will do.
+      const avatar = config.avatars[3] as string;
+      const rename = (name: string, key = session.secretKey, at = Date.now(), signedName = name) =>
+        api("/v1/profile", {
+          owner,
+          name,
+          avatar,
+          issuedAt: at,
+          ...signTxHash(key, Buffer.from(profileMessage(owner, at, avatar, signedName), "utf-8").toString("hex")),
+        });
+      expect((await rename("Sóng Thần", generateKeyPair().secretKey)).body.error.code).toBe("NOT_YOURS");
+      expect((await rename("Sóng Thần", session.secretKey, Date.now(), "Another")).body.error.code).toBe("BAD_SIGNATURE");
+      expect((await rename("Sóng Thần", session.secretKey, Date.now() - 1_200_000)).body.error.code).toBe("STALE");
+      expect((await rename("<b>x</b>")).body.error.code).toBe("BAD_NAME");
+      const renamedAt = Date.now();
+      const renamed = await rename("  Sóng   Thần ", session.secretKey, renamedAt, "  Sóng   Thần ");
+      expect(renamed.body.profile).toEqual({ owner, name: "Sóng Thần", avatar, bot: false, custom: true });
+      // The same signed change cannot be played again.
+      expect((await rename("  Sóng   Thần ", session.secretKey, renamedAt, "  Sóng   Thần ")).status).toBe(409);
+      const named = await ok(`/v1/social?owner=${owner}`);
+      expect(named.you.name).toBe("Sóng Thần");
+      expect(named.leaders.all[0]).toMatchObject({ owner, name: "Sóng Thần", avatar });
+      await until(async () => events, (list) => list.some((e) => e.event === "profile" && e.data.name === "Sóng Thần"));
+
       // The vault holds what the players lost and paid what they won.
       const vault = await ok("/v1/vault");
       expect(vault.reserved).toBe("0");
@@ -383,6 +428,66 @@ function brew(provider: YaciProvider): MeshWallet {
       );
       // The account is empty now: the service says so instead of building.
       expect(String(late)).toContain("NO_FUNDS");
+
+      // --------------------------------------------------------------- bots
+      // The house bots, on the same service: each is given funds, opens a
+      // trading account under its own trading key and trades like the player
+      // above; one fills the vault from the faucet. All are marked as bots.
+      const navBefore = BigInt((await ok("/v1/vault")).nav);
+      const target = navBefore + 12_000n * TUSD;
+      const bots = new Bots({
+        host: running.service,
+        seed: oracleKey.secretKey,
+        networkId: 0,
+        count: 2,
+        everyMs: 5_000,
+        vaultTarget: target,
+        minOperatorLovelace: 0n,
+        waitMs: 4_000,
+        log: (line) => logs.push(line),
+      });
+      const profiles = bots.profiles();
+      running.service.social.setBots(profiles);
+      const stepping = setInterval(() => void bots.step().catch(() => {}), 1_000);
+      try {
+        // Trades of both bots settle and land on the leaderboard, marked.
+        const board = await until(
+          () => ok("/v1/social"),
+          (s) => s.leaders.all.filter((row: LeaderRow) => row.bot).length === 2,
+          240,
+        );
+        const rows = board.leaders.all.filter((row: LeaderRow) => row.bot) as LeaderRow[];
+        expect(rows.map((row) => row.name).sort()).toEqual(["Bill Bytes", "Charles Hodlskinson"]);
+        expect(board.bots).toBe(3);
+        expect(bots.trades).toBeGreaterThanOrEqual(2);
+        const botEvents = told().filter((e) => e.bot);
+        expect(botEvents.some((e) => e.kind === "open" && BigInt(e.stake!) >= 3n * TUSD)).toBe(true);
+        expect((await ok("/v1/vault")).day.bots).toBeGreaterThanOrEqual(2);
+        // A wallet's own key signs for it too. Nobody can take a bot's name.
+        const other = generateKeyPair();
+        const renameOther = (name: string, at = Date.now()) =>
+          api("/v1/profile", {
+            owner: other.keyHash,
+            name,
+            avatar,
+            issuedAt: at,
+            ...signTxHash(
+              other.secretKey,
+              Buffer.from(profileMessage(other.keyHash, at, avatar, name), "utf-8").toString("hex"),
+            ),
+          });
+        expect((await renameOther("bill bytes")).body.error.code).toBe("BAD_NAME");
+        expect((await renameOther("Own Key")).body.profile).toMatchObject({ owner: other.keyHash, name: "Own Key" });
+        // The liquidity bot: two deposits of at most a faucet's worth each.
+        await until(
+          async () => told().filter((e) => e.kind === "deposit" && e.name === "Jerome Printer"),
+          (deposits) => deposits.reduce((sum, e) => sum + BigInt(e.amount!), 0n) === 12_000n * TUSD,
+          240,
+        );
+        await until(() => ok("/v1/vault"), (v) => BigInt(v.nav) > target - 500n * TUSD, 60);
+      } finally {
+        clearInterval(stepping);
+      }
 
       stream.abort();
     } finally {
