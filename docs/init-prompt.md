@@ -139,6 +139,7 @@ with the state token, an exact tUSD amount and an exact mint):
 | `Withdraw` | Pay a batch of requests that are due: each gets `floor(s * liquid / shares)`, the exit price, never from `reserved`; their shares and markers are burnt. Without the owner's signature only while at most `auto_pay_max_bps` of the vault is reserved. |
 | `Cancel` | Signed by the request's owner: the marker is burnt, the shares go back. The vault does not change. |
 | `Open` | Create one position holding `stake + reserve` tUSD and one `POS`. Settings not paused, oracle key signed the transaction, `reserve` within the payout band of the stake, stake within limits, total exposure within the cap, quote fresh, expiry in range. |
+| `Collect` | Signed by the Settings' `treasury`: take some of `fees` out of the vault. The vault's own tUSD, `shares` and `reserved` do not change, and nothing is minted. `Open` is the only action that adds to `fees`: exactly `floor(stake * protocol_fee_bps / 10,000)`, out of the vault's own tUSD. |
 | `Settle` | Close a batch of positions against oracle-signed prices at their expiry. Winner gets `stake + reserve`, the vault gets it on a loss, a tie returns each side its own. |
 | `Refund` | After `expiry + refund_delay` with no price: each side gets its own back. Anyone may do it. |
 
@@ -177,7 +178,9 @@ a new UTxO with the same datum, so it never contends with the trader's taps.
 `params` holds: `pause_protocol`, `oracle` (verification key),
 `payout_min_bps`, `payout_max_bps`, `min_stake`, `max_stake`,
 `max_exposure_bps`, `min_lead_ms`, `max_duration_ms`, `max_quote_age_ms`,
-`refund_delay_ms`, `withdraw_delay_ms`, `auto_pay_max_bps`. Pausing blocks
+`refund_delay_ms`, `withdraw_delay_ms`, `auto_pay_max_bps`,
+`protocol_fee_bps` (the protocol's part of every stake, at most 200) and
+`treasury` (the key that collects it). Pausing blocks
 `Open` only: deposits, withdrawals, settlement and refunds always work, so
 funds can always leave.
 
@@ -285,7 +288,9 @@ GET  /v1/config            -> {
   settings:{ address, policyId, paused: boolean },
   params:  { payoutMinBps, payoutMaxBps, minStake, maxStake, maxExposureBps,
              minLeadMs, maxDurationMs, maxQuoteAgeMs, refundDelayMs,
-             withdrawDelayMs, autoPayMaxBps },
+             withdrawDelayMs, autoPayMaxBps,
+             protocolFeeBps,          // the protocol's part of every stake; the vault pays it
+             treasury },              // payment key hash that may collect it
   withdrawWaitMs: number,             // from asking to leave the vault to being paid, at most
   feeds:   [{ id: "ADA/USD", name, group: "Crypto", decimals,
               payoutBps,              // what a win adds to the stake right now
@@ -342,9 +347,14 @@ GET  /v1/vault?address=<addr>         -> Vault
             entryPrice: number,        // what a deposit pays per share
             exitPrice: number,         // what a withdrawal is paid per share
             autoPay: boolean,          // a due request is paid without its owner right now
+            fees,                      // the protocol's fees waiting in the vault: not the
+                                       //   providers', and in none of the figures above
+            feesCollected,             // what this service took out for the treasury so far
+            protocolFeeBps: number,
             openPositions: number, exposureBps: number,
             performance: { since, sharePriceThen, change, apy: number | null } | null,
             day: { trades: number, staked, kept, paid,      // trades ended in the last 24 h
+                   fees,                                    //   the protocol's fee on their stakes
                    bots: number },                          //   how many of them the house bots placed
             yourShares: string, yourValue: string,          // at the exit price
             requests: [{ id, shares, value, claimableAt, state: "waiting" | "due" }] }

@@ -44,7 +44,15 @@ export type Position = {
   reserve: bigint;
 };
 
-export type VaultState = { shares: bigint; reserved: bigint };
+export type VaultState = {
+  shares: bigint;
+  reserved: bigint;
+  /**
+   * tUSD in the vault UTxO that is the protocol's: the fees of the positions
+   * opened so far, less what the treasury collected. Not the providers'.
+   */
+  fees: bigint;
+};
 
 /** A liquidity provider's notice that shares are leaving the vault. */
 export type Withdrawal = {
@@ -93,6 +101,13 @@ export type Params = {
    * this part of the vault is set aside for open positions.
    */
   autoPayMaxBps: number;
+  /**
+   * The protocol's fee on every stake, in basis points, set aside in the vault
+   * when a position opens. The validator refuses more than 200 (2%).
+   */
+  protocolFeeBps: number;
+  /** Payment key hash that may collect the fees. */
+  treasury: string;
 };
 
 // ------------------------------------------------------------------ helpers
@@ -252,7 +267,7 @@ function positionData(position: Position): Data {
 }
 
 export function vaultDatum(vault: VaultState): Data {
-  return mConStr(0, [vault.shares, vault.reserved]);
+  return mConStr(0, [vault.shares, vault.reserved, vault.fees]);
 }
 
 export function positionDatum(position: Position): Data {
@@ -302,7 +317,10 @@ export function decodeMarketDatum(datumCbor: string, networkId: number): MarketD
   const json = deserializeDatum<Json>(datumCbor);
   const kind = tag(json);
   if (kind === 0) {
-    return { kind: "vault", vault: { shares: int(field(json, 0)), reserved: int(field(json, 1)) } };
+    return {
+      kind: "vault",
+      vault: { shares: int(field(json, 0)), reserved: int(field(json, 1)), fees: int(field(json, 2)) },
+    };
   }
   if (kind === 1) {
     return { kind: "position", position: decodePosition(field(json, 0), networkId) };
@@ -341,6 +359,8 @@ export const marketAction = {
    */
   decide: (price: SignedPrice, payoutOut: number, restOut: number): Data =>
     mConStr(8, [signedPriceData(price), payoutOut, restOut]),
+  /** Take the protocol's fees out of the vault: the treasury signs. */
+  collect: (vaultOut: number): Data => mConStr(9, [vaultOut]),
 };
 
 // ----------------------------------------------------------------- settings
@@ -362,6 +382,8 @@ export function paramsData(params: Params): Data {
       params.refundDelayMs,
       params.withdrawDelayMs,
       params.autoPayMaxBps,
+      params.protocolFeeBps,
+      params.treasury,
     ]),
   ]);
 }
@@ -386,6 +408,8 @@ export function decodeParams(json: Json): Params {
     refundDelayMs: number(10),
     withdrawDelayMs: number(11),
     autoPayMaxBps: number(12),
+    protocolFeeBps: number(13),
+    treasury: bytes(field(record, 14)),
   };
 }
 

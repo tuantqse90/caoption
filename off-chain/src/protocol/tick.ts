@@ -43,8 +43,10 @@ import {
 import {
   claimAmount,
   entryNav,
+  feeOk,
   MIN_SHARES,
   outcome,
+  protocolFee,
   quiet,
   type Result,
   resultAt,
@@ -101,6 +103,10 @@ export type Chained = {
   until?: number;
 };
 
+/**
+ * The vault UTxO. `liquid` is the providers' free tUSD: what the UTxO holds
+ * less the protocol's fees (`state.fees`), which sit in the same UTxO.
+ */
 export type VaultView = { utxo: Utxo; liquid: bigint; state: VaultState };
 export type PositionView = { utxo: Utxo; position: Position };
 /**
@@ -224,7 +230,8 @@ export class Tick {
     if (datum === undefined) throw new Error("The vault UTxO has no inline datum");
     const decoded = decodeMarketDatum(datum, this.networkId);
     if (decoded.kind !== "vault") throw new Error("The UTxO is not the vault");
-    return { utxo, liquid: quantity(utxo, this.scripts.tusd.unit), state: decoded.vault };
+    const held = quantity(utxo, this.scripts.tusd.unit);
+    return { utxo, liquid: held - decoded.vault.fees, state: decoded.vault };
   }
 
   /**
@@ -381,12 +388,14 @@ export class Tick {
     return input.until === undefined ? [] : [validity({ until: input.until })];
   }
 
+  /** The next vault: `liquid` for the providers, and next to it the fees of `state`. */
   private vaultOutput(vault: VaultView, liquid: bigint, state: VaultState) {
     const value: Record<string, bigint> = {
       lovelace: vault.utxo.value.lovelace,
       [this.scripts.market.vaultUnit]: 1n,
     };
-    if (liquid > 0n) value[this.scripts.tusd.unit] = liquid;
+    const held = liquid + state.fees;
+    if (held > 0n) value[this.scripts.tusd.unit] = held;
     return output({
       address: this.scripts.market.address,
       value,
@@ -505,7 +514,7 @@ export class Tick {
           assets: { [NAMES.share]: issued },
         }),
         referenceInput({ utxo: settings }),
-        this.vaultOutput(vault, vault.liquid + input.amount, { shares: shares + issued, reserved }),
+        this.vaultOutput(vault, vault.liquid + input.amount, { ...vault.state, shares: shares + issued }),
         ...this.ttl(input),
       ],
       this.options(input),
@@ -658,7 +667,7 @@ export class Tick {
           assets: { [NAMES.share]: -burnt, [NAMES.request]: -BigInt(requests.length) },
         }),
         referenceInput({ utxo: settings }),
-        this.vaultOutput(vault, vault.liquid - total, { shares: left, reserved }),
+        this.vaultOutput(vault, vault.liquid - total, { ...vault.state, shares: left }),
         ...requests.map((view, index) =>
           output({
             address: view.withdrawal.payout.address,
@@ -720,6 +729,48 @@ export class Tick {
       ],
       this.options(input),
     );
+  };
+
+  /**
+   * Take the protocol's fees out of the vault, signed by the treasury key of
+   * the Settings: `amount` of them (all, when left out) goes to `to`, or to
+   * the payer's change. Nothing else of the vault moves.
+   */
+  collect = async (
+    input: Chained & {
+      amount?: bigint;
+      to?: string;
+      vault?: VaultView;
+      settings?: Utxo;
+      /** Who signs. Left out: the treasury, the only key the validator takes. */
+      signedBy?: string[];
+    },
+  ): Promise<{ built: BuiltTx; amount: bigint }> => {
+    const vault = input.vault ?? (await this.fetchVault());
+    const settings = input.settings ?? (await this.fetchSettings());
+    const params = await this.fetchParams(settings);
+    const amount = input.amount ?? vault.state.fees;
+    if (amount <= 0n) throw new Error("No fees to collect");
+    if (amount > vault.state.fees) throw new Error("More than the fees the vault holds");
+    const market = this.marketScript();
+    const built = await this.builder.build(
+      [
+        spend.plutus({
+          utxo: vault.utxo,
+          script: market,
+          redeemer: { data: (tx) => marketAction.collect(tx.output("vault")) },
+        }),
+        referenceInput({ utxo: settings }),
+        this.vaultOutput(vault, vault.liquid, { ...vault.state, fees: vault.state.fees - amount }),
+        ...(input.to === undefined
+          ? []
+          : [output({ address: input.to, value: { [this.scripts.tusd.unit]: amount }, label: "fees" })]),
+        ...(input.signedBy ?? [params.treasury]).map((keyHash) => guard.pubKey({ keyHash })),
+        ...this.ttl(input),
+      ],
+      this.options(input),
+    );
+    return { built, amount };
   };
 
   /** Move tUSD into a trading account: a new UTxO carrying the account datum. */
@@ -798,7 +849,14 @@ export class Tick {
     const vault = input.vault ?? (await this.fetchVault());
     const settings = input.settings ?? (await this.fetchSettings());
     const { source, stake, reserve } = input;
-    if (reserve > vault.liquid) throw new Error("The vault cannot cover this trade right now");
+    // The protocol's fee on the stake: out of the providers' part of the vault
+    // into the fees it holds, in this same output.
+    const params = await this.fetchParams(settings);
+    const fee = protocolFee(stake, params.protocolFeeBps);
+    if (!feeOk(stake, reserve, fee, params.protocolFeeBps)) {
+      throw new Error("The protocol fee is more than this trade's margin allows");
+    }
+    if (reserve + fee > vault.liquid) throw new Error("The vault cannot cover this trade right now");
 
     const first = source.kind === "account" ? source.utxos[0] : undefined;
     if (source.kind === "account") {
@@ -835,9 +893,10 @@ export class Tick {
         assets: { [NAMES.position]: 1n },
       }),
       referenceInput({ utxo: settings }),
-      this.vaultOutput(vault, vault.liquid - reserve, {
+      this.vaultOutput(vault, vault.liquid - reserve - fee, {
         shares: vault.state.shares,
         reserved: vault.state.reserved + reserve,
+        fees: vault.state.fees + fee,
       }),
       output({
         address: this.scripts.market.address,
@@ -1039,7 +1098,7 @@ export class Tick {
       }),
       referenceInput({ utxo: settings }),
       this.vaultOutput(vault, vault.liquid + toVault, {
-        shares: vault.state.shares,
+        ...vault.state,
         reserved: vault.state.reserved - released,
       }),
       ...payouts.map((payout, index) =>
@@ -1101,7 +1160,7 @@ export async function launchMarket(input: {
       output({
         address: scripts.market.address,
         value: { lovelace: VAULT_LOVELACE, [scripts.market.vaultUnit]: 1n },
-        datum: { type: "inline", data: vaultDatum({ shares: 0n, reserved: 0n }) },
+        datum: { type: "inline", data: vaultDatum({ shares: 0n, reserved: 0n, fees: 0n }) },
         label: "vault",
       }),
     ],

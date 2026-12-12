@@ -114,10 +114,28 @@ describe("what the last day's trades left the vault", () => {
       ],
       T,
     );
-    expect(day).toEqual({ trades: 4, staked: "65000000", kept: "35000000", paid: "21000000" });
+    expect(day).toEqual({ trades: 4, staked: "65000000", kept: "35000000", paid: "21000000", fees: "0" });
+  });
+
+  it("counts the protocol's fee on every stake, whatever the outcome", () => {
+    const day = dayOf(
+      [
+        position("lost", 25_000_000, 22_500_000, 60_000),
+        position("won", 25_000_000, 22_500_000, 7_200_000),
+        position("tie", 5_000_000, 4_500_000, 7_200_000),
+        // Rounded down on each, as the validator does: 0.5% of 199 units is nothing.
+        position("lost", 199, 180, 60_000),
+        position("open", 50_000_000, 45_000_000, -60_000),
+      ],
+      T,
+      50,
+    );
+    // 0.5% of 25, 25 and 5 tUSD.
+    expect(day.fees).toBe("275000");
+    expect(day.trades).toBe(4);
   });
 
   it("is all zero when nothing ended", () => {
-    expect(dayOf([], T)).toEqual({ trades: 0, staked: "0", kept: "0", paid: "0" });
+    expect(dayOf([], T)).toEqual({ trades: 0, staked: "0", kept: "0", paid: "0", fees: "0" });
   });
 });

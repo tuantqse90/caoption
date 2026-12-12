@@ -30,7 +30,7 @@ version:
 |-----|---------|------|
 | Trader | A stake | Stake plus 90 to 95% of it when right, nothing when wrong |
 | LP | tUSD, for shares | A part of everything the vault keeps, and of everything it pays |
-| Operator | The service: prices, settlement, fees in ADA | Nothing from the vault. It may hold shares like anyone else |
+| Protocol | The service: prices, settlement, fees in ADA | 0.5% of every stake, paid by the vault out of its margin when a trade opens (added after this brief was built: `spec/tick.md`, `Collect`). It may hold shares like anyone else |
 
 **Where the return comes from.** A win pays less than the stake: 90% on a quiet
 market, a point more for every 200 tUSD staked on it in the last hour, 95% from

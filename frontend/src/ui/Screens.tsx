@@ -3,7 +3,7 @@ import { useState } from "react";
 import type { WithdrawalRequest } from "../api/types";
 import { clock, countdown, dayTime, durationLabel } from "../lib/grid";
 import { ada, exactAmount, formatPrice, formatUnits, parseAmount, toBig, usd } from "../lib/money";
-import { edgeRange, payoutRange, percent, scheduleLine } from "../lib/payout";
+import { edgeRange, feePer100, netEdgeRange, payoutRange, percent, scheduleLine } from "../lib/payout";
 import { sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { depositSources } from "../store/store";
@@ -358,7 +358,12 @@ export function VaultScreen() {
   const window = performance ? durationLabel(Math.max(60, (now - performance.since) / 1000)) : null;
   const weekly = performance !== null && now - performance.since >= 6.5 * 86_400_000;
   const day = vault.day;
-  const result = toBig(day.kept) - toBig(day.paid);
+  // The protocol's fee on every stake: the vault pays it, whatever the outcome.
+  const feeBps = vault.protocolFeeBps ?? config.params.protocolFeeBps ?? 0;
+  const dayFees = toBig(day.fees ?? "0");
+  const result = toBig(day.kept) - toBig(day.paid) - dayFees;
+  const feesWaiting = toBig(vault.fees ?? "0");
+  const feesCollected = toBig(vault.feesCollected ?? "0");
   const waiting = vault.requests.reduce((sum, r) => sum + toBig(r.value), 0n);
 
   const submit = () => {
@@ -440,6 +445,12 @@ export function VaultScreen() {
               <dt>Largest trade</dt>
               <dd>{usd(config.params.maxStake, { cents: false })}</dd>
             </div>
+            {feeBps > 0 ? (
+              <div>
+                <dt>Protocol fees waiting, not the vault's</dt>
+                <dd>{usd(feesWaiting)}</dd>
+              </div>
+            ) : null}
           </dl>
 
           <h2 className="gap">Last 24 hours</h2>
@@ -469,6 +480,12 @@ export function VaultScreen() {
                 <dt>Paid to winning trades</dt>
                 <dd>{usd(day.paid)}</dd>
               </div>
+              {dayFees > 0n ? (
+                <div>
+                  <dt>Protocol fee, {percent(feeBps)}% of the stakes</dt>
+                  <dd>{usd(dayFees)}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt>Result for the vault</dt>
                 <dd className={result >= 0n ? "up" : "down"}>{usd(result, { signed: true })}</dd>
@@ -490,6 +507,15 @@ export function VaultScreen() {
               made, when luck counts most, and narrows as the stakes add up.
             </p>
           )}
+          {feeBps > 0 ? (
+            <p className="muted">
+              The protocol takes {percent(feeBps)}% of every stake: {feePer100(feeBps)} of every $100. The vault pays it out of that
+              margin when the trade opens, whatever the outcome, so about {netEdgeRange(config.feeds, config.payout, feeBps)} of every
+              $100 staked is left for the providers. The fee waits in the vault, apart from the providers' money, until the treasury
+              collects it: {usd(feesWaiting)} waiting{feesCollected > 0n ? `, ${usd(feesCollected)} collected so far` : ""}. The
+              contract refuses a fee above 2%, or above the margin of the trade it is taken on.
+            </p>
+          ) : null}
 
           <h2 className="gap">Leaving the vault</h2>
           <p className="muted">

@@ -7,6 +7,7 @@ import {
   BlockfrostProvider,
   type BuiltTx,
   customNetwork,
+  deserializeAddress,
   MeshWallet,
   type NetworkInput,
   YaciProvider,
@@ -392,8 +393,38 @@ export async function topupOnDevnet(
   }
 }
 
-/** The parameters a new instance starts with. */
-export function defaultParams(oracle: string, name: NetworkName): Params {
+/** The protocol's fee a new instance starts with: 0.5% of every stake. */
+export const PROTOCOL_FEE_BPS = 50;
+
+/**
+ * The key that collects the protocol's fees: `TREASURY` (a payment key hash,
+ * or an address with one), else the operator's own key.
+ */
+export function treasuryOf(operatorAddress: string): string {
+  const given = (process.env.TREASURY ?? "").trim();
+  if (given === "") return deserializeAddress(operatorAddress).pubKeyHash;
+  if (/^[0-9a-f]{56}$/i.test(given)) return given.toLowerCase();
+  const hash = deserializeAddress(given).pubKeyHash;
+  if (!hash) throw new Error("TREASURY is a payment key hash (56 hex) or an address of a key");
+  return hash;
+}
+
+/** `PROTOCOL_FEE_BPS` from the environment (0 to 200), else the default. */
+export function protocolFeeFromEnv(): number {
+  const given = (process.env.PROTOCOL_FEE_BPS ?? "").trim();
+  if (given === "") return PROTOCOL_FEE_BPS;
+  const bps = Number(given);
+  if (!Number.isInteger(bps) || bps < 0 || bps > 200) {
+    throw new Error("PROTOCOL_FEE_BPS is a whole number of basis points, 0 to 200");
+  }
+  return bps;
+}
+
+/**
+ * The parameters a new instance starts with. `treasury`: the payment key hash
+ * that may collect the protocol's fees.
+ */
+export function defaultParams(oracle: string, name: NetworkName, treasury: string): Params {
   return {
     paused: false,
     oracle,
@@ -418,5 +449,7 @@ export function defaultParams(oracle: string, name: NetworkName): Params {
     // to try paying early.
     withdrawDelayMs: name === "devnet" ? 20_000 : 1_800_000,
     autoPayMaxBps: 100,
+    protocolFeeBps: PROTOCOL_FEE_BPS,
+    treasury,
   };
 }

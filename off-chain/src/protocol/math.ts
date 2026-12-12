@@ -54,6 +54,23 @@ export function reserveOk(stake: bigint, reserve: bigint, minBps: number, maxBps
   return reserve * 10_000n >= stake * BigInt(minBps) && reserve * 10_000n <= stake * BigInt(maxBps);
 }
 
+/** The most the protocol's fee may be set to: 2% of a stake. */
+export const MAX_PROTOCOL_FEE_BPS = 200;
+
+/** The protocol's fee on a stake, rounded down. */
+export function protocolFee(stake: bigint, feeBps: number): bigint {
+  return (stake * BigInt(feeBps)) / 10_000n;
+}
+
+/**
+ * May the protocol take `fee` of a position of `stake` and `reserve`? The rate
+ * is within its cap, and the fee is at most the vault's margin on the position
+ * at even odds, `(stake - reserve) / 2`.
+ */
+export function feeOk(stake: bigint, reserve: bigint, fee: bigint, feeBps: number): boolean {
+  return feeBps >= 0 && feeBps <= MAX_PROTOCOL_FEE_BPS && (fee === 0n || fee * 2n <= stake - reserve);
+}
+
 /** Is the vault's exposure within its cap? */
 export function exposureOk(reserved: bigint, nav: bigint, maxBps: number): boolean {
   return reserved * 10_000n <= nav * BigInt(maxBps);

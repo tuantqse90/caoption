@@ -14,11 +14,13 @@ import {
   lovelaceAt,
   type NodeProvider,
   PACKAGE_DIR,
+  protocolFeeFromEnv,
   resolveNetwork,
   saveDeployment,
   signSubmitWait,
   type TickEnv,
   topupOnDevnet,
+  treasuryOf,
 } from "../node.js";
 import { keyPairFrom } from "../oracle/sign.js";
 import { BinanceSource, FEEDS, Oracle, type PriceSource, SimSource } from "../oracle/source.js";
@@ -172,7 +174,10 @@ export async function deploy(
     network,
     networkName: env.networkName,
     wallet,
-    params: defaultParams(oracle.publicKey, env.networkName),
+    params: {
+      ...defaultParams(oracle.publicKey, env.networkName, treasuryOf(await wallet.getChangeAddress())),
+      protocolFeeBps: protocolFeeFromEnv(),
+    },
     applyDelay: options.applyDelay,
     log: options.log,
   });
@@ -314,7 +319,20 @@ export type ServeOptions = {
    * devnet, 90 s on a public network.
    */
   directAfterMs?: number;
+  /**
+   * The keeper collects the protocol's fees when the vault holds this much of
+   * them (tUSD units). Left out: `COLLECT_FEES_AT` (whole tUSD), else 100.
+   */
+  collectAt?: bigint;
 };
+
+/** `COLLECT_FEES_AT`: whole tUSD of fees worth a collecting transaction; 0 is never. */
+export function collectAtFromEnv(env: NodeJS.ProcessEnv = process.env): bigint {
+  const text = (env.COLLECT_FEES_AT ?? "").trim();
+  if (text === "") return 100n * TUSD;
+  if (!/^[0-9]{1,12}$/.test(text)) throw new Error("COLLECT_FEES_AT is a whole number of tUSD");
+  return BigInt(text) * TUSD;
+}
 
 /** Start the service on a deployed instance: API, price feed and keeper. */
 export async function startService(
@@ -357,6 +375,7 @@ export async function startService(
     // without the vault. A settlement known to have missed is not waited for
     // at all.
     directAfterMs: options.directAfterMs ?? (devnet ? 15_000 : 90_000),
+    collectAt: options.collectAt ?? collectAtFromEnv(),
     takeInAfterMs: devnet ? 3_000 : 60_000,
     lateAfterMs: devnet ? 30_000 : 180_000,
     faucet: {

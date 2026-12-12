@@ -25,8 +25,11 @@ import {
   claimAmount,
   entryNav,
   exposureOk,
+  feeOk,
+  MAX_PROTOCOL_FEE_BPS,
   MIN_SHARES,
   outcome,
+  protocolFee,
   quiet,
   reserveFor,
   reserveOk,
@@ -48,10 +51,10 @@ describe("datum codecs", () => {
   });
 
   it("round-trips the vault state", () => {
-    const cbor = serializeData(vaultDatum({ shares: 5_000_000_000n, reserved: 42n }));
+    const cbor = serializeData(vaultDatum({ shares: 5_000_000_000n, reserved: 42n, fees: 7n }));
     expect(decodeMarketDatum(cbor, 0)).toEqual({
       kind: "vault",
-      vault: { shares: 5_000_000_000n, reserved: 42n },
+      vault: { shares: 5_000_000_000n, reserved: 42n, fees: 7n },
     });
   });
 
@@ -124,6 +127,8 @@ describe("datum codecs", () => {
       refundDelayMs: 600_000,
       withdrawDelayMs: 1_800_000,
       autoPayMaxBps: 100,
+      protocolFeeBps: 50,
+      treasury: OTHER,
     };
     const json = deserializeDatum<PlutusJson>(serializeData(paramsData(params)));
     expect(decodeParams(json)).toEqual(params);
@@ -164,6 +169,24 @@ describe("vault arithmetic (the same as on-chain/lib/tick/math.ak)", () => {
     expect(claimAmount(300n, 200n, 200n)).toBe(300n);
     expect(claimAmount(0n, 200n, 67n)).toBe(0n);
     expect(claimAmount(300n, 0n, 0n)).toBe(0n);
+  });
+
+  it("takes the protocol's fee on a stake, rounded down and within its bounds", () => {
+    // 0.5% of 10 tUSD.
+    expect(protocolFee(10_000_000n, 50)).toBe(50_000n);
+    expect(protocolFee(199n, 50)).toBe(0n);
+    expect(protocolFee(200n, 50)).toBe(1n);
+    expect(protocolFee(10_000_000n, 0)).toBe(0n);
+    // The same bounds as the validator's: the rate is at most 2% ...
+    expect(MAX_PROTOCOL_FEE_BPS).toBe(200);
+    expect(feeOk(10_000_000n, 9_000_000n, 200_000n, 200)).toBe(true);
+    expect(feeOk(10_000_000n, 7_000_000n, 201_000n, 201)).toBe(false);
+    expect(feeOk(10_000_000n, 9_000_000n, 0n, -1)).toBe(false);
+    // ... and the fee at most the vault's margin at even odds: at 95%, 0.25 of 10.
+    expect(feeOk(10_000_000n, 9_500_000n, 250_000n, 200)).toBe(true);
+    expect(feeOk(10_000_000n, 9_500_000n, 250_001n, 200)).toBe(false);
+    // The default, 0.5%, fits under the highest payout the band allows.
+    expect(feeOk(25_000_000n, reserveFor(25_000_000n, 9_500), protocolFee(25_000_000n, 50), 50)).toBe(true);
   });
 
   it("calls the vault quiet while a small part of it is at stake", () => {
@@ -255,6 +278,17 @@ describe("vault arithmetic (the same as on-chain/lib/tick/math.ak)", () => {
     const decided = named("MarketDatum", "DecidedState");
     expect(decided.fields.map((f) => f.title)).toEqual(["reserve"]);
     expect(Number(shape(decidedDatum(1n)).constructor)).toBe(decided.index);
+
+    const collect = named("MarketAction", "Collect");
+    expect(collect.fields.map((f) => f.title)).toEqual(["vault_out"]);
+    expect(Number(shape(marketAction.collect(0)).constructor)).toBe(collect.index);
+
+    // The vault's datum, field for field.
+    const vault = named("MarketDatum", "VaultState");
+    expect(vault.fields.map((f) => f.title)).toEqual(["shares", "reserved", "fees"]);
+    const written = shape(vaultDatum({ shares: 1n, reserved: 2n, fees: 3n }));
+    expect(Number(written.constructor)).toBe(vault.index);
+    expect(written.fields).toHaveLength(3);
 
     expect(Number(shape(marketAction.close()).constructor)).toBe(named("MarketAction", "Close").index);
     expect(Number(shape(marketAction.settle(0, 1, [price])).constructor)).toBe(named("MarketAction", "Settle").index);

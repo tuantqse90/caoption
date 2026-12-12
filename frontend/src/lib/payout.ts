@@ -70,3 +70,23 @@ export function scheduleLine(schedule: PayoutSchedule | undefined): string | nul
     window
   );
 }
+
+/** `$0.50`: the protocol's fee on $100 staked. */
+export function feePer100(feeBps: number): string {
+  const v = feeBps / 100;
+  return "$" + (Number.isInteger(v) ? v.toFixed(0) : v.toFixed(2));
+}
+
+/**
+ * `$2 to $4.50`: what is left for the vault's providers of every $100 staked
+ * at even odds, once the protocol's fee is taken out of the margin.
+ */
+export function netEdgeRange(feeds: { payoutBps: number }[], schedule: PayoutSchedule | undefined, feeBps: number): string {
+  const ends = payoutEnds(feeds, schedule);
+  if (ends === null) return "the rest";
+  const net = (bps: number) => (10_000 - bps) / 200 - feeBps / 100;
+  const money = (v: number) => (v < 0 ? "-$" : "$") + (Number.isInteger(v) ? Math.abs(v).toFixed(0) : Math.abs(v).toFixed(2));
+  const lo = net(ends.hi);
+  const hi = net(ends.lo);
+  return lo === hi ? money(lo) : money(lo) + " to " + money(hi);
+}

@@ -106,8 +106,12 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     // Keys the operator service would hold (oracle) and the browser (session).
     const oracle = generateKeyPair();
     const session = generateKeyPair();
+    // The key that collects the protocol's fee: not the operator's. The fee
+    // starts at nil and is turned on at the end, through Settings.
+    const treasury = generateKeyPair();
     const params = {
-      ...defaultParams(oracle.publicKey, "devnet"),
+      ...defaultParams(oracle.publicKey, "devnet", treasury.keyHash),
+      protocolFeeBps: 0,
       minLeadMs: 5_000,
       refundDelayMs: 6_000,
     };
@@ -147,7 +151,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     await submit(await tick.vaultDeposit({ payer: wallet, amount: 5_000n * TUSD }));
     let vault = await tick.fetchVault();
     expect(vault.liquid).toBe(5_000n * TUSD);
-    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n, fees: 0n });
 
     // One tap: 100 tUSD into a trading account that names the session key.
     const account: Account = {
@@ -233,7 +237,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     vault = await tick.fetchVault();
     // The vault paid 8 to the winner and took 10 from the loser.
     expect(vault.liquid).toBe(5_002n * TUSD);
-    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n, fees: 0n });
     // The account got the win (18) and the tie's stake (10) as new UTxOs.
     const after = await poll(
       () => tick.fetchAccount(owner),
@@ -492,7 +496,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     expect(requests[0]!.withdrawal).toEqual(asked.withdrawal);
     expect(asked.withdrawal.claimableAt).toBeGreaterThanOrEqual(Date.now() + params.withdrawDelayMs - 5_000);
     expect(await walletTusd()).toBe(lpBefore);
-    expect((await tick.fetchVault()).state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+    expect((await tick.fetchVault()).state).toEqual({ shares: 5_000n * TUSD, reserved: 0n, fees: 0n });
     // Too early: the validator refuses the payment.
     await expect(
       tick.vaultClaim({ payer: wallet, requests, from: await chainTime(provider) }),
@@ -554,7 +558,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     await taken.built.submit();
     await waitForTx(provider, taken.built.txHash, address);
     expect(await walletTusd()).toBe(heldNow + (4_914n * TUSD) / 5n);
-    expect((await tick.fetchVault()).state).toEqual({ shares: 4_000n * TUSD, reserved: 80n * TUSD });
+    expect((await tick.fetchVault()).state).toEqual({ shares: 4_000n * TUSD, reserved: 80n * TUSD, fees: 0n });
     // The trade loses: what the leaver left behind stays with the others.
     await waitUntil(provider, busy + 75_000);
     const lost = await tick.settle({
@@ -592,6 +596,71 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     await submit(paid.built);
     expect(await walletTusd()).toBe(lpBefore + 4_994n * TUSD);
     expect(await tick.fetchRequests()).toEqual([]);
-    expect((await tick.fetchVault()).state).toEqual({ shares: 0n, reserved: 0n });
+    expect((await tick.fetchVault()).state).toEqual({ shares: 0n, reserved: 0n, fees: 0n });
+
+    // ------------------------------------------------- the protocol's fee
+    // Settings turn the fee on: 0.5% of every stake, for the treasury's key.
+    const feeOn = await settings.propose({ ...params, protocolFeeBps: 50 }, undefined, 20_000);
+    await submit(feeOn.built);
+    await waitUntil(provider, feeOn.applyAfter);
+    await submit(await settings.apply());
+    expect((await settings.read()).params).toMatchObject({ protocolFeeBps: 50, treasury: treasury.keyHash });
+
+    await submit(await tick.vaultDeposit({ payer: wallet, amount: 1_000n * TUSD }));
+    const feeAt = Date.now();
+    const charged = await tick.open({
+      payer: wallet,
+      source: { kind: "wallet", address, owner },
+      feed: "ADA/USD",
+      side: "higher",
+      strike: PRICE,
+      openedAt: feeAt,
+      expiry: feeAt + 30_000,
+      stake: 100n * TUSD,
+      reserve: 90n * TUSD,
+      oracleKeyHash: oracle.keyHash,
+      until: feeAt + 10_000,
+    });
+    await signWith(charged.built, keySigner(oracle.secretKey));
+    await charged.built.submit();
+    await waitForTx(provider, charged.built.txHash, address);
+    // The vault put up the reserve and set 0.50 aside for the protocol. The
+    // fee sits in the vault's UTxO and is not the providers'.
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(909n * TUSD + TUSD / 2n);
+    expect(vault.state).toEqual({ shares: 1_000n * TUSD, reserved: 90n * TUSD, fees: TUSD / 2n });
+    expect(vault.utxo.value[tusd]).toBe(910n * TUSD);
+
+    // Only the treasury takes it out: with nobody's signature, or the
+    // operator's, the validator refuses. And no more than is there.
+    await expect(tick.collect({ payer: wallet, signedBy: [] })).rejects.toThrow();
+    await expect(tick.collect({ payer: wallet, signedBy: [owner] })).rejects.toThrow();
+    await expect(tick.collect({ payer: wallet, amount: TUSD })).rejects.toThrow("More than the fees");
+    const heldBefore = await walletTusd();
+    const collected = await tick.collect({ payer: wallet });
+    expect(collected.amount).toBe(TUSD / 2n);
+    await signWith(collected.built, keySigner(treasury.secretKey));
+    await collected.built.submit();
+    await waitForTx(provider, collected.built.txHash, address);
+    expect(await walletTusd()).toBe(heldBefore + TUSD / 2n);
+    // Nothing of the providers' moved, and the open trade is still covered.
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(909n * TUSD + TUSD / 2n);
+    expect(vault.state).toEqual({ shares: 1_000n * TUSD, reserved: 90n * TUSD, fees: 0n });
+    await expect(tick.collect({ payer: wallet })).rejects.toThrow("No fees");
+
+    // The trade loses: stake and reserve are the providers', the fee was the
+    // protocol's either way.
+    await waitUntil(provider, feeAt + 30_000);
+    const ended = await tick.settle({
+      payer: wallet,
+      positions: await tick.fetchPositions(),
+      prices: [signPrice(oracle.secretKey, "ADA/USD", feeAt + 30_000, PRICE - 1n)],
+    });
+    expect(ended.results.map((r) => r.result)).toEqual(["lost"]);
+    await submit(ended.built);
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(1_099n * TUSD + TUSD / 2n);
+    expect(vault.state).toEqual({ shares: 1_000n * TUSD, reserved: 0n, fees: 0n });
   }, 900_000);
 });

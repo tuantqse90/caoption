@@ -56,6 +56,13 @@ pause: _install
 unpause: _install
     npm run --silent start -- unpause
 
+# Take the protocol's fees out of the vault into the operator's wallet, when it
+# is the treasury of the Settings (the default). A running operator service
+# does this by itself once COLLECT_FEES_AT tUSD have gathered: use this while
+# it is stopped. With no amount: all of them.
+collect amount="": _install
+    npm run --silent start -- collect {{amount}}
+
 # Change one numeric protocol parameter in Settings: propose, wait out the
 # notice, apply. Names as in src/protocol/codec.ts (`Params`), values in the
 # parameter's own unit: `just set refundDelayMs 21600000` is six hours.

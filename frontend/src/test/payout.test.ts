@@ -5,7 +5,7 @@ import { SimService } from "../api/sim";
 import { ApiError, type PayoutEvent, type PayoutSchedule } from "../api/types";
 import { enterpriseAddress, keyHash, newKey, publicKey, signTxHash } from "../lib/keys";
 import { tusd } from "../lib/money";
-import { edgeRange, payoutRange, percent, scheduleLine, volumeLine, volumeLines } from "../lib/payout";
+import { edgeRange, feePer100, netEdgeRange, payoutRange, percent, scheduleLine, volumeLine, volumeLines } from "../lib/payout";
 import { memoryStore } from "../lib/storage";
 import { Store } from "../store/store";
 
@@ -163,6 +163,61 @@ describe("simulation: what a win pays", () => {
   });
 });
 
+describe("simulation: the protocol's fee", () => {
+  it("says what the protocol takes and who may collect it", async () => {
+    const w = world();
+    const config = await w.sim.config();
+    expect(config.params.protocolFeeBps).toBe(50);
+    expect(config.params.treasury).toMatch(/^[0-9a-f]{56}$/);
+    expect(await w.sim.vault()).toMatchObject({ fees: "0", feesCollected: "0", protocolFeeBps: 50 });
+  });
+
+  it("sets 0.5% of a stake aside when the trade lands, out of the vault and not out of the trade", async () => {
+    const w = world();
+    await w.fund(1000);
+    const before = await w.sim.vault();
+    const position = await w.tap(100);
+    // The trader stakes $100 and is promised $190 on a win: the fee is not theirs to pay.
+    expect(position.payout).toBe(tusd(190).toString());
+    // Nothing is taken for a trade that is not in a block yet.
+    expect((await w.sim.vault()).fees).toBe("0");
+    w.advance(6000);
+    const open = await w.sim.vault();
+    expect(open.fees).toBe("500000");
+    expect(open.reserved).toBe(tusd(90).toString());
+    // The providers' free money is down by the reserve and by the fee; the fee is in none of their figures.
+    expect(BigInt(before.liquid) - BigInt(open.liquid)).toBe(tusd(90) + 500_000n);
+    expect(BigInt(before.nav) - BigInt(open.nav)).toBe(500_000n);
+  });
+
+  it("hands the fees to the treasury once they are worth a transaction, and keeps count", async () => {
+    const w = world();
+    await w.fund(3000);
+    // $900 staked: $4.50 of fees, under the $5 the treasury waits for.
+    for (let i = 0; i < 3; i++) {
+      await w.tap(300, i === 0 ? "BTC/USD" : i === 1 ? "ETH/USD" : "SOL/USD");
+      w.advance(6000);
+    }
+    expect(await w.sim.vault()).toMatchObject({ fees: "4500000", feesCollected: "0" });
+    const before = await w.sim.vault();
+    // $200 more: $5.50, collected. Nothing of the providers' moves with it.
+    await w.tap(200, "ADA/USD");
+    w.advance(6000);
+    const after = await w.sim.vault();
+    expect(after).toMatchObject({ fees: "0", feesCollected: "5500000" });
+    expect(BigInt(before.nav) - BigInt(after.nav)).toBe(tusd(1));
+  });
+
+  it("counts the fee in the day's record, on every settled stake", async () => {
+    const w = world();
+    await w.fund(1000);
+    const position = await w.tap(100);
+    w.advance(position.expiry - w.now() + 8000);
+    const day = (await w.sim.vault()).day;
+    expect(day).toMatchObject({ trades: 1, staked: tusd(100).toString(), fees: "500000" });
+  });
+});
+
 async function app(options: { crowd?: boolean } = {}) {
   let now = T;
   const sim = new SimService({ now: () => now, seed: 11, blockTimeMs: 4000, failRate: 0, crowd: options.crowd });
@@ -265,6 +320,17 @@ describe("the wording of what a win pays", () => {
     expect(edgeRange([{ payoutBps: 8400 }, { payoutBps: 8000 }])).toBe("$8 to $10");
     expect(payoutRange([])).toBe("less than 100%");
     expect(edgeRange([])).toBe("a few dollars");
+  });
+
+  it("says what the protocol takes of $100, and what that leaves the providers", () => {
+    expect(feePer100(50)).toBe("$0.50");
+    expect(feePer100(200)).toBe("$2");
+    // The vault's margin is $2.50 to $5: less the protocol's 50 cents.
+    expect(netEdgeRange([], schedule, 50)).toBe("$2 to $4.50");
+    expect(netEdgeRange([{ payoutBps: 9000 }], undefined, 50)).toBe("$4.50");
+    // The validator never lets it go below nothing; the wording does not break if a setting is at its bound.
+    expect(netEdgeRange([{ payoutBps: 9500 }], undefined, 250)).toBe("$0");
+    expect(netEdgeRange([], undefined, 50)).toBe("the rest");
   });
 
   it("puts the schedule in a sentence", () => {

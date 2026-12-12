@@ -71,6 +71,10 @@ export type Config = {
      * vault is set aside for open trades.
      */
     autoPayMaxBps: number;
+    /** The protocol's part of every stake, in basis points; the vault pays it. */
+    protocolFeeBps?: number;
+    /** Payment key hash that may collect the fees. */
+    treasury?: string;
   };
   feeds: Feed[];
   durations: Duration[];
@@ -151,6 +155,8 @@ export type VaultDay = {
   kept: string;
   /** What the vault added to winning trades' stakes. */
   paid: string;
+  /** What the vault set aside for the protocol on them: its fee on every stake. */
+  fees?: string;
   /** How many of those trades were the service's own bots'. */
   bots: number;
 };
@@ -182,6 +188,15 @@ export type Vault = {
   exitPrice: number;
   /** Whether a due withdrawal is paid by itself right now. */
   autoPay: boolean;
+  /**
+   * The protocol's fees waiting in the vault for the treasury. They are not
+   * the providers': `liquid`, `nav` and the prices leave them out.
+   */
+  fees?: string;
+  /** What the treasury has taken out so far. */
+  feesCollected?: string;
+  /** The protocol's part of every stake, in basis points. */
+  protocolFeeBps?: number;
   performance: VaultPerformance | null;
   day: VaultDay;
   openPositions: number;

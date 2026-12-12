@@ -157,18 +157,22 @@ describe("simulation: a one-tap trade", () => {
     const after = await w.sim.vault();
     expect(after.reserved).toBe("0");
     const vaultChange = BigInt(after.nav) - BigInt(before.nav);
+    // The protocol's 0.5% of the stake: the vault set it aside when the trade
+    // opened, whatever came of it. The trader is paid in full.
+    const fee = 125_000n;
+    expect(after.fees).toBe(fee.toString());
     if (final.closePrice! > final.strike) {
       expect(final.state).toBe("won");
       expect(account).toBe(tusd(75) + 47_500_000n);
-      expect(vaultChange).toBe(-22_500_000n);
+      expect(vaultChange).toBe(-22_500_000n - fee);
     } else if (final.closePrice! < final.strike) {
       expect(final.state).toBe("lost");
       expect(account).toBe(tusd(75));
-      expect(vaultChange).toBe(tusd(25));
+      expect(vaultChange).toBe(tusd(25) - fee);
     } else {
       expect(final.state).toBe("tie");
       expect(account).toBe(tusd(100));
-      expect(vaultChange).toBe(0n);
+      expect(vaultChange).toBe(-fee);
     }
 
     // The stream told the whole story, in order.

@@ -72,7 +72,11 @@ function brew(provider: YaciProvider): MeshWallet {
       networkName: "devnet",
       wallet: operator,
       // Short rounds, so the test sees positions settle.
-      params: { ...defaultParams(oracleKey.publicKey, "devnet"), minLeadMs: 5_000 },
+      // The operator is the treasury, and the protocol takes 0.5% of every stake.
+      params: {
+        ...defaultParams(oracleKey.publicKey, "devnet", deserializeAddress(operatorAddress).pubKeyHash),
+        minLeadMs: 5_000,
+      },
     });
     const tick = new Tick({ provider, network, deployment });
     await tick.loadReferenceScripts();
@@ -370,16 +374,27 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(named.leaders.all[0]).toMatchObject({ owner, name: "Sóng Thần", avatar });
       await until(async () => events, (list) => list.some((e) => e.event === "profile" && e.data.name === "Sóng Thần"));
 
-      // The vault holds what the players lost and paid what they won.
+      // The vault holds what the players lost and paid what they won, less the
+      // protocol's fee on each stake: 0.5%, set aside when the trade opened.
+      const feeOf = (p: ApiPosition) => (BigInt(p.stake) * 50n) / 10_000n;
+      const fees = closed.closed.reduce((sum, p) => sum + feeOf(p), 0n);
+      expect(fees).toBeGreaterThan(0n);
       const vault = await ok("/v1/vault");
       expect(vault.reserved).toBe("0");
-      expect(BigInt(vault.nav)).toBe(20_000n * TUSD + 200n * TUSD - expected);
-      // Its record says the same: what it kept less what it paid is its change,
-      // and the share price moved by that over the one for one it started at.
+      expect(BigInt(vault.nav)).toBe(20_000n * TUSD + 200n * TUSD - expected - fees);
+      // The fees are in the vault's UTxO, and in none of the providers' figures.
+      expect(vault).toMatchObject({ fees: fees.toString(), feesCollected: "0", protocolFeeBps: 50 });
+      // Its record says the same: what it kept, less what it paid and the fees,
+      // is its change, and the share price moved by that over the one for one
+      // it started at.
       expect(vault.day.trades).toBe(6);
       expect(BigInt(vault.day.kept) - BigInt(vault.day.paid)).toBe(200n * TUSD - expected);
+      expect(vault.day.fees).toBe(fees.toString());
       expect(vault.performance.sharePriceThen).toBe(1);
-      expect(vault.performance.change).toBeCloseTo(Number(200n * TUSD - expected) / Number(20_000n * TUSD), 9);
+      expect(vault.performance.change).toBeCloseTo(
+        Number(200n * TUSD - expected - fees) / Number(20_000n * TUSD),
+        9,
+      );
       // A devnet minutes old has no yearly figure yet.
       expect(vault.performance.apy).toBeNull();
 
@@ -492,6 +507,36 @@ function brew(provider: YaciProvider): MeshWallet {
       // The account is empty now: the service says so instead of building.
       expect(String(late)).toContain("NO_FUNDS");
 
+      // --------------------------------------------------------------- fees
+      // Seven trades so far, each with its fee in the vault. The operator is
+      // the treasury of this instance: its keeper takes the fees out, and
+      // nothing of the providers' moves.
+      const owed = fees + feeOf(fromWallet);
+      const withFees = await ok("/v1/vault");
+      expect(withFees).toMatchObject({ fees: owed.toString(), feesCollected: "0" });
+      expect((await ok("/v1/config")).params).toMatchObject({
+        protocolFeeBps: 50,
+        treasury: deserializeAddress(operatorAddress).pubKeyHash,
+      });
+      const feesOnChain = await tick.fetchVault();
+      expect(feesOnChain.state.fees).toBe(owed);
+      expect(feesOnChain.utxo.value[tick.scripts.tusd.unit]).toBe(feesOnChain.liquid + owed);
+      expect(BigInt(withFees.nav)).toBe(feesOnChain.liquid + feesOnChain.state.reserved);
+      const operatorTusd = async () =>
+        (await provider.fetchAddressUTxOs(operatorAddress)).reduce(
+          (sum, u) => sum + BigInt(u.output.amount.find((a) => a.unit === tick.scripts.tusd.unit)?.quantity ?? 0),
+          0n,
+        );
+      const operatorHeld = await operatorTusd();
+      expect(await running.service.collectFees()).toBe(true);
+      const collected = await until(() => ok("/v1/vault"), (v) => v.feesCollected === owed.toString(), 60);
+      expect(collected).toMatchObject({ fees: "0", nav: withFees.nav, shares: withFees.shares, reserved: "0" });
+      await until(operatorTusd, (held) => held === operatorHeld + owed);
+      expect((await tick.fetchVault()).state.fees).toBe(0n);
+      expect(logs.some((line) => line.startsWith("Collected") && line.includes("protocol fees"))).toBe(true);
+      // Nothing is left to take.
+      expect(await running.service.collectFees()).toBe(false);
+
       // --------------------------------------------------------------- bots
       // The house bots, on the same service: each is given funds, opens a
       // trading account under its own trading key and trades like the player
@@ -541,12 +586,17 @@ function brew(provider: YaciProvider): MeshWallet {
           });
         expect((await renameOther("bill bytes")).body.error.code).toBe("BAD_NAME");
         expect((await renameOther("Own Key")).body.profile).toMatchObject({ owner: other.keyHash, name: "Own Key" });
-        // The liquidity bot: two deposits of at most a faucet's worth each.
-        await until(
+        // The liquidity bot: a faucet's worth, then what is still missing to
+        // the target. The vault set the fee of every bot trade aside in the
+        // meantime, so the second deposit is a little more than 2,000.
+        const deposits = await until(
           async () => told().filter((e) => e.kind === "deposit" && e.name === "Jerome Printer"),
-          (deposits) => deposits.reduce((sum, e) => sum + BigInt(e.amount!), 0n) === 12_000n * TUSD,
+          (list) => list.length >= 2,
           240,
         );
+        expect(BigInt(deposits[0]!.amount!)).toBe(10_000n * TUSD);
+        expect(BigInt(deposits[1]!.amount!)).toBeGreaterThanOrEqual(2_000n * TUSD);
+        expect(BigInt(deposits[1]!.amount!)).toBeLessThan(2_001n * TUSD);
         await until(() => ok("/v1/vault"), (v) => BigInt(v.nav) > target - 500n * TUSD, 60);
       } finally {
         clearInterval(stepping);
@@ -586,7 +636,11 @@ function brew(provider: YaciProvider): MeshWallet {
       network,
       networkName: "devnet",
       wallet: operator,
-      params: { ...defaultParams(oracleKey.publicKey, "devnet"), minLeadMs: 5_000 },
+      // The operator is the treasury, and the protocol takes 0.5% of every stake.
+      params: {
+        ...defaultParams(oracleKey.publicKey, "devnet", deserializeAddress(operatorAddress).pubKeyHash),
+        minLeadMs: 5_000,
+      },
     });
     const tick = new Tick({ provider: raw, network, deployment });
     await tick.loadReferenceScripts();

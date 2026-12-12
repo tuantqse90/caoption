@@ -42,6 +42,8 @@ export type VaultDay = {
   kept: string;
   /** What the vault added to winning trades' stakes. */
   paid: string;
+  /** What the vault set aside for the protocol on them: its fee on every stake. */
+  fees: string;
 };
 
 /**
@@ -94,15 +96,21 @@ export function performanceOf(samples: readonly Sample[], now: number, price: nu
   return { since, sharePriceThen: then, change: ratio - 1, apy };
 }
 
-/** Add up the trades that ended in the 24 hours before `now`. */
+/**
+ * Add up the trades that ended in the 24 hours before `now`. `feeBps`: the
+ * protocol's fee on a stake, at the rate in force now; the vault set that
+ * much aside for the protocol on each of them, whatever its outcome.
+ */
 export function dayOf(
   positions: Iterable<{ state: string; stake: string; reserve: string; expiry: number }>,
   now: number,
+  feeBps = 0,
 ): VaultDay {
   let trades = 0;
   let staked = 0n;
   let kept = 0n;
   let paid = 0n;
+  let fees = 0n;
   for (const p of positions) {
     if (p.expiry > now || p.expiry <= now - DAY_MS) continue;
     if (p.state !== "won" && p.state !== "lost" && p.state !== "tie") continue;
@@ -110,6 +118,13 @@ export function dayOf(
     staked += BigInt(p.stake);
     if (p.state === "lost") kept += BigInt(p.stake);
     if (p.state === "won") paid += BigInt(p.reserve);
+    fees += (BigInt(p.stake) * BigInt(feeBps)) / 10_000n;
   }
-  return { trades, staked: staked.toString(), kept: kept.toString(), paid: paid.toString() };
+  return {
+    trades,
+    staked: staked.toString(),
+    kept: kept.toString(),
+    paid: paid.toString(),
+    fees: fees.toString(),
+  };
 }

@@ -140,6 +140,11 @@ const UNSIGNED_TRADE_TTL_MS = 30_000;
 /** The notice a withdrawal gives. Short here, so it can be watched. */
 const WITHDRAW_DELAY_MS = 120_000;
 const AUTO_PAY_MAX_BPS = 100;
+/** The protocol's part of every stake: the vault sets it aside when a trade opens. */
+const PROTOCOL_FEE_BPS = 50;
+/** The treasury collects once this much has gathered, as the service's keeper does. */
+const COLLECT_FEES_AT = tusd(5);
+const protocolFee = (stake: bigint): bigint => (stake * BigInt(PROTOCOL_FEE_BPS)) / 10_000n;
 const PAYOUT_MIN_BPS = 7000;
 /**
  * What a win pays, by a market's stakes of the last hour: 90% while it is
@@ -214,6 +219,9 @@ export class SimService implements ApiClient {
 
   private liquid = tusd(250_000);
   private reserved = 0n;
+  /** The protocol's fees in the vault, and what the treasury took out so far. */
+  private fees = 0n;
+  private feesCollected = 0n;
   private shares = tusd(240_000);
   private requests: SimRequest[] = [];
   private readonly startedAt: number;
@@ -361,8 +369,15 @@ export class SimService implements ApiClient {
         else if (p.signed && p.landAt <= t) {
           p.state = "open";
           const reserve = toBig(p.reserve);
-          this.liquid -= reserve;
+          const fee = protocolFee(toBig(p.stake));
+          this.liquid -= reserve + fee;
           this.reserved += reserve;
+          this.fees += fee;
+          // The treasury takes the fees out once they are worth a transaction.
+          if (this.fees >= COLLECT_FEES_AT) {
+            this.feesCollected += this.fees;
+            this.fees = 0n;
+          }
           this.emitPosition(p);
           this.emitVault();
         }
@@ -810,12 +825,13 @@ export class SimService implements ApiClient {
     const then = (250_000 / 240_000) * WEEK_BEFORE;
     const since = this.startedAt - WEEK_MS;
     const change = price / then - 1;
-    const day = { trades: 0, staked: 0n, kept: 0n, paid: 0n };
+    const day = { trades: 0, staked: 0n, kept: 0n, paid: 0n, fees: 0n };
     for (const p of this.done) {
       if (p.expiry <= now - 86_400_000) continue;
       if (p.state !== "won" && p.state !== "lost" && p.state !== "tie") continue;
       day.trades++;
       day.staked += toBig(p.stake);
+      day.fees += protocolFee(toBig(p.stake));
       if (p.state === "lost") day.kept += toBig(p.stake);
       if (p.state === "won") day.paid += toBig(p.reserve);
     }
@@ -829,12 +845,16 @@ export class SimService implements ApiClient {
       entryPrice: per(this.entryNav()),
       exitPrice: per(this.liquid),
       autoPay: this.quiet(),
+      fees: this.fees.toString(),
+      feesCollected: this.feesCollected.toString(),
+      protocolFeeBps: PROTOCOL_FEE_BPS,
       performance: { since, sharePriceThen: then, change, apy: Math.pow(1 + change, YEAR_MS / (now - since)) - 1 },
       day: {
         trades: day.trades,
         staked: day.staked.toString(),
         kept: day.kept.toString(),
         paid: day.paid.toString(),
+        fees: day.fees.toString(),
         // The crowd's trades are told and counted, but never touch this vault.
         bots: 0,
       },
@@ -881,6 +901,8 @@ export class SimService implements ApiClient {
         refundDelayMs: 21_600_000,
         withdrawDelayMs: WITHDRAW_DELAY_MS,
         autoPayMaxBps: AUTO_PAY_MAX_BPS,
+        protocolFeeBps: PROTOCOL_FEE_BPS,
+        treasury: "7e".repeat(28),
       },
       feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, ...this.rate(f.id) })),
       payout: PAYOUT,
@@ -926,7 +948,9 @@ export class SimService implements ApiClient {
       throw new ApiError("PAYOUT_MOVED", `This market now pays ${payoutBps / 100}% on a win. Tap again to trade at it.`, 409);
     }
     const reserve = mulBps(stake, payoutBps);
-    if (reserve > this.liquid) throw new ApiError("VAULT_EMPTY", "The vault cannot cover this trade right now.");
+    if (reserve + protocolFee(stake) > this.liquid) {
+      throw new ApiError("VAULT_EMPTY", "The vault cannot cover this trade right now.");
+    }
     if ((this.reserved + reserve) * 10_000n > BigInt(config.params.maxExposureBps) * this.nav()) {
       throw new ApiError("EXPOSURE", "The vault has reached its limit of open trades. Try a smaller amount.");
     }

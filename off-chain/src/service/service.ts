@@ -28,6 +28,7 @@ import {
   claimAmount,
   entryNav,
   exposureOk,
+  protocolFee,
   MIN_SHARES,
   quiet,
   reserveFor,
@@ -131,6 +132,12 @@ export type ServiceOptions = {
   networkName: NetworkName;
   durations: Duration[];
   /**
+   * The keeper takes the protocol's fees out of the vault when they reach
+   * this much (tUSD units), if the operator is the treasury. Left out, or 0:
+   * it never does.
+   */
+  collectAt?: bigint;
+  /**
    * How long a transaction the service submits may take to land. A trade gets
    * less: its quote may only be so old (`max_quote_age_ms`) and its round ends.
    */
@@ -219,6 +226,7 @@ type Watch =
   | { kind: "open"; positionId: string }
   | { kind: "settle"; positionIds: string[] }
   | { kind: "pay"; owners: string[] }
+  | { kind: "collect"; amount: bigint }
   | { kind: "other"; owner: string | null };
 
 /** A withdrawal request as the API reports it. */
@@ -312,6 +320,11 @@ function amount(value: unknown, name: string): bigint {
   return parsed;
 }
 
+/** tUSD units as a figure for the log: 12.50. */
+function money(units: bigint): string {
+  return `${units / 1_000_000n}.${(units % 1_000_000n).toString().padStart(6, "0").slice(0, 2)}`;
+}
+
 function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -341,6 +354,12 @@ export class Service {
   /** Whether there may be decided positions for the vault to take in. */
   private lookForDecided = true;
   private walletAddress = "";
+  /** The operator's payment key hash: the treasury of an instance it launched. */
+  private walletKeyHash = "";
+  /** The protocol's fees this service took out of the vault, in all. */
+  private feesCollected = 0n;
+  /** A collection is on its way to a block: one at a time. */
+  private collecting = false;
   private readonly log: (line: string) => void;
   /** The share price over time, oldest first. */
   private sharePrices: Sample[] = [];
@@ -383,6 +402,7 @@ export class Service {
   static async create(options: ServiceOptions): Promise<Service> {
     const service = new Service(options);
     service.walletAddress = await options.wallet.getChangeAddress();
+    service.walletKeyHash = deserializeAddress(service.walletAddress).pubKeyHash;
     await options.tick.loadReferenceScripts();
     await service.refreshParams(true);
     service.loadState();
@@ -421,7 +441,11 @@ export class Service {
         closed?: ApiPosition[];
         sharePrices?: unknown;
         social?: unknown;
+        feesCollected?: unknown;
       };
+      if (typeof saved.feesCollected === "string" && /^[0-9]+$/.test(saved.feesCollected)) {
+        this.feesCollected = BigInt(saved.feesCollected);
+      }
       for (const position of saved.closed ?? []) this.positions.set(position.id, position);
       this.sharePrices = readSamples(saved.sharePrices);
       this.social = Social.from(saved.social);
@@ -458,7 +482,12 @@ export class Service {
       mkdirSync(dirname(this.options.statePath), { recursive: true });
       writeFileSync(
         this.options.statePath,
-        JSON.stringify({ closed, sharePrices: this.sharePrices, social: this.social.toJSON() }),
+        JSON.stringify({
+          closed,
+          sharePrices: this.sharePrices,
+          social: this.social.toJSON(),
+          feesCollected: this.feesCollected.toString(),
+        }),
       );
     } catch (error) {
       this.log(`Could not save history: ${describe(error)}`);
@@ -625,6 +654,10 @@ export class Service {
         refundDelayMs: p.refundDelayMs,
         withdrawDelayMs: p.withdrawDelayMs,
         autoPayMaxBps: p.autoPayMaxBps,
+        // The protocol's part of every stake, set aside in the vault when a
+        // position opens, and the key that may take it out.
+        protocolFeeBps: p.protocolFeeBps,
+        treasury: p.treasury,
       },
       feeds: oracle.feeds.map((f) => ({
         id: f.id,
@@ -798,8 +831,17 @@ export class Service {
       exitPrice: sharePrice(liquid, shares),
       /** Whether a due request is paid without its owner right now. */
       autoPay: quiet(liquid, reserved, this.params.autoPayMaxBps),
+      // The protocol's fees: what the vault UTxO holds of them now (not the
+      // providers', and in none of the figures above), and what this service
+      // has taken out for the treasury so far.
+      fees: vault.state.fees.toString(),
+      feesCollected: this.feesCollected.toString(),
+      protocolFeeBps: this.params.protocolFeeBps,
       performance: performanceOf(this.sharePrices, now, price),
-      day: { ...dayOf(this.positions.values(), now), bots: this.social.botTrades(now) },
+      day: {
+        ...dayOf(this.positions.values(), now, this.params.protocolFeeBps),
+        bots: this.social.botTrades(now),
+      },
       openPositions: [...this.positions.values()].filter(
         (p) => p.state === "open" || p.state === "sending" || p.state === "settling",
       ).length,
@@ -866,7 +908,11 @@ export class Service {
     }
     const reserve = reserveFor(stake, payoutBps);
     const vault = await this.chain.vault();
-    if (reserve > vault.liquid) throw new ApiError(409, "VAULT_FULL", "The vault cannot cover this trade right now");
+    // The vault puts up the reserve and sets the protocol's fee aside.
+    const fee = protocolFee(stake, p.protocolFeeBps);
+    if (reserve + fee > vault.liquid) {
+      throw new ApiError(409, "VAULT_FULL", "The vault cannot cover this trade right now");
+    }
     if (!exposureOk(vault.state.reserved + reserve, vault.liquid + vault.state.reserved, p.maxExposureBps)) {
       throw new ApiError(409, "VAULT_FULL", "The vault's exposure limit is reached, try a smaller amount");
     }
@@ -1578,6 +1624,11 @@ export class Service {
           this.saveState();
         } else if (watch.kind === "pay") {
           for (const owner of watch.owners) owners.add(owner);
+        } else if (watch.kind === "collect") {
+          this.collecting = false;
+          this.feesCollected += watch.amount;
+          this.saveState();
+          this.log(`Collected ${money(watch.amount)} tUSD of protocol fees in ${pending.built.txHash}`);
         } else {
           owners.add(watch.owner);
         }
@@ -1618,6 +1669,9 @@ export class Service {
         } else if (watch.kind === "pay") {
           // The payment did not land: the requests are still there, and due.
           for (const owner of watch.owners) owners.add(owner);
+        } else if (watch.kind === "collect") {
+          // The fees are still in the vault: the next round takes them.
+          this.collecting = false;
         } else {
           owners.add(watch.owner);
         }
@@ -1641,6 +1695,9 @@ export class Service {
       this.reportLate(now);
       await this.payDue(now).catch((error) => {
         this.log(`Paying withdrawals failed: ${describe(error)}`);
+      });
+      await this.collectDue(now).catch((error) => {
+        this.log(`Collecting the protocol's fees failed: ${describe(error)}`);
       });
       for (const owner of owners) void this.fundsChanged(owner);
     });
@@ -1712,6 +1769,42 @@ export class Service {
       for (const id of ids) this.payFailures.set(id, (this.payFailures.get(id) ?? 0) + 1);
       throw error;
     }
+  }
+
+  /**
+   * Take the protocol's fees out of the vault once they are worth a
+   * transaction (`collectAt`), into the operator's wallet. Only when the
+   * operator's key is the treasury of the Settings: another treasury collects
+   * for itself, with its own signature.
+   */
+  private async collectDue(now: number, least = this.options.collectAt ?? 0n): Promise<boolean> {
+    if (least <= 0n || this.collecting) return false;
+    if (this.params.treasury !== this.walletKeyHash) return false;
+    const vault = await this.chain.vault();
+    if (vault.state.fees < least) return false;
+    const until = now + this.options.ttlMs;
+    const { built, amount } = await this.tick.collect({
+      payer: this.walletAddress,
+      after: this.chain.after(),
+      until,
+      vault,
+      settings: await this.chain.settings(),
+    });
+    await built.sign({ signers: [this.options.wallet] });
+    await this.chain.submit(built, until);
+    this.collecting = true;
+    this.watching.set(built.txHash, { kind: "collect", amount });
+    this.log(`Collecting ${money(amount)} tUSD of protocol fees in ${built.txHash}`);
+    return true;
+  }
+
+  /**
+   * Collect the protocol's fees now, however little the vault holds of them.
+   * Says whether a transaction was sent: not when there is nothing to take,
+   * one is already on its way, or the operator is not the treasury.
+   */
+  collectFees(): Promise<boolean> {
+    return this.locked(() => this.collectDue(Date.now(), 1n));
   }
 
   /** Find positions on chain the service does not know, and ones that are gone. */

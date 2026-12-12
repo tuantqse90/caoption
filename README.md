@@ -24,7 +24,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | | |
 |---|---|
 | **Live** | [caoption.nerfdev.com](https://caoption.nerfdev.com) on preprod. 24 transactions of the deployed instance are linked on this page: its deployment, a whole session, the pause switch. |
-| **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, one more that closes a position without the vault, 13 parameters. |
+| **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 8 vault actions, one more that closes a position without the vault, 15 parameters. |
 | **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
 | **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
 | **Tests** | 151 validator tests, 122 off-chain, 140 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
@@ -38,7 +38,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | Requirement | Where it is met |
 |-------------|-----------------|
 | The first commit is the cardano-init scaffold | [`1840eb0`](https://github.com/tuantqse90/caoption/commit/1840eb0a596cb6ff22df99da0dd899a70d6c2222), 11 December 2026, 19:15 UTC. What remains of it is listed under [Credits](#credits-and-pre-existing-code). |
-| contracts-library is used | The protocol's 13 parameters and its pause switch are a Settings instance: read on chain as a reference input, changed off chain through `@contracts-library/meshjs`. See [contracts-library](#contracts-library-beta). |
+| contracts-library is used | The protocol's 15 parameters and its pause switch are a Settings instance: read on chain as a reference input, changed off chain through `@contracts-library/meshjs`. See [contracts-library](#contracts-library-beta). |
 | Validators deployed on preprod, with addresses and policy IDs | [Deployed on preprod](#deployed-on-preprod) |
 | A frontend started by one documented command | [`just frontend`](#just-frontend), with [`off-chain/.env.example`](off-chain/.env.example) for your own preprod provider key |
 | `just build` and `just test` pass, devnet end-to-end included | [Tests](#tests) |
@@ -87,6 +87,8 @@ The parameters this instance runs with, as its Settings hold them:
 | `refund_delay_ms` | 10 min | After this long without a price, anyone may refund a position. |
 | `withdraw_delay_ms` | 30 min | The notice a liquidity provider gives. Longer than the longest trade. |
 | `auto_pay_max_bps` | 1% | A due withdrawal is paid without its owner's signature only while at most this much of the vault is locked. |
+| `protocol_fee_bps` | 0.5% | The protocol's part of every stake, set aside in the vault when a position opens. The validator refuses more than 2%. See [What the protocol takes](#what-the-protocol-takes). |
+| `treasury` | the operator's key | The key that signs `Collect`, which takes those fees out. |
 | `pause_protocol` | `false` | Stops new trades and nothing else. Exercised [below](#proof-on-preprod). |
 
 The operator service of this instance is hosted, with the built app next to it, at [caoption.nerfdev.com](https://caoption.nerfdev.com). [`deploy/`](deploy/README.md) has the container, the reverse-proxy block and the steps.
@@ -299,9 +301,10 @@ Rules are checked in one place, the vault input. A position or a request input o
 | `Request` | Locks shares for the notice | The vault does not move. The request holds its marker and exactly its shares, and is payable no sooner than the end of the validity range plus `withdraw_delay_ms`. |
 | `Withdraw` | Pays due requests, in a batch | Each gets its part of what is free, never of what is reserved. Above `auto_pay_max_bps` each owner must sign. Shares and markers are burnt. |
 | `Cancel` | Gives requests back | Signed by each owner. The vault does not move. |
-| `Open` | Opens one position | Not paused. The oracle signed. The vault moves exactly the reserve into a position holding `stake + reserve`. Stake limits, payout band, exposure cap, quote age, expiry range. |
+| `Open` | Opens one position | Not paused. The oracle signed. The vault moves exactly the reserve into a position holding `stake + reserve`, and exactly the protocol's fee from its own money into `fees`. Stake limits, payout band, exposure cap, quote age, expiry range. |
 | `Settle` | Closes a batch at signed prices | Every price is signed by the oracle key and is the one for the position's feed at its expiry. Winner paid in full, the rest to the vault. |
 | `Refund` | Closes positions never priced | Only after `expiry + refund_delay_ms`. Stake to the trader, reserve to the vault. |
+| `Collect` | Takes the protocol's fees out | Signed by the Settings' `treasury`. Only `fees` goes down: the providers' tUSD, the shares and what is set aside stay exactly as they were, and nothing is minted. |
 
 | Position action | What it does | What the validator fixes |
 |-----------------|--------------|--------------------------|
@@ -657,7 +660,7 @@ A settlement is the one thing the keeper does that somebody gains by stopping, s
 
 ### The vault: two prices and notice
 
-Anyone can deposit tUSD into the vault for shares. The vault keeps the stakes of losing trades and pays the winnings of winning ones; a win pays 90 to 95% of the stake (see [What a win pays](#what-a-win-pays)), so at even odds the vault keeps about $2.50 to $5 of every $100 staked, and the share price moves with it, up or down. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature.
+Anyone can deposit tUSD into the vault for shares. The vault keeps the stakes of losing trades and pays the winnings of winning ones; a win pays 90 to 95% of the stake (see [What a win pays](#what-a-win-pays)), so at even odds the vault keeps about $2.50 to $5 of every $100 staked, of which $0.50 is the protocol's (see [What the protocol takes](#what-the-protocol-takes)), and the share price moves with the rest, up or down. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature.
 
 The share price counts an open trade as if nothing would happen, but each one ends one of two ways. So shares are never bought or redeemed at the share price:
 
@@ -718,14 +721,34 @@ Those are the defaults (`PAYOUT_QUIET_BPS`, `PAYOUT_BUSY_BPS`, `PAYOUT_FULL_VOLU
 | What the trader is promised | The rate on the ticket. The app sends it with the trade (`minPayoutBps`); if the market pays less by then, the service answers `PAYOUT_MOVED` and builds nothing. The winnings are in the transaction the trader signs. |
 | What is on chain | Only the band: the validator holds every reserve between `payout_min_bps` and `payout_max_bps` of its stake (70 to 95%). Where in the band a quote falls is the operator's choice, made here; the app is told of every change over the event stream. |
 
-Why a thin margin belongs only where there is volume: the chance that the vault is behind after a number of trades of the same size, at even odds.
+Why a thin margin belongs only where there is volume: the chance that the vault's providers are behind after a number of trades of the same size, at even odds, the protocol's fee included (the exact binomial figure).
 
 | A win pays | after 100 trades | after 1,000 | after 3,000 | after 10,000 |
 |---|---|---|---|---|
-| 90% | 30% | 4.8% | 0.2% | under 0.1% |
-| 95% | 40% | 21% | 8% | 0.5% |
+| 90% | 31% | 6.9% | 0.5% | under 0.1% |
+| 95% | 38% | 25% | 13% | 2.0% |
 
 At 95% a trader has to be right 51.3% of the time to break even; at 90%, 52.6%. The narrower the margin, the less of a trader's edge the vault can absorb, which is what the exposure cap and the notice on withdrawals are there to bound.
+
+### What the protocol takes
+
+The protocol takes **0.5% of every stake** (`protocol_fee_bps = 50`). The trader does not pay it: the stake goes into the position whole, and a win pays what the ticket said. The vault pays it, out of its margin, when the position opens and whatever the outcome.
+
+| Per $100 staked, at even odds | Quiet market, a win pays 90% | Busy market, 95% |
+|---|---|---|
+| The vault's margin | $5.00 | $2.50 |
+| The protocol's fee | $0.50 | $0.50 |
+| Left for the liquidity providers | $4.50 | $2.00 |
+
+So the protocol earns on volume and carries no risk; the providers earn the rest and carry all of it. A fee on the stake rather than on the vault's profit means the protocol is paid in a losing hour too, which is why it is small and why the validator bounds it twice: the rate is at most 2%, and the fee on a position is at most that position's margin at even odds, `(stake - reserve) / 2`. No setting can make the vault pay the protocol more than a trade is expected to bring it.
+
+| | |
+|---|---|
+| Where the fee is | In the vault UTxO, counted in its datum (`fees`), next to the providers' tUSD. It is in no figure of theirs: not the share price, not the entry or exit price, not the exposure limit, and a winner is never paid out of it. |
+| Who takes it out | The `treasury` key in the Settings, with the vault action `Collect`. That signature moves nothing else: not the providers' tUSD, not the shares, not what is set aside for open trades. |
+| When | The service's keeper collects once `COLLECT_FEES_AT` tUSD have gathered, when the operator's key is the treasury (the default; `TREASURY` names another key when an instance is deployed). `just collect` in `off-chain/` does it by hand while the service is stopped. |
+| What changes it | `just set protocolFeeBps <n>` in `off-chain/`: a Settings change, for positions opened from then on. Fees already set aside stay as they are. |
+| On screen | The Vault page states the fee, what waits in the vault and what was collected, and counts it in the day's result. |
 
 ### The operator service
 
@@ -859,16 +882,21 @@ A market nobody else seems to be on is a dull one, so what everybody does is on 
 | Trading key | Trader's browser (localStorage) | Open positions from the trader's account that pay back into it, until it expires. | Withdraw, pay anyone else, or spend the account's ADA. |
 | Oracle key | Operator service | Fix a trade's entry price by co-signing it, and decide it by signing the expiry price. A position it does not price within `refund_delay_ms` is refunded. | Move funds. A false price, or a silence longer than the refund delay, costs at most what is open: the exposure cap of the vault (25%) on one side, the open stakes on the other. |
 | Operator wallet | Operator service | Pay fees for one-tap trades and settlements. | Touch user or vault funds: it holds none. |
-| Settings key | Operator | Change parameters, including the oracle key and the pause. | Take funds directly. |
+| Settings key | Operator | Change parameters, including the oracle key, the pause, the protocol's fee (up to 2%) and the treasury. | Take funds directly. |
+| Treasury key | Operator (the operator wallet's key, unless another is named at deployment) | Take the protocol's fees out of the vault: 0.5% of every stake opened. | Take anything else: `Collect` leaves the providers' tUSD, the shares and the reserves exactly as they were. |
 
 The price oracle is a single key that signs what it reads from Binance spot's public ticker (or a simulated feed on a devnet). That is the main trust assumption, and the first thing to replace for real value: the price proof is confined to [`on-chain/lib/tick/oracle.ak`](on-chain/lib/tick/oracle.ak).
 
 ### Attacks, and the tests that refuse them
 
-Each row is an attack on the validators and the Aiken tests that fail it. The tests are in [`market_test.ak`](on-chain/lib/tick/market_test.ak), [`account_test.ak`](on-chain/lib/tick/account_test.ak), [`oracle_test.ak`](on-chain/lib/tick/oracle_test.ak) and [`math.ak`](on-chain/lib/tick/math.ak).
+Each row is an attack on the validators and the Aiken tests that fail it. The tests are in [`market_test.ak`](on-chain/lib/tick/market_test.ak), [`account_test.ak`](on-chain/lib/tick/account_test.ak), [`oracle_test.ak`](on-chain/lib/tick/oracle_test.ak), [`fee_test.ak`](on-chain/lib/tick/fee_test.ak) and [`math.ak`](on-chain/lib/tick/math.ak).
 
 | Attack | What refuses it | Tests |
 |--------|-----------------|-------|
+| Take more than the protocol's fee when a position opens, or book a fee without paying it, or skip it | `Open` fixes the fee to `floor(stake * protocol_fee_bps / 10,000)` and moves exactly that from the vault's own money into `fees`. | `open_cannot_take_more_than_the_fee`, `open_cannot_book_the_fee_without_paying_it`, `open_cannot_skip_the_fee`, `open_cannot_forget_the_fees_already_owed` |
+| Set a fee that drains the vault | The rate is at most 2%, never negative, and the fee at most the position's margin at even odds. | `open_fee_is_capped_at_two_percent`, `open_fee_cannot_be_negative`, `open_fee_is_at_most_the_vault_s_margin` |
+| Collect without being the treasury, or collect the providers' money, the reserves or the shares | `Collect` needs the signature of the Settings' `treasury` and requires the providers' tUSD, the shares and what is set aside to be unchanged; fees cannot go below zero. | `collect_needs_the_treasury_s_signature`, `collect_follows_the_treasury_in_the_settings`, `collect_cannot_take_from_the_vault`, `collect_cannot_release_what_is_set_aside`, `collect_cannot_change_the_shares`, `collect_cannot_leave_negative_fees` |
+| Move the fees with any other action: pay a deposit, a withdrawal or a winner out of them, or book them as the vault's | Every action but `Open` and `Collect` must leave `fees` as it was, and the vault's own money is what it holds less the fees. | `deposit_cannot_be_paid_with_the_fees`, `a_withdrawal_cannot_be_paid_from_the_fees`, `open_cannot_pay_winnings_out_of_the_fees`, `a_settlement_cannot_book_the_fees_as_the_vault_s`, `a_settlement_cannot_take_the_fees_out`, `a_refund_cannot_give_the_fee_back`, `nobody_else_s_action_collects` |
 | Settle with a forged or altered price | Every price is verified with Ed25519 against the oracle key in the Settings. The signed message binds the feed, the time and the price. | `settle_refuses_a_forged_price`, `refuses_a_changed_price`, `refuses_a_changed_time`, `refuses_a_changed_feed`, `refuses_another_key` |
 | Settle at the price of another moment | A position closes only at the price whose time is its expiry. | `settle_needs_a_price_for_the_expiry` |
 | Choose the entry price after watching the market | `Open` needs the oracle's signature on the transaction, a validity range that ends, and a quote no older than `max_quote_age_ms` at that end. | `open_needs_the_oracle_signature`, `open_quote_must_be_fresh`, `open_quote_cannot_be_from_the_future`, `open_needs_an_end_of_validity` |
@@ -904,7 +932,7 @@ The off-chain tests mirror the validator's arithmetic and sign with the keys and
 
 ### Invariants
 
-The specification states twelve, and the tests above are written against them ([`spec/tick.md`](spec/tick.md), *Invariants*):
+The specification states thirteen, and the tests above are written against them ([`spec/tick.md`](spec/tick.md), *Invariants*):
 
 1. **One vault.** Exactly one `VAULT` token exists, always at the market address.
 2. **Positions are fully funded** from the moment they open: the vault can never owe more than is already locked.
@@ -918,13 +946,15 @@ The specification states twelve, and the tests above are written against them ([
 10. **A trading key cannot withdraw.**
 11. **A pause stops new risk only.**
 12. **Nobody can hold up a result.** A position with a signed price closes in a transaction that spends only that position and its submitter's own funds.
+13. **The fee is bounded and apart.** Fees grow only when a position opens, by exactly the protocol's part of the stake, and leave only with the treasury's signature, which moves nothing else.
 
 ### Known limits
 
 Stated in full in the spec; in short:
 
 - **The oracle is one key.** Its worst case is bounded by what is open, and it is the first thing to replace.
-- **The operator is trusted with the parameters**, the oracle key among them, and this instance applies a change with no delay.
+- **The operator is trusted with the parameters**, the oracle key among them, and this instance applies a change with no delay. It sets the protocol's fee, up to the validator's 2%, and names the treasury.
+- **The vault pays the fee whatever the outcome.** In an hour the vault loses, the protocol is still paid; the two bounds on the fee keep that small.
 - **The gap between the entry and exit price grows with what is open.** At the exposure cap, leaving at once gives up to a quarter to those who stay. A provider can wait for a quieter moment.
 - **The quote is a free option for a moment.** Between the quote and the signature a trader can still walk away. The validator bounds it by `max_quote_age_ms`; the service holds a quote a few seconds for the trading key and about twenty for a wallet.
 - **One vault UTxO.** Deposits, trades, settlements in a batch and withdrawals are sequential. The service orders them; an independent builder has to retry. Someone who spends the vault on purpose can hold up new trades and withdrawals for as long as they pay for it. No result depends on it: a position closes without the vault.
@@ -1018,7 +1048,7 @@ The protocol's parameters live in a **Settings** instance of IOG's [contracts-li
 ```mermaid
 flowchart LR
   OP["Operator<br/>the Settings key"]
-  SU["Settings UTxO<br/>holds the settings NFT<br/>current: the 13 parameters<br/>next: a proposal, or none"]
+  SU["Settings UTxO<br/>holds the settings NFT<br/>current: the 15 parameters<br/>next: a proposal, or none"]
   OP -- "1. propose" --> SU
   OP -- "2. apply, after the apply delay" --> SU
   SU -. "payout_min_bps" .-> A1["Deposit"]

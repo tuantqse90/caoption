@@ -1,3 +1,5 @@
+import { deserializeAddress } from "@meshsdk/core";
+
 import { ensureOperatorKeys, loadDeployment, loadEnv, signSubmitWait, waitUntil } from "./node.js";
 import type { Params } from "./protocol/codec.js";
 import { hasBundledBlueprint, tusdScript } from "./protocol/scripts.js";
@@ -16,6 +18,7 @@ import { smoke } from "./smoke.js";
 //   npx tsx src/cli.ts deploy [tUSD]     launch an instance, seed its vault
 //   npx tsx src/cli.ts pause | unpause   propose + apply the pause switch
 //   npx tsx src/cli.ts set <name> <value>   propose + apply one numeric parameter
+//   npx tsx src/cli.ts collect [tUSD]    take the protocol's fees out of the vault
 //   npx tsx src/cli.ts serve             run the operator service
 //   npx tsx src/cli.ts smoke [url] [n] [wait]   play a session against a running service
 
@@ -70,6 +73,10 @@ async function status(): Promise<void> {
       `Vault:    ${vault.liquid / TUSD} tUSD liquid, ${vault.state.reserved / TUSD} reserved, ` +
         `${vault.state.shares / TUSD} shares`,
     );
+    log(
+      `Fee:      ${params.protocolFeeBps / 100}% of every stake, ${vault.state.fees / TUSD} tUSD waiting ` +
+        `in the vault for the treasury ${params.treasury}`,
+    );
   } catch (error) {
     log(`Not found on chain: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -112,6 +119,7 @@ const NUMERIC = [
   "refundDelayMs",
   "withdrawDelayMs",
   "autoPayMaxBps",
+  "protocolFeeBps",
 ] as const satisfies readonly (keyof Params)[];
 
 /** Propose a change of one parameter in Settings, wait out the notice, apply it. */
@@ -147,6 +155,39 @@ async function setCommand(name: string | undefined, value: string | undefined): 
   }
   if (key === "minStake" || key === "maxStake") return change(key, BigInt(value));
   return change(key, Number(value));
+}
+
+/**
+ * Take the protocol's fees out of the vault into this wallet, which has to be
+ * the treasury of the Settings. A running operator service does this by
+ * itself (COLLECT_FEES_AT): do not run both on one wallet at the same time.
+ */
+async function collectCommand(amount: string | undefined): Promise<void> {
+  if (amount !== undefined && !/^[0-9]{1,12}$/.test(amount)) {
+    console.error("Usage: collect [whole tUSD]; with no amount, all the fees the vault holds");
+    process.exit(1);
+  }
+  const env = requireEnv();
+  const file = loadDeployment(env.networkName);
+  if (file === null) throw new Error("No deployment for this network. Run `just deploy` first.");
+  const { provider, wallet, network } = await connect(env);
+  const tick = new Tick({ provider, network, deployment: file });
+  await tick.loadReferenceScripts();
+  const address = await wallet.getChangeAddress();
+  const params = await tick.fetchParams();
+  const vault = await tick.fetchVault();
+  const money = (units: bigint) => `${units / TUSD}.${(units % TUSD).toString().padStart(6, "0").slice(0, 2)}`;
+  log(`The vault holds ${money(vault.state.fees)} tUSD of protocol fees (${params.protocolFeeBps / 100}% of every stake).`);
+  if (vault.state.fees === 0n) return;
+  if (params.treasury !== deserializeAddress(address).pubKeyHash) {
+    log(`The treasury is the key ${params.treasury}, not this wallet's: its holder collects.`);
+    return;
+  }
+  const { built, amount: taken } = await tick.collect({
+    payer: wallet,
+    amount: amount === undefined ? undefined : BigInt(amount) * TUSD,
+  });
+  log(`Collected ${money(taken)} tUSD in ${await signSubmitWait(provider, built, address)}`);
 }
 
 async function serveCommand(): Promise<void> {
@@ -197,6 +238,8 @@ async function main(): Promise<void> {
       return change("paused", false);
     case "set":
       return setCommand(args[0], args[1]);
+    case "collect":
+      return collectCommand(args[0]);
     case "serve":
       return serveCommand();
     case "smoke": {
@@ -210,7 +253,7 @@ async function main(): Promise<void> {
     default:
       console.error(`Unknown command: ${command}`);
       console.error(
-        "Commands: status | keygen | deploy [tUSD] | pause | unpause | set <name> <value> | serve | smoke [url] [trades] [wait]",
+        "Commands: status | keygen | deploy [tUSD] | pause | unpause | set <name> <value> | collect [tUSD] | serve | smoke [url] [trades] [wait]",
       );
       process.exit(1);
   }
