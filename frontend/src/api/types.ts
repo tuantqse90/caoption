@@ -5,7 +5,19 @@
 export type Network = "devnet" | "preprod" | "preview" | "mainnet";
 export type Side = "higher" | "lower";
 
-export type Health = { ok: true; network: Network; tip: { slot: number; time: number } };
+/**
+ * Priced positions the keeper has still to close: `due` of them, `late` of
+ * them longer than it should take, the oldest `oldestMs` past its expiry.
+ * `late` above 0 means settlements are not landing.
+ */
+export type Settlement = { due: number; late: number; oldestMs: number };
+
+export type Health = {
+  ok: true;
+  network: Network;
+  tip: { slot: number; time: number };
+  settlement?: Settlement;
+};
 
 export type Feed = {
   /** "ADA/USD" */

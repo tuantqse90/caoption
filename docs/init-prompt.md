@@ -271,6 +271,8 @@ Errors: HTTP 4xx/5xx with `{ "error": { "code": string, "message": string } }`.
 
 ```
 GET  /v1/health            -> { ok: true, network, tip: { slot, time } }
+                              + settlement: { due, late, oldestMs }: priced positions the
+                              keeper has still to close; late > 0 means settlements do not land
 
 GET  /v1/config            -> {
   network: "devnet" | "preprod" | "preview" | "mainnet",
