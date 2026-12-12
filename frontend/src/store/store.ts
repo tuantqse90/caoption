@@ -132,6 +132,20 @@ export type StoreOptions = {
 const PREFS_KEY = "tick.prefs.v1";
 const CONNECTED_KEY = "tick.connected.v1";
 const DRAWINGS_KEY = "tick.drawings.v1";
+/**
+ * Where a vault deposit takes its tUSD: the wallet first, then the trading
+ * account for what the wallet does not hold.
+ */
+export function depositSources(
+  amount: bigint,
+  balance: Balance | null | undefined,
+): { fromWallet: bigint; fromAccount: bigint; available: bigint } {
+  const inWallet = toBig(balance?.wallet?.tusd);
+  const inAccount = toBig(balance?.account.tusd);
+  const fromWallet = amount < inWallet ? amount : inWallet;
+  return { fromWallet, fromAccount: amount - fromWallet, available: inWallet + inAccount };
+}
+
 /** A trade that never reached a block: the chain was slow, nothing was taken. */
 const NO_BLOCK = "No block came before the round closed. Your stake was not used.";
 /** The chart starts with half an hour of each market, and fetches six hours of the one in view. */
@@ -916,10 +930,22 @@ export class Store {
     );
   }
 
+  /**
+   * Put tUSD into the vault. What the wallet does not hold comes out of the
+   * trading account, in the same transaction: one signature either way.
+   */
   async vaultDeposit(amount: bigint): Promise<SubmitResponse> {
+    const { fromAccount } = depositSources(amount, this.state.balance);
     return this.send(
-      { action: "vault.deposit", params: { amount: amount.toString() } },
-      { label: "Vault deposit", detail: "Wallet to vault", amount: usd(amount) },
+      {
+        action: "vault.deposit",
+        params: { amount: amount.toString(), ...(fromAccount > 0n ? { fromAccount: fromAccount.toString() } : {}) },
+      },
+      {
+        label: "Vault deposit",
+        detail: fromAccount === 0n ? "Wallet to vault" : fromAccount === amount ? "Trading account to vault" : "Wallet and trading account to vault",
+        amount: usd(amount),
+      },
     );
   }
 

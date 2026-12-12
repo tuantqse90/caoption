@@ -298,7 +298,27 @@ function brew(provider: YaciProvider): MeshWallet {
         (v) => BigInt(v.yourShares) > 0n,
       );
       expect(BigInt(mine.yourValue)).toBeGreaterThan(99n * TUSD);
-      await walletTx("vault.withdraw", { shares: mine.yourShares });
+
+      // Liquidity straight from the trading account: of the next 100 tUSD, 60
+      // come out of it and 40 out of the wallet, in one signed transaction.
+      const held = await balance();
+      await walletTx("vault.deposit", { amount: (100n * TUSD).toString(), fromAccount: (60n * TUSD).toString() });
+      const moved = await until(
+        balance,
+        (b) => b.account.tusd === (BigInt(held.account.tusd) - 60n * TUSD).toString(),
+      );
+      expect(moved.wallet.tusd).toBe((BigInt(held.wallet.tusd) - 40n * TUSD).toString());
+      const both = await until(
+        () => ok(`/v1/vault?address=${address}`),
+        (v) => BigInt(v.yourValue) > 199n * TUSD,
+      );
+      // More than the account holds is refused before anything is built.
+      const tooMuch = await walletTx("vault.deposit", {
+        amount: (5_000n * TUSD).toString(),
+        fromAccount: (5_000n * TUSD).toString(),
+      }).catch((error: Error) => error);
+      expect(String(tooMuch)).toContain("NO_FUNDS");
+      await walletTx("vault.withdraw", { shares: both.yourShares });
       const after = await until(
         () => ok(`/v1/vault?address=${address}`),
         (v) => v.yourShares === "0",

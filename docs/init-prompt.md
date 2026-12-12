@@ -314,7 +314,8 @@ POST /v1/tx/submit { id, witnessSet?: string, signatures?: [{ vkey, signature }]
 
   account.fund     { amount, session: { keyHash, expiry } }
   account.withdraw { amount }                      // "all" allowed
-  vault.deposit    { amount }
+  vault.deposit    { amount, fromAccount? }        // fromAccount of amount comes out of the
+                                                   // trading account, the rest from the wallet
   vault.withdraw   { shares }
   trade            { feed, side, stake, duration } // price locked at build, held quoteHoldMs
 

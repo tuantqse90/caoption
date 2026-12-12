@@ -5,7 +5,7 @@ import { ApiError, type ApiClient } from "../api/types";
 import { enterpriseAddress, keyHash, newKey, publicKey, signTxHash } from "../lib/keys";
 import { memoryStore } from "../lib/storage";
 import { tusd } from "../lib/money";
-import { MAX_REBUILDS, Store, describeError, priceSourceText } from "../store/store";
+import { MAX_REBUILDS, Store, depositSources, describeError, priceSourceText } from "../store/store";
 import type { WalletConnection } from "../wallet/types";
 
 // The store on the simulation, with a clock the test moves and no timers:
@@ -340,6 +340,53 @@ describe("store: wallet-signed transactions", () => {
     await a.store.refresh();
     expect(a.store.getState().balance?.wallet?.tusd).toBe(tusd(800).toString());
     expect(BigInt(a.store.getState().vault!.yourShares)).toBeGreaterThan(0n);
+  });
+
+  it("deposits into the vault from the trading account when the wallet is empty", async () => {
+    // Everything from the faucet is in the trading account, as after "All".
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    await a.store.fundAccount(tusd(1000), 86_400);
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.getState().balance).toMatchObject({ wallet: { tusd: "0" }, account: { tusd: tusd(1000).toString() } });
+
+    const result = await a.store.vaultDeposit(tusd(300));
+    expect(a.store.getState().activity[0]).toMatchObject({
+      label: "Vault deposit",
+      detail: "Trading account to vault",
+      amount: "$300.00",
+      txHash: result.txHash,
+    });
+    a.advance(4000);
+    await a.store.refresh();
+    const state = a.store.getState();
+    expect(state.balance?.account.tusd).toBe(tusd(700).toString());
+    expect(state.balance?.wallet?.tusd).toBe("0");
+    expect(BigInt(state.vault!.yourValue)).toBeGreaterThan(tusd(299));
+    // One tap still has its key and the rest of the money.
+    expect(a.store.tradingKey()).not.toBeNull();
+  });
+
+  it("takes the wallet's part first and the rest from the trading account", async () => {
+    const a = await ready();
+    // $900 in the wallet, $100 in the trading account.
+    expect(depositSources(tusd(950), a.store.getState().balance)).toEqual({
+      fromWallet: tusd(900),
+      fromAccount: tusd(50),
+      available: tusd(1000),
+    });
+    expect(depositSources(tusd(200), a.store.getState().balance).fromAccount).toBe(0n);
+    await a.store.vaultDeposit(tusd(950));
+    expect(a.store.getState().activity[0]).toMatchObject({ detail: "Wallet and trading account to vault" });
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.getState().balance).toMatchObject({ wallet: { tusd: "0" }, account: { tusd: tusd(50).toString() } });
+    // More than both hold is refused.
+    const err = await a.store.vaultDeposit(tusd(60)).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "NO_FUNDS" });
   });
 
   it("stops after five rebuilds in a row", async () => {

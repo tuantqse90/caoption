@@ -143,7 +143,8 @@ type WalletInput = { changeAddress: string; utxos?: string[] };
 type Action =
   | { action: "account.fund"; amount: bigint; session: { keyHash: string; expiry: number } }
   | { action: "account.withdraw"; amount: bigint | "all" }
-  | { action: "vault.deposit"; amount: bigint }
+  /** `fromAccount` of `amount` comes out of the trading account, the rest from the wallet. */
+  | { action: "vault.deposit"; amount: bigint; fromAccount: bigint }
   | { action: "vault.withdraw"; shares: bigint }
   | { action: "trade"; quote: Quote }
   | { action: "onetap"; quote: Quote };
@@ -630,6 +631,26 @@ export class Service {
     return { changeAddress: wallet.address, utxos };
   }
 
+  /**
+   * As few of an owner's account UTxOs as hold `needed`. Those of the trading
+   * key that lasts longest come first: what is left over goes back under the
+   * first one's datum, and so stays usable for one tap.
+   */
+  private async accountCovering(owner: string, needed: bigint): Promise<AccountView[]> {
+    const all = (await this.chain.account(owner)).sort(
+      (a, b) => b.account.sessionExpiry - a.account.sessionExpiry || (b.tusd > a.tusd ? 1 : b.tusd < a.tusd ? -1 : 0),
+    );
+    const picked: AccountView[] = [];
+    let held = 0n;
+    for (const utxo of all) {
+      if (held >= needed) break;
+      picked.push(utxo);
+      held += utxo.tusd;
+    }
+    if (held < needed) throw new ApiError(409, "NO_FUNDS", "The trading account does not hold that much");
+    return picked;
+  }
+
   /** Build (or build again) the transaction of a draft on the current state. */
   private async build(draft: Omit<Draft, "built" | "until" | "vaultId" | "accountIds"> & Partial<Draft>): Promise<Draft> {
     const { tick } = this.options;
@@ -681,8 +702,17 @@ export class Service {
         accountIds = utxos.map((u) => outRefId(u.utxo));
       } else if (spec.action === "vault.deposit") {
         const vault = await this.chain.vault();
-        built = await tick.vaultDeposit({ ...common, amount: spec.amount, vault });
+        // Money in the trading account can go straight into the vault: the
+        // same transaction takes it out, and the owner signs once.
+        const utxos = spec.fromAccount > 0n ? await this.accountCovering(draft.owner, spec.fromAccount) : [];
+        built = await tick.vaultDeposit({
+          ...common,
+          amount: spec.amount,
+          vault,
+          ...(utxos.length > 0 ? { account: { utxos, amount: spec.fromAccount } } : {}),
+        });
         vaultId = outRefId(vault.utxo);
+        accountIds = utxos.map((u) => outRefId(u.utxo));
       } else if (spec.action === "vault.withdraw") {
         const vault = await this.chain.vault();
         built = await tick.vaultWithdraw({ ...common, shares: spec.shares, vault });
@@ -785,9 +815,13 @@ export class Service {
               amount: params.amount === "all" ? "all" : amount(params.amount, "amount"),
             };
             break;
-          case "vault.deposit":
-            spec = { action: "vault.deposit", amount: amount(params.amount, "amount") };
+          case "vault.deposit": {
+            const total = amount(params.amount, "amount");
+            const fromAccount = params.fromAccount === undefined ? 0n : amount(params.fromAccount, "fromAccount");
+            if (fromAccount > total) throw new ApiError(400, "BAD_AMOUNT", "fromAccount is at most amount");
+            spec = { action: "vault.deposit", amount: total, fromAccount };
             break;
+          }
           case "vault.withdraw":
             spec = { action: "vault.withdraw", shares: amount(params.shares, "shares") };
             break;

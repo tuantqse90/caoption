@@ -382,9 +382,17 @@ export class Tick {
     );
   };
 
-  /** Add liquidity to the vault for LP shares at the current NAV. */
+  /**
+   * Add liquidity to the vault for LP shares at the current NAV. The tUSD comes
+   * from the payer; with `account`, that much of it comes out of the owner's
+   * trading account in the same transaction, which the owner then signs.
+   */
   vaultDeposit = async (
-    input: Chained & { amount: bigint; vault?: VaultView },
+    input: Chained & {
+      amount: bigint;
+      vault?: VaultView;
+      account?: { utxos: AccountView[]; amount: bigint };
+    },
   ): Promise<BuiltTx> => {
     const vault = input.vault ?? (await this.fetchVault());
     const { shares, reserved } = vault.state;
@@ -393,9 +401,13 @@ export class Tick {
     if (shares === 0n && issued < MIN_SHARES) {
       throw new Error("The first deposit must be at least 1 tUSD");
     }
+    if (input.account !== undefined && input.account.amount > input.amount) {
+      throw new Error("More is taken from the trading account than is deposited");
+    }
     const script = this.marketScript();
     return this.builder.build(
       [
+        ...(input.account ? this.fromAccount(input.account.utxos, input.account.amount) : []),
         spend.plutus({
           utxo: vault.utxo,
           script,
@@ -482,17 +494,28 @@ export class Tick {
   accountWithdraw = async (
     input: Chained & { utxos: AccountView[]; amount: bigint | "all" },
   ): Promise<BuiltTx> => {
-    const first = input.utxos[0];
+    const parts = [...this.fromAccount(input.utxos, input.amount), ...this.ttl(input)];
+    return this.builder.build(parts, this.options(input));
+  };
+
+  /**
+   * The parts that take tUSD out of one owner's trading account: the given
+   * account UTxOs are spent under the owner's signature, and what is not taken
+   * goes back under the first one's datum. Where the taken tUSD goes is up to
+   * the rest of the transaction (the payer's change, or the vault).
+   */
+  private fromAccount(utxos: AccountView[], take: bigint | "all") {
+    const first = utxos[0];
     if (first === undefined) throw new Error("The trading account is empty");
-    if (input.utxos.some((u) => u.account.owner !== first.account.owner)) {
+    if (utxos.some((u) => u.account.owner !== first.account.owner)) {
       throw new Error("Withdraw one owner's account at a time");
     }
-    const total = input.utxos.reduce((sum, u) => sum + u.tusd, 0n);
-    const amount = input.amount === "all" ? total : input.amount;
+    const total = utxos.reduce((sum, u) => sum + u.tusd, 0n);
+    const amount = take === "all" ? total : take;
     if (amount > total) throw new Error("The trading account holds less than that");
     const script = this.accountScript();
-    const parts = [
-      ...input.utxos.map((u) =>
+    return [
+      ...utxos.map((u) =>
         spend.plutus({ utxo: u.utxo, script, redeemer: { data: ACCOUNT_MANAGE } }),
       ),
       guard.pubKey({ keyHash: first.account.owner }),
@@ -506,10 +529,8 @@ export class Tick {
             }),
           ]
         : []),
-      ...this.ttl(input),
     ];
-    return this.builder.build(parts, this.options(input));
-  };
+  }
 
   /**
    * Open a position: the stake comes from a wallet or a trading account, the

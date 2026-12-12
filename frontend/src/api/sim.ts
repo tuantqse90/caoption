@@ -106,6 +106,21 @@ const FEE_LOVELACE = 350_000n;
 const ACCOUNT_DEPOSIT_LOVELACE = 2_000_000n;
 const UNSIGNED_TRADE_TTL_MS = 30_000;
 
+
+/** Where a vault deposit's tUSD comes from: so much from the trading account, the rest from the wallet. */
+function depositSources(
+  wallet: { walletTusd: bigint; accountTusd: bigint },
+  amount: bigint,
+  fromAccount: bigint,
+): { wallet: bigint; account: bigint } {
+  if (fromAccount > amount) throw new ApiError("BAD_AMOUNT", "fromAccount is at most amount");
+  if (fromAccount > wallet.accountTusd) throw new ApiError("NO_FUNDS", "The trading account does not hold that much");
+  if (amount - fromAccount > wallet.walletTusd) {
+    throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+  }
+  return { wallet: amount - fromAccount, account: fromAccount };
+}
+
 /** mulberry32: a small seeded generator, enough for a price walk. */
 function rng(seed: number): () => number {
   let a = seed >>> 0;
@@ -666,7 +681,7 @@ export class SimService implements ApiClient {
       case "vault.deposit": {
         const amount = toBig(request.params.amount);
         if (amount <= 0n) throw new ApiError("BAD_AMOUNT", "Enter an amount to deposit.");
-        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        depositSources(wallet, amount, toBig(request.params.fromAccount));
         const minted = this.shares === 0n ? amount : (amount * this.shares) / this.nav();
         summary = { ...summary, amount: amount.toString(), shares: minted.toString() };
         break;
@@ -776,8 +791,9 @@ export class SimService implements ApiClient {
       }
       case "vault.deposit": {
         const amount = toBig(action.params.amount);
-        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
-        wallet.walletTusd -= amount;
+        const source = depositSources(wallet, amount, toBig(action.params.fromAccount));
+        wallet.walletTusd -= source.wallet;
+        wallet.accountTusd -= source.account;
         this.effects.push({
           at: landAt,
           run: () => {

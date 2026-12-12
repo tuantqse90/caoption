@@ -145,6 +145,8 @@ Components talk only through three seams: `blueprint/plutus.json` (validators), 
 
 A trade can also be paid from the wallet directly; then the wallet signs it, with its popup.
 
+**Liquidity.** Anyone can deposit tUSD into the vault for shares and take them out again at the share price. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature: the owner's key may move the account's funds anywhere (`Manage`), and the vault only checks its own arithmetic (`Deposit`).
+
 **The chart** is drawn by the app itself on a canvas ([`frontend/src/ui/chart-draw.ts`](frontend/src/ui/chart-draw.ts)), with no charting library. Drag it to look back through the last six hours, scroll or pinch to zoom, drag the price axis to stretch it, double-click to come back to now. Candles come in six sizes from 5 seconds to 5 minutes, or as a line. Indicators: a moving average, an exponential one and Bollinger Bands on the prices; RSI, MACD and the stochastic oscillator in panes below ([`frontend/src/lib/indicators.ts`](frontend/src/lib/indicators.ts)). A trader can also draw trend lines and price levels; these and the settings stay in the browser. The service keeps six hours of prices for it and, when it has just started, reads them from the exchange's one-second candles. That history is for the chart only: a trade is settled on a price the oracle recorded, or looked up for that very moment.
 
 **Protocol rules** are specified in [`spec/tick.md`](spec/tick.md): actors, assets, each validator's parameters, datums, redeemers and rules, the transactions, the invariants, and the known limits.
@@ -183,8 +185,8 @@ The operator wallet pays for the faucet and for the fee of every one-tap trade, 
 |-------|------|-----|
 | `on-chain/` | 110 Aiken tests of our validators: every action's happy path and the attacks on it (forged prices, a payout counted for two positions, stealing through a trading key, minting without the vault, wrong timing, exposure and stake limits, pausing). | `just test-on-chain` |
 | `off-chain/` | 52 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers. | `just test-off-chain` |
-| `frontend/` | 88 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
-| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, withdrawals. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in and out. | `just test-integration` |
+| `frontend/` | 90 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
+| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, withdrawals. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, and out. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
 

@@ -228,6 +228,7 @@ scripts for `market` and `account` are stored at the market address.
 | Create market | `seed` | `VAULT` +1 (`Init`) | empty vault | payer |
 | Faucet | payer funds | tUSD | tUSD to an address or an account | payer |
 | Deposit | vault (`Deposit`), LP's tUSD | `TICK-LP` +issued (`Follow`) | vault, shares to the LP | LP |
+| Deposit from an account | vault (`Deposit`), account UTxOs (`Manage`), optionally more of the LP's tUSD | `TICK-LP` +issued (`Follow`) | vault, shares to the LP, optionally a new account UTxO | owner |
 | Withdraw | vault (`Withdraw`), LP's shares | `TICK-LP` −burnt (`Follow`) | vault, tUSD to the LP | LP |
 | Fund account | trader's tUSD | none | account UTxO with the trader's datum | trader |
 | Withdraw from account | account UTxOs (`Manage`) | none | tUSD to the trader, optionally a new account UTxO | owner |

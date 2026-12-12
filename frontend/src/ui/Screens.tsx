@@ -3,6 +3,7 @@ import { useState } from "react";
 import { dayTime, durationLabel } from "../lib/grid";
 import { ada, exactAmount, formatPrice, formatUnits, parseAmount, toBig, usd } from "../lib/money";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
+import { depositSources } from "../store/store";
 import { AmountField, blockWait, CopyText, ErrorNote, FaucetButton, TxLink, useAction, Working } from "./common";
 import { Coin, IconBolt, IconCheck, IconDown, IconUp, Logo, Wordmark } from "./icons";
 import { WalletChoices } from "./Sheets";
@@ -279,7 +280,10 @@ export function VaultScreen() {
   const yourShares = toBig(vault.yourShares);
   const yourValue = toBig(vault.yourValue);
   const walletTusd = toBig(balance?.wallet?.tusd);
+  const accountTusd = toBig(balance?.account.tusd);
   const parsed = parseAmount(amount);
+  // A deposit takes from the wallet first, then from the trading account.
+  const sources = depositSources(parsed ?? 0n, balance);
   const cap = config.params.maxExposureBps;
   const lockedPct = nav === 0n ? 0 : Number((reserved * 10_000n) / nav) / 100;
 
@@ -288,7 +292,7 @@ export function VaultScreen() {
   // Within a cent of the whole share: burn every share, so none is left as dust.
   const whole = parsed !== null && parsed <= yourValue && yourValue - parsed < 10_000n;
   const burnt = parsed !== null && nav > 0n ? (whole ? yourShares : (parsed * shares) / nav) : 0n;
-  const tooMuch = parsed !== null && (tab === "deposit" ? parsed > walletTusd : parsed > yourValue);
+  const tooMuch = parsed !== null && (tab === "deposit" ? parsed > sources.available : parsed > yourValue);
   const locked = tab === "withdraw" && parsed !== null && parsed > liquid;
 
   const submit = () => {
@@ -414,11 +418,21 @@ export function VaultScreen() {
                   setAmount(text);
                   if (stage.kind === "error") reset();
                 }}
-                hint={tab === "deposit" ? <>In your wallet: {usd(walletTusd)}</> : <>Your share: {usd(yourValue)}</>}
+                hint={
+                  tab === "withdraw" ? (
+                    <>Your share: {usd(yourValue)}</>
+                  ) : accountTusd > 0n ? (
+                    <>
+                      Wallet {usd(walletTusd)}, trading account {usd(accountTusd)}
+                    </>
+                  ) : (
+                    <>In your wallet: {usd(walletTusd)}</>
+                  )
+                }
                 quick={[
                   { label: "$100", value: "100" },
                   { label: "$500", value: "500" },
-                  { label: "All", value: exactAmount(tab === "deposit" ? walletTusd : yourValue) },
+                  { label: "All", value: exactAmount(tab === "deposit" ? sources.available : yourValue) },
                 ]}
               />
               <dl className="rows">
@@ -430,12 +444,37 @@ export function VaultScreen() {
                   <dt>Share price</dt>
                   <dd>${vault.sharePrice.toFixed(4)}</dd>
                 </div>
+                {tab === "deposit" && parsed !== null && !tooMuch && sources.fromAccount > 0n ? (
+                  <>
+                    {sources.fromWallet > 0n ? (
+                      <div>
+                        <dt>From your wallet</dt>
+                        <dd>{usd(sources.fromWallet)}</dd>
+                      </div>
+                    ) : null}
+                    <div>
+                      <dt>From your trading account</dt>
+                      <dd>{usd(sources.fromAccount)}</dd>
+                    </div>
+                  </>
+                ) : null}
                 <div>
                   <dt>Network fee</dt>
                   <dd>about 0.4 ADA</dd>
                 </div>
               </dl>
-              {tooMuch ? <ErrorNote text={tab === "deposit" ? "Your wallet does not hold that much tUSD." : "That is more than your share."} /> : null}
+              {tooMuch ? (
+                <ErrorNote
+                  text={
+                    tab === "withdraw"
+                      ? "That is more than your share."
+                      : accountTusd > 0n
+                        ? "Your wallet and trading account together do not hold that much tUSD."
+                        : "Your wallet does not hold that much tUSD."
+                  }
+                />
+              ) : null}
+              {tab === "deposit" && sources.available === 0n ? <FaucetButton compact /> : null}
               {locked && !tooMuch ? <ErrorNote text="Part of the vault is set aside for open trades. Try a smaller amount or wait a few minutes." /> : null}
               {stage.kind === "error" ? <ErrorNote text={stage.text} /> : null}
               <button className="btn btn-primary" disabled={parsed === null || parsed <= 0n || tooMuch || locked} onClick={submit}>

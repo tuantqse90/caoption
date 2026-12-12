@@ -118,7 +118,8 @@ export type BuildAction =
   | { action: "account.fund"; params: { amount: string; session: Session } }
   /** `amount`: a decimal string in base units, or "all". */
   | { action: "account.withdraw"; params: { amount: string } }
-  | { action: "vault.deposit"; params: { amount: string } }
+  /** `fromAccount` of `amount` comes out of the trading account, the rest from the wallet. */
+  | { action: "vault.deposit"; params: { amount: string; fromAccount?: string } }
   | { action: "vault.withdraw"; params: { shares: string } }
   | { action: "trade"; params: { feed: string; side: Side; stake: string; duration: number } };
 
