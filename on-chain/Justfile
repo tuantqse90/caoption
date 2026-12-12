@@ -1,10 +1,14 @@
 # On-chain component (Aiken + contracts-library, beta)
 # Part of caoption
 #
-# The Settings validator the gift card reads is not built here: it ships
-# precompiled in @contracts-library/meshjs. Deploy and update it from the
+# Three validators: tusd, market and account (validators/), whose rules and
+# tests are in lib/tick/. `build` writes the blueprint the other components
+# read; `test` runs the Aiken tests.
+#
+# The Settings validator the market reads is not built here: it ships
+# precompiled in @contracts-library/meshjs. Launch and update it from the
 # off-chain component (from the project root):
-#   just -f off-chain/Justfile settings-init
+#   just -f off-chain/Justfile deploy
 #   just -f off-chain/Justfile pause
 #   just -f off-chain/Justfile unpause
 
