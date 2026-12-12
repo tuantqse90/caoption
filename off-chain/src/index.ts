@@ -1,11 +1,9 @@
-// Library entry point. Re-exports the framework-agnostic core so the package
-// can be imported from a backend or a frontend:
-//
-//   import { GiftCardContract, ProtocolSettings } from "caoption-off-chain";
-//
-// Node-only helpers (reading the blueprint from disk, building a wallet from
-// environment variables, persisting the Settings deployment) live behind the
-// "caoption-off-chain/node" subpath so they never reach a browser
-// bundle.
-export * from "./contract.js";
-export * from "./settings.js";
+// The protocol library: scripts, codecs, maths, Settings and every
+// transaction. No Node-only dependencies. Environment, deployment files and
+// the operator service are in ./node.ts and ./service.
+export * from "./protocol/scripts.js";
+export * from "./protocol/codec.js";
+export * from "./protocol/math.js";
+export * from "./protocol/settings.js";
+export * from "./protocol/tick.js";
+export * from "./oracle/sign.js";

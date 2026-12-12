@@ -1,0 +1,361 @@
+import { existsSync } from "node:fs";
+
+import { config as loadDotenv } from "dotenv";
+import {
+  type BuiltTx,
+  deserializeAddress,
+  keySigner,
+  MeshWallet,
+  type Signer,
+  YaciProvider,
+} from "@meshsdk/core";
+import { describe, expect, it } from "vitest";
+
+import { deployProtocol } from "../deploy.js";
+import {
+  defaultParams,
+  resolveNetwork,
+  signSubmitWait,
+  topupOnDevnet,
+  waitForTx,
+  waitUntil,
+} from "../node.js";
+import { generateKeyPair, signPrice } from "../oracle/sign.js";
+import type { Account } from "./codec.js";
+import { hasBundledBlueprint } from "./scripts.js";
+import { chainTime, ProtocolSettings } from "./settings.js";
+import { type AccountView, Tick, type VaultView } from "./tick.js";
+
+// End-to-end on a real local devnet (Yaci DevKit): deploy an instance, then
+// run the whole life of the protocol against it. Gated so it runs ONLY when a
+// devnet is available and the on-chain blueprint has been built:
+//
+//   • INDEXER_URL: written to ../.env by `just -f devnet/Justfile dev`, or
+//     exported by the devnet component's ephemeral `just test`.
+//   • a bundled blueprint: produced by the on-chain `just build`.
+//
+// Otherwise it skips, so `just test` stays green with no devnet.
+
+for (const path of ["../.env", ".env.local", ".env"]) {
+  if (existsSync(path)) loadDotenv({ path, override: false });
+}
+
+const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
+const canRun = indexerUrl !== "" && hasBundledBlueprint();
+
+// When set (by the end-to-end CI smoke test), a skip is a failure, but only
+// once a devnet is actually live (INDEXER_URL set).
+const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
+
+if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
+  describe("Tick on a Yaci devnet", () => {
+    it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
+      throw new Error(
+        "Devnet is live but no bundled blueprint: build the on-chain component first.",
+      );
+    });
+  });
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const TUSD = 1_000_000n;
+const PRICE = 100_000_000n; // 1.00 in chain units
+
+async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90): Promise<T> {
+  let last!: T;
+  for (let i = 0; i < tries; i++) {
+    last = await fn();
+    if (ok(last)) return last;
+    await wait(1000);
+  }
+  throw new Error("timed out waiting for the devnet to reach the expected state");
+}
+
+(canRun ? describe : describe.skip)("Tick on a Yaci devnet", () => {
+  it("runs a market from launch to the last withdrawal", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+
+    // The operator: a fresh wallet funded by the devnet faucet. It deploys,
+    // pays fees, and here also plays the liquidity provider and the trader.
+    const brewed = MeshWallet.brew();
+    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+    const wallet = new MeshWallet({
+      networkId: 0,
+      fetcher: provider,
+      submitter: provider,
+      key: { type: "mnemonic", words },
+    });
+    await wallet.init();
+    const address = await wallet.getChangeAddress();
+    const owner = deserializeAddress(address).pubKeyHash;
+
+    // NOTE: Yaci's topup amount is in ADA, not lovelace.
+    await topupOnDevnet(provider, address, "10"); // collateral
+    for (let i = 0; i < 4; i++) await topupOnDevnet(provider, address, "2000");
+    await poll(
+      () => provider.fetchAddressUTxOs(address),
+      (utxos) => utxos.length >= 5,
+    );
+
+    const network = await resolveNetwork(
+      { network: "preprod", provider: { kind: "yaci", url: indexerUrl, adminUrl } },
+      provider,
+    );
+
+    // Keys the operator service would hold (oracle) and the browser (session).
+    const oracle = generateKeyPair();
+    const session = generateKeyPair();
+    const params = {
+      ...defaultParams(oracle.publicKey, "devnet"),
+      minLeadMs: 5_000,
+      refundDelayMs: 6_000,
+    };
+
+    const deployment = await deployProtocol({
+      provider,
+      network,
+      networkName: "devnet",
+      wallet,
+      params,
+    });
+    const tick = new Tick({ provider, network, deployment });
+    await tick.loadReferenceScripts();
+    const settings = new ProtocolSettings({
+      provider,
+      wallet,
+      network,
+      deployment: deployment.settings,
+    });
+    expect((await settings.read()).params).toEqual(params);
+
+    const tusd = tick.scripts.tusd.unit;
+    const walletTusd = async () =>
+      (await provider.fetchAddressUTxOs(address)).reduce(
+        (sum, u) => sum + BigInt(u.output.amount.find((a) => a.unit === tusd)?.quantity ?? 0),
+        0n,
+      );
+    const submit = (built: BuiltTx) => signSubmitWait(provider, built, address);
+    const signWith = async (built: BuiltTx, ...signers: Signer[]) => {
+      await built.sign({ signers: [wallet, ...signers] });
+      return built;
+    };
+
+    // Faucet, then liquidity: 5,000 tUSD into the vault for 5,000 shares.
+    await submit(await tick.faucet({ payer: wallet, to: address, amount: 10_000n * TUSD }));
+    expect(await walletTusd()).toBe(10_000n * TUSD);
+    await submit(await tick.vaultDeposit({ payer: wallet, amount: 5_000n * TUSD }));
+    let vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(5_000n * TUSD);
+    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+
+    // One tap: 100 tUSD into a trading account that names the session key.
+    const account: Account = {
+      owner,
+      session: session.keyHash,
+      sessionExpiry: Date.now() + 3_600_000,
+    };
+    await submit(await tick.accountFund({ payer: wallet, account, amount: 100n * TUSD }));
+    const funded = await tick.fetchAccount(owner);
+    expect(funded.map((u) => u.tusd)).toEqual([100n * TUSD]);
+
+    // Three trades, each built on the unconfirmed one before it, signed by
+    // the trading key and the oracle, and submitted without waiting.
+    const now = Date.now();
+    const expiry = now + 30_000;
+    const stake = 10n * TUSD;
+    const reserve = 8n * TUSD;
+    const trades = [
+      { side: "higher", strike: PRICE }, // price 1.01 at expiry: wins
+      { side: "lower", strike: PRICE }, // loses
+      { side: "higher", strike: (PRICE * 101n) / 100n }, // exactly on the strike: tie
+    ] as const;
+    const pending: BuiltTx[] = [];
+    let vaultView: VaultView = vault;
+    let accountUtxos: AccountView[] = funded;
+    const settingsUtxo = await tick.fetchSettings();
+    for (const trade of trades) {
+      const { built } = await tick.open({
+        payer: wallet,
+        after: pending,
+        source: { kind: "account", utxos: accountUtxos, signer: "session" },
+        feed: "ADA/USD",
+        side: trade.side,
+        strike: trade.strike,
+        openedAt: now,
+        expiry,
+        stake,
+        reserve,
+        oracleKeyHash: oracle.keyHash,
+        until: now + 25_000,
+        vault: vaultView,
+        settings: settingsUtxo,
+      });
+      await signWith(built, keySigner(oracle.secretKey), keySigner(session.secretKey));
+      const out = (label: string) => built.outputs.find((o) => o.label === label)!;
+      vaultView = tick.vaultView(out("vault"));
+      accountUtxos = [tick.accountView(out("account"))!];
+      pending.push(built);
+    }
+    for (const built of pending) await built.submit();
+    await waitForTx(provider, pending[2]!.txHash, address);
+
+    const open = await poll(
+      () => tick.fetchPositions(),
+      (positions) => positions.length === 3,
+    );
+    expect(open.every((p) => p.position.owner === owner)).toBe(true);
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(5_000n * TUSD - 3n * reserve);
+    expect(vault.state.reserved).toBe(3n * reserve);
+    expect((await tick.fetchAccount(owner)).map((u) => u.tusd)).toEqual([70n * TUSD]);
+
+    // A price the oracle did not sign settles nothing.
+    await waitUntil(provider, expiry);
+    const closePrice = (PRICE * 101n) / 100n;
+    const forged = { ...signPrice(generateKeyPair().secretKey, "ADA/USD", expiry, closePrice) };
+    await expect(
+      tick.settle({ payer: wallet, positions: open, prices: [forged] }),
+    ).rejects.toThrow();
+
+    // Settle the batch at 1.01: a win, a loss and a tie in one transaction.
+    const settled = await tick.settle({
+      payer: wallet,
+      positions: open,
+      prices: [signPrice(oracle.secretKey, "ADA/USD", expiry, closePrice)],
+    });
+    expect(settled.results.map((r) => r.result).sort()).toEqual(["lost", "tie", "won"]);
+    await submit(settled.built);
+    await poll(
+      () => tick.fetchPositions(),
+      (positions) => positions.length === 0,
+    );
+    vault = await tick.fetchVault();
+    // The vault paid 8 to the winner and took 10 from the loser.
+    expect(vault.liquid).toBe(5_002n * TUSD);
+    expect(vault.state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+    // The account got the win (18) and the tie's stake (10) as new UTxOs.
+    const after = await poll(
+      () => tick.fetchAccount(owner),
+      (utxos) => utxos.length === 3,
+    );
+    expect(after.map((u) => u.tusd).sort()).toEqual([10n * TUSD, 18n * TUSD, 70n * TUSD].sort());
+
+    // The next trade gathers all three account UTxOs, and comes from the
+    // trading key alone: without the oracle's signature it does not build.
+    const again = Date.now();
+    const tradeFromAccount = (oracleKeyHash: string) =>
+      tick.open({
+        payer: wallet,
+        source: { kind: "account", utxos: after, signer: "session" },
+        feed: "ADA/USD",
+        side: "lower",
+        strike: PRICE,
+        openedAt: again,
+        expiry: again + 12_000,
+        stake,
+        reserve,
+        oracleKeyHash,
+        until: again + 10_000,
+      });
+
+    // Paused: opening is refused by the market validator.
+    const setPaused = async (paused: boolean) => {
+      // A short validity window: the apply waits for it to end.
+      const proposal = await settings.propose({ ...params, paused }, undefined, 20_000);
+      await submit(proposal.built);
+      await waitUntil(provider, proposal.applyAfter);
+      await submit(await settings.apply());
+      expect((await settings.read()).params.paused).toBe(paused);
+    };
+    await setPaused(true);
+    await expect(tradeFromAccount(oracle.keyHash)).rejects.toThrow();
+    await setPaused(false);
+
+    // A position the oracle never prices: refunded after the delay.
+    const start = Date.now();
+    const stale = await tick.open({
+      payer: wallet,
+      source: { kind: "account", utxos: await tick.fetchAccount(owner), signer: "session" },
+      feed: "ADA/USD",
+      side: "lower",
+      strike: PRICE,
+      openedAt: start,
+      expiry: start + 12_000,
+      stake,
+      reserve,
+      oracleKeyHash: oracle.keyHash,
+      until: start + 10_000,
+    });
+    await signWith(stale.built, keySigner(oracle.secretKey), keySigner(session.secretKey));
+    await stale.built.submit();
+    await waitForTx(provider, stale.built.txHash, address);
+    const stalePositions = await poll(
+      () => tick.fetchPositions(),
+      (positions) => positions.length === 1,
+    );
+    // Too early: the validator refuses the refund.
+    await expect(
+      tick.refund({ payer: wallet, positions: stalePositions, from: await chainTime(provider) }),
+    ).rejects.toThrow();
+    await waitUntil(provider, start + 12_000 + params.refundDelayMs + 2_000);
+    await submit(
+      await tick.refund({
+        payer: wallet,
+        positions: stalePositions,
+        from: start + 12_000 + params.refundDelayMs,
+      }),
+    );
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(5_002n * TUSD);
+    expect(vault.state.reserved).toBe(0n);
+
+    // The owner takes everything out of the trading account: 98 tUSD.
+    const balance = await poll(
+      () => tick.fetchAccount(owner),
+      (utxos) => utxos.reduce((sum, u) => sum + u.tusd, 0n) === 98n * TUSD,
+    );
+    const before = await walletTusd();
+    await submit(await tick.accountWithdraw({ payer: wallet, utxos: balance, amount: "all" }));
+    expect(await walletTusd()).toBe(before + 98n * TUSD);
+    expect(await tick.fetchAccount(owner)).toEqual([]);
+
+    // A trade straight from the wallet, no trading account: wins, paid to
+    // the wallet.
+    const direct = Date.now();
+    const fromWallet = await tick.open({
+      payer: wallet,
+      source: { kind: "wallet", address, owner },
+      feed: "BTC/USD",
+      side: "higher",
+      strike: PRICE,
+      openedAt: direct,
+      expiry: direct + 12_000,
+      stake,
+      reserve,
+      oracleKeyHash: oracle.keyHash,
+      until: direct + 10_000,
+    });
+    await signWith(fromWallet.built, keySigner(oracle.secretKey));
+    await fromWallet.built.submit();
+    await waitForTx(provider, fromWallet.built.txHash, address);
+    await waitUntil(provider, direct + 12_000);
+    const held = await walletTusd();
+    const win = await tick.settle({
+      payer: wallet,
+      positions: await tick.fetchPositions(),
+      prices: [signPrice(oracle.secretKey, "BTC/USD", direct + 12_000, PRICE + 1n)],
+    });
+    expect(win.results.map((r) => r.result)).toEqual(["won"]);
+    await submit(win.built);
+    expect(await walletTusd()).toBe(held + stake + reserve);
+
+    // The liquidity provider leaves with the vault's result: 5,002 - 8.
+    vault = await tick.fetchVault();
+    expect(vault.liquid).toBe(4_994n * TUSD);
+    const lpBefore = await walletTusd();
+    await submit(await tick.vaultWithdraw({ payer: wallet, shares: 5_000n * TUSD }));
+    expect(await walletTusd()).toBe(lpBefore + 4_994n * TUSD);
+    expect((await tick.fetchVault()).state).toEqual({ shares: 0n, reserved: 0n });
+  }, 900_000);
+});

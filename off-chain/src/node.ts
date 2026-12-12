@@ -1,121 +1,151 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { config as loadDotenv } from "dotenv";
 import {
   BlockfrostProvider,
+  type BuiltTx,
   customNetwork,
   MeshWallet,
   type NetworkInput,
   YaciProvider,
 } from "@meshsdk/core";
 
-import { GiftCardContract } from "./contract.js";
-import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
+import { generateKeyPair, keyPairFrom } from "./oracle/sign.js";
+import type { Params } from "./protocol/codec.js";
+import { chainTime } from "./protocol/settings.js";
+import type { Deployment } from "./protocol/tick.js";
 
-// Node-only helpers: reading configuration from the environment, persisting the
-// Settings deployment, and wiring up a provider + wallet. Importing this in a
-// browser bundle would pull in `node:fs` (via dotenv); frontends import the
-// package root ("." → ./contract + ./settings), which already carries the
-// bundled blueprint, and build their own BrowserWallet.
+// Node-only helpers: the environment, the deployment files and the operator
+// wallet. Kept out of the root entry point, which stays free of `fs`.
+//
+// Connection details follow the project's `.env` seam:
+//
+//   ../.env         project root: CARDANO_NETWORK, and INDEXER_URL when a
+//                   devnet component has started a local chain.
+//   .env.local      off-chain secrets (gitignored): MNEMONIC, ORACLE_KEY and a
+//                   provider key (BLOCKFROST_PROJECT_ID or DEMETER_API_KEY).
+//
+// A local devnet (INDEXER_URL set) wins over a public provider. On a devnet
+// no secret is needed: keys are generated and funded from its faucet.
+
+/** This package's directory, whatever the working directory is. */
+export const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 const NETWORK_IDS = { preview: 0, preprod: 0, mainnet: 1 } as const;
 export type Network = keyof typeof NETWORK_IDS;
 
-// Demeter's Blockfrost-compatible API, authenticated by the key in the hostname.
+/** The name deployments and the API report: "devnet" for a local chain. */
+export type NetworkName = Network | "devnet";
+
 const demeterUrl = (network: Network, apiKey: string) =>
   `https://${apiKey}.cardano-${network}.blockfrost-m1.demeter.run/api/v0`;
 
-// How this project reaches the chain. The choice is driven entirely by the
-// shared ../.env, which is the cardano-init interface contract's connection
-// seam — this code never names the tool that wrote it:
-//
-//   • INDEXER_URL set → a local devnet is up (e.g. Yaci DevKit). Use a
-//     YaciProvider against its Blockfrost-compatible API; no API key is
-//     needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
-//   • INDEXER_URL absent → Demeter's Blockfrost-compatible API, which needs
-//     DEMETER_API_KEY.
-export type ChainProvider = BlockfrostProvider | YaciProvider;
+/** The chain providers this project uses: both fetch and submit. */
+export type NodeProvider = BlockfrostProvider | YaciProvider;
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
-  | { kind: "blockfrost"; url: string };
+  | { kind: "blockfrost"; urlOrProjectId: string };
 
-export type GiftCardEnv = {
+export type TickEnv = {
   network: Network;
+  networkName: NetworkName;
   networkId: 0 | 1;
   provider: ProviderConfig;
+  /** The operator wallet: pays fees, deploys, owns the Settings key. */
   mnemonic: string[];
+  /** The oracle's Ed25519 secret key, 32 bytes hex. */
+  oracleKey: string;
 };
 
-export type EnvResult =
-  | { ok: true; env: GiftCardEnv }
-  | { ok: false; missing: string[] };
+export type EnvResult = { ok: true; env: TickEnv } | { ok: false; missing: string[] };
+
+const DEVNET_KEYS = resolve(PACKAGE_DIR, ".tick", "devnet-keys.json");
+
+/** Keys for a local devnet, made once and kept out of git. */
+function devnetKeys(): { mnemonic: string[]; oracleKey: string } {
+  if (existsSync(DEVNET_KEYS)) return JSON.parse(readFileSync(DEVNET_KEYS, "utf-8"));
+  const brewed = MeshWallet.brew();
+  const keys = {
+    mnemonic: Array.isArray(brewed) ? brewed : String(brewed).split(" "),
+    oracleKey: generateKeyPair().secretKey,
+  };
+  mkdirSync(dirname(DEVNET_KEYS), { recursive: true });
+  writeFileSync(DEVNET_KEYS, `${JSON.stringify(keys, null, 2)}\n`, { mode: 0o600 });
+  return keys;
+}
 
 /**
- * Load configuration from the environment. Reads the given dotenv files (the
- * shared `../.env` for CARDANO_NETWORK + the infrastructure connection details,
- * and the gitignored `.env.local` for secrets) without overriding anything
- * already set in `process.env`.
- *
- * Connecting to a local devnet (INDEXER_URL set): requires MNEMONIC.
- * Connecting to Demeter (INDEXER_URL absent): requires DEMETER_API_KEY and
- * MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
- * default preview).
+ * Read the environment. Never throws: reports what is missing so callers can
+ * degrade to guidance.
  */
-export function loadEnv(
-  envFiles = ["../.env", ".env.local", ".env"],
-): EnvResult {
-  for (const path of envFiles) {
+export function loadEnv(): EnvResult {
+  for (const file of ["../.env", ".env.local", ".env"]) {
+    const path = resolve(PACKAGE_DIR, file);
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
 
-  const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
-  const mnemonicRaw = process.env.MNEMONIC ?? "";
+  const network = (process.env.CARDANO_NETWORK ?? "preprod") as Network;
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+  let mnemonic = (process.env.MNEMONIC ?? "").trim().split(/\s+/).filter(Boolean);
+  let oracleKey = (process.env.ORACLE_KEY ?? "").trim();
 
   const missing: string[] = [];
-  if (!(network in NETWORK_IDS))
+  if (!(network in NETWORK_IDS)) {
     missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
+  }
 
-  // The connection seam: a local devnet (INDEXER_URL) wins over Demeter.
   let provider: ProviderConfig;
   if (indexerUrl) {
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
+    if (mnemonic.length === 0 || !oracleKey) {
+      const keys = devnetKeys();
+      if (mnemonic.length === 0) mnemonic = keys.mnemonic;
+      if (!oracleKey) oracleKey = keys.oracleKey;
+    }
   } else {
-    const apiKey = (process.env.DEMETER_API_KEY ?? "").trim();
-    if (!apiKey) missing.push("DEMETER_API_KEY (or start a local devnet: INDEXER_URL)");
+    const projectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
+    const demeterKey = (process.env.DEMETER_API_KEY ?? "").trim();
+    if (!projectId && !demeterKey) {
+      missing.push("BLOCKFROST_PROJECT_ID or DEMETER_API_KEY (or start a local devnet)");
+    }
     provider = {
       kind: "blockfrost",
-      url: demeterUrl(network in NETWORK_IDS ? network : "preview", apiKey),
+      urlOrProjectId:
+        projectId || demeterUrl(network in NETWORK_IDS ? network : "preprod", demeterKey),
     };
+    if (mnemonic.length === 0) missing.push("MNEMONIC (run `just keygen` to make one)");
+    if (!oracleKey) missing.push("ORACLE_KEY (run `just keygen` to make one)");
   }
-
-  // A signing wallet is needed in both modes.
-  if (!mnemonicRaw.trim()) missing.push("MNEMONIC");
+  if (oracleKey && !/^[0-9a-f]{64}$/i.test(oracleKey)) missing.push("ORACLE_KEY (32 bytes hex)");
   if (missing.length > 0) return { ok: false, missing };
 
   return {
     ok: true,
     env: {
       network,
-      networkId: NETWORK_IDS[network],
+      networkName: indexerUrl ? "devnet" : network,
+      networkId: indexerUrl ? 0 : NETWORK_IDS[network],
       provider,
-      mnemonic: mnemonicRaw.trim().split(/\s+/),
+      mnemonic,
+      oracleKey: oracleKey.toLowerCase(),
     },
   };
 }
 
 /** Construct the chain provider described by the resolved environment. */
-export function createProvider(config: ProviderConfig): ChainProvider {
+export function createProvider(config: ProviderConfig): NodeProvider {
   if (config.kind === "yaci") {
     // Two-arg form wires up the faucet/topup admin API when available.
     return config.adminUrl
       ? new YaciProvider(config.url, config.adminUrl)
       : new YaciProvider(config.url);
   }
-  // A URL (not a project id) selects Mesh's custom-endpoint mode.
-  return new BlockfrostProvider(config.url);
+  // A project id selects Blockfrost itself; a URL a compatible endpoint.
+  return new BlockfrostProvider(config.urlOrProjectId);
 }
 
 /**
@@ -126,8 +156,8 @@ export function createProvider(config: ProviderConfig): ChainProvider {
  * the latest block's time and slot.
  */
 export async function resolveNetwork(
-  env: GiftCardEnv,
-  provider: ChainProvider,
+  env: Pick<TickEnv, "network" | "provider">,
+  provider: NodeProvider,
 ): Promise<NetworkInput> {
   if (env.provider.kind !== "yaci") return env.network;
 
@@ -157,38 +187,11 @@ export async function resolveNetwork(
   });
 }
 
-/**
- * Where the Settings deployment is persisted. It names public chain data (a
- * seed UTxO and a key hash), so committing it is safe; it is per network, and
- * a reset devnet needs a fresh `just settings-init`.
- */
-export const DEPLOYMENT_FILE = "settings.json";
-
-export function loadDeployment(path = DEPLOYMENT_FILE): SettingsDeployment | null {
-  if (!existsSync(path)) return null;
-  return JSON.parse(readFileSync(path, "utf-8")) as SettingsDeployment;
-}
-
-export function saveDeployment(
-  deployment: SettingsDeployment,
-  path = DEPLOYMENT_FILE,
-): void {
-  writeFileSync(path, `${JSON.stringify(deployment, null, 2)}\n`);
-}
-
-/**
- * Wire up a provider (Yaci devnet or Demeter, per the environment) and a
- * mnemonic-backed MeshWallet. The wallet is initialized and ready to use.
- */
-export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
-  wallet: MeshWallet;
-  provider: ChainProvider;
-}> {
-  // The wallet and the contracts share this one provider object on purpose:
-  // MeshWallet reads its UTxOs through the provider's shared cache (kept for
-  // 10 s), and a submit clears that cache, so the next build sees the UTxOs
-  // the last one spent as gone.
-  const provider = createProvider(env.provider);
+/** The operator wallet. It shares the provider object, so a submit clears its UTxO cache. */
+export async function createWallet(
+  env: Pick<TickEnv, "networkId" | "mnemonic">,
+  provider: NodeProvider,
+): Promise<MeshWallet> {
   const wallet = new MeshWallet({
     networkId: env.networkId,
     fetcher: provider,
@@ -196,52 +199,131 @@ export async function createWalletFromEnv(env: GiftCardEnv): Promise<{
     key: { type: "mnemonic", words: env.mnemonic },
   });
   await wallet.init();
-  return { wallet, provider };
+  return wallet;
+}
+
+// -------------------------------------------------------------- deployments
+
+/**
+ * Where a network's deployment is recorded. Public data. `<network>.json` is
+ * the project's instance and is committed for public networks;
+ * `<network>.local.json` (gitignored) is an instance of your own, used in its
+ * place when it exists.
+ */
+export function deploymentPath(name: NetworkName, local = false): string {
+  return resolve(PACKAGE_DIR, "deployments", `${name}${local ? ".local" : ""}.json`);
+}
+
+/** What a deployment file holds beside the deployment: public facts about it. */
+export type DeploymentFile = Deployment & {
+  network: NetworkName;
+  /** The oracle's public key the Settings were launched with. */
+  oracle: string;
+  deployedAt: string;
+  addresses?: Record<string, string>;
+};
+
+function readDeployment(path: string): DeploymentFile | null {
+  if (!existsSync(path)) return null;
+  return JSON.parse(readFileSync(path, "utf-8")) as DeploymentFile;
+}
+
+export function loadDeployment(name: NetworkName): DeploymentFile | null {
+  return readDeployment(deploymentPath(name, true)) ?? readDeployment(deploymentPath(name));
 }
 
 /**
- * Wire up the provider, the wallet, the Settings instance in `deployment`, and
- * a GiftCardContract gated by it. Backend convenience; a frontend constructs
- * ProtocolSettings / GiftCardContract directly with its own wallet.
+ * Record a deployment and return where. An instance under another oracle key
+ * than the recorded project instance is yours: it goes to the local file and
+ * leaves the project's record as it is.
  */
-export async function createGiftCardContractFromEnv(options: {
-  env: GiftCardEnv;
-  deployment: SettingsDeployment;
-}): Promise<{
-  contract: GiftCardContract;
-  settings: ProtocolSettings;
-  wallet: MeshWallet;
-  provider: ChainProvider;
-}> {
-  const { env, deployment } = options;
-  const { wallet, provider } = await createWalletFromEnv(env);
-  const network = await resolveNetwork(env, provider);
-
-  const settings = new ProtocolSettings({ provider, wallet, network, deployment });
-  const contract = new GiftCardContract({
-    provider,
-    network,
-    wallet,
-    settings: settings.ref,
-  });
-
-  return { contract, settings, wallet, provider };
+export function saveDeployment(file: DeploymentFile): string {
+  const project = readDeployment(deploymentPath(file.network));
+  // A devnet has one record: the chain it describes is thrown away with it.
+  const local = file.network !== "devnet" && project !== null && project.oracle !== file.oracle;
+  const path = deploymentPath(file.network, local);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+  return path;
 }
+
+// --------------------------------------------------------------------- keys
+
+/**
+ * Make the operator's keys once, in the gitignored `.env.local`: a wallet
+ * mnemonic and the oracle's secret key. Keys already there are kept. Returns
+ * what was added and the public facts of both keys.
+ */
+export async function ensureOperatorKeys(): Promise<{
+  path: string;
+  added: string[];
+  address: string;
+  oraclePublicKey: string;
+}> {
+  const path = resolve(PACKAGE_DIR, ".env.local");
+  const existing = existsSync(path) ? readFileSync(path, "utf-8") : "";
+  const valueOf = (key: string) => existing.match(new RegExp(`^${key}=(.+)$`, "m"))?.[1]?.trim() ?? "";
+  const added: string[] = [];
+  let text = "";
+  let words = valueOf("MNEMONIC").split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    const brewed = MeshWallet.brew();
+    words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+    text += `MNEMONIC=${words.join(" ")}\n`;
+    added.push("MNEMONIC");
+  }
+  let oracleKey = valueOf("ORACLE_KEY");
+  if (!oracleKey) {
+    oracleKey = generateKeyPair().secretKey;
+    text += `ORACLE_KEY=${oracleKey}\n`;
+    added.push("ORACLE_KEY");
+  }
+  if (text) {
+    // Blank `KEY=` lines copied from .env.example stay; the last value wins.
+    const kept = existing
+      .split("\n")
+      .filter((line) => !added.some((key) => new RegExp(`^${key}=\\s*$`).test(line)))
+      .join("\n");
+    writeFileSync(path, `${kept}${kept && !kept.endsWith("\n") ? "\n" : ""}${text}`, { mode: 0o600 });
+    chmodSync(path, 0o600);
+    // The process may have loaded the file before the keys were in it.
+    if (added.includes("MNEMONIC")) process.env.MNEMONIC = words.join(" ");
+    if (added.includes("ORACLE_KEY")) process.env.ORACLE_KEY = oracleKey;
+  }
+  const networkId = (process.env.CARDANO_NETWORK ?? "preprod") === "mainnet" ? 1 : 0;
+  const wallet = new MeshWallet({ networkId, key: { type: "mnemonic", words } });
+  await wallet.init();
+  return {
+    path,
+    added,
+    address: await wallet.getChangeAddress(),
+    oraclePublicKey: keyPairFrom(oracleKey).publicKey,
+  };
+}
+
+/** The ADA (in lovelace) at an address. */
+export async function lovelaceAt(provider: NodeProvider, address: string): Promise<bigint> {
+  return (await provider.fetchAddressUTxOs(address)).reduce(
+    (sum, u) => sum + BigInt(u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? 0),
+    0n,
+  );
+}
+
+// ------------------------------------------------------------------ waiting
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Wait until a submitted tx is on chain (its outputs are queryable). Indexers
- * return 404 for a not-yet-included tx, so errors are retried. With `address`,
- * also wait until that address lists the tx's outputs: a public indexer can
- * serve a tx before its address index catches up, and the next command would
- * see a stale wallet.
+ * Poll until the provider has indexed a transaction's outputs: a submit
+ * returns before the transaction is in a block. With `address`, also wait
+ * until that address's UTxO list shows the transaction (some indexers update
+ * the two views at different moments).
  */
 export async function waitForTx(
-  provider: ChainProvider,
+  provider: NodeProvider,
   txHash: string,
   address?: string,
-  timeoutMs = 180_000,
+  timeoutMs = 300_000,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -255,17 +337,14 @@ export async function waitForTx(
     } catch {
       // not indexed yet
     }
-    await wait(2000);
+    await wait(1000);
   }
   throw new Error(`tx ${txHash} was not confirmed in time`);
 }
 
-/**
- * Wait until the chain (its latest block) reaches `time` (POSIX ms), so a
- * validity range starting there is accepted.
- */
+/** Wait until the chain's latest block is at or past `time` (POSIX ms). */
 export async function waitUntil(
-  provider: ChainProvider,
+  provider: NodeProvider,
   time: number,
   timeoutMs = 600_000,
 ): Promise<void> {
@@ -274,26 +353,60 @@ export async function waitUntil(
   const deadline = Date.now() + timeoutMs;
   while ((await chainTime(provider)) < time) {
     if (Date.now() > deadline) throw new Error("the chain did not advance in time");
-    await wait(2000);
+    await wait(1000);
   }
 }
 
+/** Sign a built transaction with its payer, submit it and wait for it. */
+export async function signSubmitWait(
+  provider: NodeProvider,
+  built: BuiltTx,
+  address?: string,
+): Promise<string> {
+  await built.sign();
+  await built.submit();
+  await waitForTx(provider, built.txHash, address);
+  return built.txHash;
+}
+
 /**
- * On a local Yaci devnet, fund an address from the built-in faucet so a fresh
- * wallet has something to spend. No-op on Demeter (use a pre-funded wallet
- * there). Requires YACI_ADMIN_URL to have been published to ../.env by the
- * devnet's `just dev`.
- *
- * `ada` is the amount in **ADA** (Yaci's topup unit), not lovelace.
+ * Fund `address` from the devnet faucet. A no-op returning false on a public
+ * network, which has no programmatic faucet. `ada` is in ADA, not lovelace.
  */
 export async function topupOnDevnet(
-  provider: ChainProvider,
+  provider: NodeProvider,
   address: string,
   ada: string,
 ): Promise<boolean> {
-  if (provider instanceof YaciProvider) {
-    await provider.addressTopup(address, ada);
-    return true;
+  if (!(provider instanceof YaciProvider)) return false;
+  // The devnet faucet pays from one wallet: two requests at the same moment
+  // spend the same UTxO and one of them is refused ("Topup failed"). Ask again.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await provider.addressTopup(address, ada);
+      return true;
+    } catch (error) {
+      if (attempt >= 10) throw error;
+      await new Promise((done) => setTimeout(done, 400 + Math.random() * 1600));
+    }
   }
-  return false;
+}
+
+/** The parameters a new instance starts with. */
+export function defaultParams(oracle: string, name: NetworkName): Params {
+  return {
+    paused: false,
+    oracle,
+    payoutMinBps: 7_000,
+    payoutMaxBps: 9_500,
+    minStake: 1_000_000n,
+    maxStake: 1_000_000_000n,
+    maxExposureBps: 2_500,
+    minLeadMs: 20_000,
+    maxDurationMs: 3_600_000,
+    maxQuoteAgeMs: 150_000,
+    // A stale position waits ten minutes for the oracle on a public network;
+    // on a devnet one minute is enough to try the refund path.
+    refundDelayMs: name === "devnet" ? 60_000 : 600_000,
+  };
 }

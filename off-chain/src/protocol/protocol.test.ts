@@ -1,0 +1,201 @@
+import { deserializeDatum, serializeData } from "@meshsdk/core";
+import { describe, expect, it } from "vitest";
+
+import {
+  type Account,
+  accountDatumCbor,
+  decodeAccount,
+  decodeMarketDatum,
+  decodeParams,
+  hexToText,
+  type Params,
+  paramsData,
+  type PlutusJson,
+  type Position,
+  positionDatum,
+  textToHex,
+  vaultDatum,
+} from "./codec.js";
+import {
+  amountForShares,
+  exposureOk,
+  MIN_SHARES,
+  outcome,
+  reserveFor,
+  reserveOk,
+  resultAt,
+  sharesForDeposit,
+} from "./math.js";
+import { bundledBlueprint, hasBundledBlueprint, protocolScripts, tusdScript } from "./scripts.js";
+
+const KEY = "ab".repeat(28);
+const OTHER = "cd".repeat(28);
+// A preprod base address and an enterprise one.
+const BASE =
+  "addr_test1qrz7qx6ax4pglvegzwxsau9whzle30emnra3x9xehwq36k9d309zjg6xv5c23dp4jzc2rvqemc49pyf2zrxgrj64lkys765avg";
+
+describe("datum codecs", () => {
+  it("round-trips an account", () => {
+    const account: Account = { owner: KEY, session: OTHER, sessionExpiry: 1_800_000_000_000 };
+    expect(decodeAccount(accountDatumCbor(account))).toEqual(account);
+  });
+
+  it("round-trips the vault state", () => {
+    const cbor = serializeData(vaultDatum({ shares: 5_000_000_000n, reserved: 42n }));
+    expect(decodeMarketDatum(cbor, 0)).toEqual({
+      kind: "vault",
+      vault: { shares: 5_000_000_000n, reserved: 42n },
+    });
+  });
+
+  it("round-trips a position paid to a wallet", () => {
+    const position: Position = {
+      owner: KEY,
+      payout: { address: BASE, datum: null },
+      feed: "ADA/USD",
+      side: "lower",
+      strike: 45_210_000n,
+      openedAt: 1_800_000_000_000,
+      expiry: 1_800_000_180_000,
+      stake: 10_000_000n,
+      reserve: 8_000_000n,
+    };
+    const decoded = decodeMarketDatum(serializeData(positionDatum(position)), 0);
+    expect(decoded).toEqual({ kind: "position", position });
+  });
+
+  it("round-trips a position paid into a trading account", () => {
+    const account: Account = { owner: KEY, session: OTHER, sessionExpiry: 1_800_000_000_000 };
+    const position: Position = {
+      owner: KEY,
+      payout: { address: BASE, datum: accountDatumCbor(account) },
+      feed: "BTC/USD",
+      side: "higher",
+      strike: 9_725_000_000_000n,
+      openedAt: 1,
+      expiry: 2,
+      stake: 1n,
+      reserve: 1n,
+    };
+    const decoded = decodeMarketDatum(serializeData(positionDatum(position)), 0);
+    expect(decoded).toEqual({ kind: "position", position });
+    if (decoded.kind === "position") {
+      expect(decodeAccount(decoded.position.payout.datum!)).toEqual(account);
+    }
+  });
+
+  it("round-trips the protocol parameters", () => {
+    const params: Params = {
+      paused: true,
+      oracle: "ea".repeat(32),
+      payoutMinBps: 7_000,
+      payoutMaxBps: 9_500,
+      minStake: 1_000_000n,
+      maxStake: 1_000_000_000n,
+      maxExposureBps: 2_500,
+      minLeadMs: 20_000,
+      maxDurationMs: 3_600_000,
+      maxQuoteAgeMs: 150_000,
+      refundDelayMs: 600_000,
+    };
+    const json = deserializeDatum<PlutusJson>(serializeData(paramsData(params)));
+    expect(decodeParams(json)).toEqual(params);
+    expect(decodeParams(deserializeDatum<PlutusJson>(serializeData(paramsData({ ...params, paused: false })))).paused).toBe(false);
+  });
+
+  it("writes feed names as bytes", () => {
+    expect(textToHex("ADA/USD")).toBe("4144412f555344");
+    expect(hexToText("4144412f555344")).toBe("ADA/USD");
+  });
+});
+
+describe("vault arithmetic (the same as on-chain/lib/tick/math.ak)", () => {
+  it("issues the first shares one for one", () => {
+    expect(sharesForDeposit(0n, 0n, 5_000_000_000n)).toBe(5_000_000_000n);
+    expect(MIN_SHARES).toBe(1_000_000n);
+  });
+
+  it("rounds shares down for the depositor and payouts down for the leaver", () => {
+    // 3 shares over a vault worth 10: one more unit buys 0.3 of a share.
+    expect(sharesForDeposit(10n, 3n, 1n)).toBe(0n);
+    expect(sharesForDeposit(10n, 3n, 4n)).toBe(1n);
+    expect(amountForShares(10n, 3n, 1n)).toBe(3n);
+    expect(amountForShares(10n, 3n, 3n)).toBe(10n);
+  });
+
+  it("never lets a deposit and a withdrawal of the same shares take value", () => {
+    for (const [nav, shares, amount] of [
+      [10_000_000n, 7_000_000n, 1_234_567n],
+      [5_002_000_000n, 5_000_000_000n, 100_000_000n],
+      [999n, 1_000n, 77n],
+    ] as const) {
+      const issued = sharesForDeposit(nav, shares, amount);
+      const back = amountForShares(nav + amount, shares + issued, issued);
+      expect(back).toBeLessThanOrEqual(amount);
+    }
+  });
+
+  it("keeps the reserve inside the payout band", () => {
+    expect(reserveFor(10_000_000n, 8_000)).toBe(8_000_000n);
+    expect(reserveOk(10_000_000n, 8_000_000n, 7_000, 9_500)).toBe(true);
+    expect(reserveOk(10_000_000n, 6_999_999n, 7_000, 9_500)).toBe(false);
+    expect(reserveOk(10_000_000n, 9_500_001n, 7_000, 9_500)).toBe(false);
+  });
+
+  it("caps the vault's exposure", () => {
+    expect(exposureOk(2_500n, 10_000n, 2_500)).toBe(true);
+    expect(exposureOk(2_501n, 10_000n, 2_500)).toBe(false);
+  });
+
+  it("decides a position as the validator does", () => {
+    expect(resultAt("higher", 100n, 101n)).toBe("won");
+    expect(resultAt("higher", 100n, 99n)).toBe("lost");
+    expect(resultAt("lower", 100n, 99n)).toBe("won");
+    expect(resultAt("lower", 100n, 101n)).toBe("lost");
+    expect(resultAt("higher", 100n, 100n)).toBe("tie");
+    expect(outcome("won", 10n, 8n)).toEqual({ toTrader: 18n, toVault: 0n });
+    expect(outcome("lost", 10n, 8n)).toEqual({ toTrader: 0n, toVault: 18n });
+    expect(outcome("tie", 10n, 8n)).toEqual({ toTrader: 10n, toVault: 8n });
+    expect(outcome("refund", 10n, 8n)).toEqual({ toTrader: 10n, toVault: 8n });
+  });
+});
+
+// The blueprint is the contract with the on-chain component. It may be absent
+// (nothing built yet): these then skip.
+(hasBundledBlueprint() ? describe : describe.skip)("the bundled blueprint", () => {
+  it("holds the three validators this library binds to", () => {
+    const titles = bundledBlueprint!.validators.map((v) => v.title);
+    for (const wanted of ["tusd.tusd.mint", "market.market.mint", "market.market.spend", "account.account.spend"]) {
+      expect(titles).toContain(wanted);
+    }
+  });
+
+  it("derives one script hash for the market's policy and address", () => {
+    const tusd = tusdScript();
+    expect(tusd.policyId).toHaveLength(56);
+    expect(tusd.unit).toBe(tusd.policyId + textToHex("tUSD"));
+    const scripts = protocolScripts(
+      {
+        seed: { txHash: "00".repeat(32), outputIndex: 0 },
+        settingsPolicy: KEY,
+        settingsTokenName: textToHex("settings"),
+      },
+      "preprod",
+    );
+    expect(scripts.market.hash).toHaveLength(56);
+    expect(scripts.market.vaultUnit.startsWith(scripts.market.hash)).toBe(true);
+    expect(scripts.market.address.startsWith("addr_test1")).toBe(true);
+    expect(scripts.account.address.startsWith("addr_test1")).toBe(true);
+    // Another seed is another market, with another account script bound to it.
+    const other = protocolScripts(
+      {
+        seed: { txHash: "00".repeat(32), outputIndex: 1 },
+        settingsPolicy: KEY,
+        settingsTokenName: textToHex("settings"),
+      },
+      "preprod",
+    );
+    expect(other.market.hash).not.toBe(scripts.market.hash);
+    expect(other.account.hash).not.toBe(scripts.account.hash);
+  });
+});

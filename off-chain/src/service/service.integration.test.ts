@@ -1,0 +1,326 @@
+import { existsSync } from "node:fs";
+
+import { config as loadDotenv } from "dotenv";
+import { deserializeAddress, MeshWallet, YaciProvider } from "@meshsdk/core";
+import { describe, expect, it } from "vitest";
+
+import { defaultParams, resolveNetwork, type TickEnv, topupOnDevnet } from "../node.js";
+import { deployProtocol } from "../deploy.js";
+import { generateKeyPair, signTxHash, toChainPrice } from "../oracle/sign.js";
+import { FEEDS, SimSource } from "../oracle/source.js";
+import { hasBundledBlueprint } from "../protocol/scripts.js";
+import { Tick } from "../protocol/tick.js";
+import { type Connection, seedVault, startService } from "./run.js";
+import type { ApiPosition } from "./service.js";
+
+// The operator service end to end on a local devnet, driven over HTTP exactly
+// as the web app drives it: the client holds a wallet and a trading key and
+// only ever signs. Gated like the protocol test: it needs INDEXER_URL (a live
+// devnet) and a bundled blueprint, and skips otherwise.
+
+for (const path of ["../.env", ".env.local", ".env"]) {
+  if (existsSync(path)) loadDotenv({ path, override: false });
+}
+
+const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
+const canRun = indexerUrl !== "" && hasBundledBlueprint();
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const TUSD = 1_000_000n;
+
+async function until<T>(fn: () => Promise<T>, ok: (v: T) => boolean, seconds = 90): Promise<T> {
+  let last!: T;
+  for (let i = 0; i < seconds * 2; i++) {
+    last = await fn();
+    if (ok(last)) return last;
+    await wait(500);
+  }
+  throw new Error(`timed out; last value: ${JSON.stringify(last)}`);
+}
+
+function brew(provider: YaciProvider): MeshWallet {
+  const brewed = MeshWallet.brew();
+  const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+  return new MeshWallet({ networkId: 0, fetcher: provider, submitter: provider, key: { type: "mnemonic", words } });
+}
+
+(canRun ? describe : describe.skip)("The operator service on a Yaci devnet", () => {
+  it("serves a player from the faucet to the last withdrawal", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+    const network = await resolveNetwork(
+      { network: "preprod", provider: { kind: "yaci", url: indexerUrl, adminUrl } },
+      provider,
+    );
+
+    // The operator: deploys, seeds the vault, runs the service.
+    const operator = brew(provider);
+    await operator.init();
+    const operatorAddress = await operator.getChangeAddress();
+    await topupOnDevnet(provider, operatorAddress, "10");
+    for (let i = 0; i < 4; i++) await topupOnDevnet(provider, operatorAddress, "2000");
+    await until(
+      () => provider.fetchAddressUTxOs(operatorAddress),
+      (utxos) => utxos.length >= 5,
+    );
+    const oracleKey = generateKeyPair();
+    const deployment = await deployProtocol({
+      provider,
+      network,
+      networkName: "devnet",
+      wallet: operator,
+      // Short rounds, so the test sees positions settle.
+      params: { ...defaultParams(oracleKey.publicKey, "devnet"), minLeadMs: 5_000 },
+    });
+    const tick = new Tick({ provider, network, deployment });
+    await tick.loadReferenceScripts();
+    await seedVault({ tick, provider, wallet: operator, amount: 20_000n * TUSD });
+
+    const env: TickEnv = {
+      network: "preprod",
+      networkName: "devnet",
+      networkId: 0,
+      provider: { kind: "yaci", url: indexerUrl, adminUrl },
+      mnemonic: [],
+      oracleKey: oracleKey.secretKey,
+    };
+    const connection: Connection = { env, provider, wallet: operator, network };
+    const logs: string[] = [];
+    const running = await startService(connection, deployment, {
+      port: 0,
+      durations: [{ seconds: 20, cutoff: 8 }],
+      priceSource: new SimSource(FEEDS),
+      log: (line) => logs.push(line),
+    });
+
+    const api = async (path: string, body?: unknown): Promise<{ status: number; body: any }> => {
+      const response = await fetch(`${running.url}${path}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: body === undefined ? undefined : { "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json() };
+    };
+    const ok = async (path: string, body?: unknown) => {
+      const result = await api(path, body);
+      if (result.status !== 200) throw new Error(`${path} → ${result.status} ${JSON.stringify(result.body)}`);
+      return result.body;
+    };
+
+    try {
+      // -------------------------------------------------------------- reads
+      const config = await ok("/v1/config");
+      expect(config.network).toBe("devnet");
+      expect(config.priceSource).toBe("Simulated");
+      expect(config.oracle).toBe(oracleKey.publicKey);
+      expect(config.market.address).toBe(tick.scripts.market.address);
+      expect(config.feeds.map((f: { id: string }) => f.id)).toContain("ADA/USD");
+      expect(config.durations).toEqual([{ seconds: 20, cutoff: 8 }]);
+      expect((await ok("/v1/health")).ok).toBe(true);
+      expect((await api("/v1/nothing")).status).toBe(404);
+
+      await until(
+        () => ok("/v1/prices?feed=ADA/USD&seconds=60"),
+        (p) => p.points.length >= 2,
+      );
+      expect((await ok("/v1/vault")).nav).toBe((20_000n * TUSD).toString());
+
+      // ------------------------------------------------------------- player
+      // A new wallet with nothing in it, and a trading key made in the browser.
+      const player = brew(provider);
+      await player.init();
+      const address = await player.getChangeAddress();
+      const owner = deserializeAddress(address).pubKeyHash;
+      const session = generateKeyPair();
+      const balance = () => ok(`/v1/balance?owner=${owner}&address=${address}`);
+
+      // The event stream, as the app keeps it open.
+      const events: { event: string; data: any }[] = [];
+      const stream = new AbortController();
+      void (async () => {
+        const response = await fetch(`${running.url}/v1/stream?owner=${owner}&address=${address}`, {
+          signal: stream.signal,
+        });
+        const decoder = new TextDecoder();
+        let buffer = "";
+        for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+          buffer += decoder.decode(chunk, { stream: true });
+          let cut: number;
+          while ((cut = buffer.indexOf("\n\n")) >= 0) {
+            const block = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            const event = /^event: (.+)$/m.exec(block)?.[1];
+            const data = /^data: (.+)$/m.exec(block)?.[1];
+            if (event && data) events.push({ event, data: JSON.parse(data) });
+          }
+        }
+      })().catch(() => {});
+
+      const faucet = await ok("/v1/faucet", { address });
+      expect(faucet.tusd).toBe((1_000n * TUSD).toString());
+      expect((await api("/v1/faucet", { address })).body.error.code).toBe("FAUCET_WAIT");
+      // Spendable at once: the service counts its own unconfirmed transactions.
+      expect((await balance()).wallet.tusd).toBe((1_000n * TUSD).toString());
+      await until(balance, (b) => BigInt(b.wallet.lovelace) >= 30_000_000n);
+
+      const walletTx = async (action: string, params: Record<string, unknown>) => {
+        const draft = await ok("/v1/tx/build", { action, params, wallet: { changeAddress: address } });
+        const signed = await player.signTx(draft.tx, true);
+        return { draft, result: await ok("/v1/tx/submit", { id: draft.id, witnessSet: signed }) };
+      };
+
+      // Open the trading account: 200 tUSD, tradeable by the session key.
+      const sessionExpiry = Date.now() + 3_600_000;
+      await walletTx("account.fund", {
+        amount: (200n * TUSD).toString(),
+        session: { keyHash: session.keyHash, expiry: sessionExpiry },
+      });
+      const funded = await balance();
+      expect(funded.account.tusd).toBe((200n * TUSD).toString());
+      expect(funded.wallet.tusd).toBe((800n * TUSD).toString());
+      expect(funded.account.session).toEqual({ keyHash: session.keyHash, expiry: sessionExpiry });
+
+      // ------------------------------------------------------------ one tap
+      const tap = async (side: "higher" | "lower", stake: bigint, feed = "ADA/USD") => {
+        const quoted = await ok("/v1/trade", { owner, feed, side, stake: stake.toString(), duration: 20 });
+        const signature = signTxHash(session.secretKey, quoted.txHash);
+        const signed = await ok("/v1/trade/sign", { id: quoted.id, ...signature });
+        return signed.position as ApiPosition;
+      };
+
+      // Three taps in a row, none waiting for a block, the first standing on
+      // the account funding that is itself not in a block yet.
+      const started = Date.now();
+      const taps = [
+        await tap("higher", 10n * TUSD),
+        await tap("lower", 20n * TUSD),
+        await tap("higher", 5n * TUSD, "BTC/USD"),
+      ];
+      expect(Date.now() - started).toBeLessThan(15_000);
+      for (const position of taps) expect(position.state).toBe("sending");
+      expect(new Set(taps.map((p) => p.id)).size).toBe(3);
+      expect(BigInt(taps[0]!.payout)).toBe(18n * TUSD);
+      expect((await balance()).account.tusd).toBe((165n * TUSD).toString());
+
+      // A stale draft: two quotes over the same vault, the first one signed.
+      const first = await ok("/v1/trade", { owner, feed: "ADA/USD", side: "higher", stake: "1000000", duration: 20 });
+      const second = await ok("/v1/trade", { owner, feed: "ADA/USD", side: "lower", stake: "1000000", duration: 20 });
+      await ok("/v1/trade/sign", { id: first.id, ...signTxHash(session.secretKey, first.txHash) });
+      const refused = await api("/v1/trade/sign", { id: second.id, ...signTxHash(session.secretKey, second.txHash) });
+      expect(refused.status).toBe(409);
+      expect(refused.body.error.code).toBe("REBUILD");
+      expect(refused.body.draft.id).toBe(second.id);
+      expect(refused.body.draft.txHash).not.toBe(second.txHash);
+      // Signing the rebuilt transaction goes through; the position keeps its id.
+      const again = await ok("/v1/trade/sign", {
+        id: second.id,
+        ...signTxHash(session.secretKey, refused.body.draft.txHash),
+      });
+      expect(again.position.id).toBe(second.position.id);
+
+      // A signature by another key is refused, and the draft stays usable.
+      const third = await ok("/v1/trade", { owner, feed: "ETH/USD", side: "higher", stake: "2000000", duration: 20 });
+      const forged = await api("/v1/trade/sign", {
+        id: third.id,
+        ...signTxHash(generateKeyPair().secretKey, third.txHash),
+      });
+      expect(forged.status).toBe(400);
+      expect(forged.body.error.code).toBe("MISSING_SIGNATURE");
+      await ok("/v1/trade/sign", { id: third.id, ...signTxHash(session.secretKey, third.txHash) });
+
+      // Limits are answered before anything is built.
+      expect((await api("/v1/trade", { owner, feed: "ADA/USD", side: "higher", stake: "1", duration: 20 })).body.error.code).toBe("STAKE_LIMIT");
+      expect((await api("/v1/trade", { owner, feed: "ADA/USD", side: "up", stake: "1000000", duration: 20 })).body.error.code).toBe("BAD_SIDE");
+      expect((await api("/v1/trade", { owner, feed: "DOGE/USD", side: "higher", stake: "1000000", duration: 20 })).status).toBe(404);
+
+      // --------------------------------------------------------- settlement
+      // The keeper settles every position with the oracle's price at expiry.
+      const all = [...taps.map((p) => p.id), first.position.id, second.position.id, third.position.id];
+      const closed = await until(
+        async () => (await ok(`/v1/positions?owner=${owner}`)) as { open: ApiPosition[]; closed: ApiPosition[] },
+        (list) => list.open.length === 0 && list.closed.length === all.length,
+        120,
+      );
+      let expected = 200n * TUSD;
+      for (const position of closed.closed) {
+        expect(all).toContain(position.id);
+        expect(position.closeTx).toMatch(/^[0-9a-f]{64}$/);
+        const strike = toChainPrice(position.strike);
+        const close = toChainPrice(position.closePrice!);
+        const wins = position.side === "higher" ? close > strike : close < strike;
+        expect(position.state).toBe(close === strike ? "tie" : wins ? "won" : "lost");
+        expected -= BigInt(position.stake);
+        if (position.state === "won") expected += BigInt(position.payout);
+        if (position.state === "tie") expected += BigInt(position.stake);
+      }
+      const settled = await until(balance, (b) => b.account.tusd === expected.toString());
+      expect(settled.account.tusd).toBe(expected.toString());
+
+      // Every position was reported as sending, then open, then closed.
+      for (const id of all) {
+        const states = events.filter((e) => e.event === "position" && e.data.id === id).map((e) => e.data.state);
+        expect(states[0]).toBe("sending");
+        expect(states).toContain("open");
+        expect(["won", "lost", "tie"]).toContain(states[states.length - 1]);
+      }
+      expect(events.some((e) => e.event === "price")).toBe(true);
+      expect(events.some((e) => e.event === "balance")).toBe(true);
+      expect(events.some((e) => e.event === "vault")).toBe(true);
+
+      // The vault holds what the players lost and paid what they won.
+      const vault = await ok("/v1/vault");
+      expect(vault.reserved).toBe("0");
+      expect(BigInt(vault.nav)).toBe(20_000n * TUSD + 200n * TUSD - expected);
+
+      // ------------------------------------------------------ wallet-signed
+      // A trade paid from the wallet: the wallet signs, the win goes back to it.
+      const { result: traded } = await walletTx("trade", {
+        feed: "SOL/USD",
+        side: "lower",
+        stake: (50n * TUSD).toString(),
+        duration: 20,
+      });
+      expect(traded.position.oneTap).toBe(false);
+      const fromWallet = await until(
+        async () => (await ok(`/v1/positions?owner=${owner}`)).closed.find((p: ApiPosition) => p.id === traded.position.id),
+        (p) => p !== undefined,
+        120,
+      );
+      let walletExpected = 750n * TUSD;
+      if (fromWallet.state === "won") walletExpected += BigInt(fromWallet.payout);
+      if (fromWallet.state === "tie") walletExpected += 50n * TUSD;
+      await until(balance, (b) => b.wallet.tusd === walletExpected.toString());
+
+      // Liquidity: deposit 100 tUSD, hold shares, take them out again.
+      await walletTx("vault.deposit", { amount: (100n * TUSD).toString() });
+      const mine = await until(
+        () => ok(`/v1/vault?address=${address}`),
+        (v) => BigInt(v.yourShares) > 0n,
+      );
+      expect(BigInt(mine.yourValue)).toBeGreaterThan(99n * TUSD);
+      await walletTx("vault.withdraw", { shares: mine.yourShares });
+      const after = await until(
+        () => ok(`/v1/vault?address=${address}`),
+        (v) => v.yourShares === "0",
+      );
+      expect(after.yourValue).toBe("0");
+
+      // Everything out of the trading account, back to the wallet.
+      await walletTx("account.withdraw", { amount: "all" });
+      const end = await until(balance, (b) => b.account.tusd === "0");
+      expect(end.account.utxos).toBe(0);
+
+      // An abandoned quote runs out.
+      const late = await ok("/v1/trade", { owner, feed: "ADA/USD", side: "higher", stake: "1000000", duration: 20 }).catch(
+        (error: Error) => error,
+      );
+      // The account is empty now: the service says so instead of building.
+      expect(String(late)).toContain("NO_FUNDS");
+
+      stream.abort();
+    } finally {
+      await running.stop();
+      if (logs.some((line) => line.includes("failed"))) console.log(logs.join("\n"));
+    }
+  }, 600_000);
+});

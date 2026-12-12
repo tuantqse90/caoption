@@ -1,0 +1,1177 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+import {
+  type BuiltTx,
+  deserializeAddress,
+  keySigner,
+  type MeshWallet,
+  type Payer,
+  pubKeyAddress,
+  serializeAddressObj,
+  type Signer,
+  type UtxoInput,
+  YaciProvider,
+} from "@meshsdk/core";
+
+import { type NetworkName, type NodeProvider, topupOnDevnet } from "../node.js";
+import { fromChainPrice, type KeyPair, toChainPrice } from "../oracle/sign.js";
+import type { Oracle } from "../oracle/source.js";
+import type { Params } from "../protocol/codec.js";
+import {
+  amountForShares,
+  exposureOk,
+  reserveFor,
+  type Result,
+  sharePrice,
+  type Side,
+} from "../protocol/math.js";
+import { chainTime } from "../protocol/settings.js";
+import {
+  type AccountView,
+  outRefId,
+  type PositionView,
+  type Tick,
+} from "../protocol/tick.js";
+import { Chain } from "./chain.js";
+
+// The operator service: it quotes prices, builds every transaction a client
+// asks for, adds the oracle's and the operator's signatures, submits, and
+// settles positions when they expire. Clients only ever sign.
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+    readonly extra: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+export type PositionState =
+  | "sending"
+  | "open"
+  | "settling"
+  | "won"
+  | "lost"
+  | "tie"
+  | "refunded"
+  | "failed";
+
+/** A position as the API reports it. Amounts are strings in base units. */
+export type ApiPosition = {
+  id: string;
+  owner: string;
+  feed: string;
+  side: Side;
+  stake: string;
+  reserve: string;
+  payout: string;
+  strike: number;
+  openedAt: number;
+  expiry: number;
+  state: PositionState;
+  openTx: string;
+  closeTx: string | null;
+  closePrice: number | null;
+  oneTap: boolean;
+};
+
+type Tracked = ApiPosition & {
+  /** The position's UTxO, once its transaction is built. */
+  view?: PositionView;
+  /** When its opening transaction was seen in a block. */
+  confirmedAt?: number;
+  /** What a submitted settlement will make of it. */
+  outcome?: { state: PositionState; closePrice: number | null };
+};
+
+export type Duration = { seconds: number; cutoff: number };
+
+export type ServiceOptions = {
+  tick: Tick;
+  provider: NodeProvider;
+  /** The operator wallet: pays for one-tap trades, settlements, the faucet. */
+  wallet: MeshWallet;
+  oracle: Oracle;
+  oracleKey: KeyPair;
+  networkName: NetworkName;
+  durations: Duration[];
+  /** How long a transaction the service submits may take to land. */
+  ttlMs: number;
+  /** The expected time to a block, reported to the UI. */
+  blockTimeMs: number;
+  /** How long a quote signed by a wallet is held. */
+  quoteHoldMs: number;
+  /** How long a confirmed transaction stays in the overlay. */
+  graceMs: number;
+  /** Keep offering a refused transaction until its validity ends (public networks). */
+  patient: boolean;
+  /** How long a provider read of an address is shared between requests. */
+  cacheMs: number;
+  /** How often the chain is scanned for positions the service did not open. */
+  scanMs: number;
+  faucet: { tusd: bigint; ada: bigint[]; everyMs: number };
+  explorer: string | null;
+  /** Where closed positions are kept between runs. */
+  statePath: string;
+  log?: (line: string) => void;
+};
+
+type Quote = {
+  feed: string;
+  side: Side;
+  stake: bigint;
+  reserve: bigint;
+  strike: bigint;
+  openedAt: number;
+  expiry: number;
+  until: number;
+};
+
+type WalletInput = { changeAddress: string; utxos?: string[] };
+
+type Action =
+  | { action: "account.fund"; amount: bigint; session: { keyHash: string; expiry: number } }
+  | { action: "account.withdraw"; amount: bigint | "all" }
+  | { action: "vault.deposit"; amount: bigint }
+  | { action: "vault.withdraw"; shares: bigint }
+  | { action: "trade"; quote: Quote }
+  | { action: "onetap"; quote: Quote };
+
+type Draft = {
+  id: string;
+  spec: Action;
+  owner: string;
+  /** The wallet that pays and signs; null when the operator pays (one tap). */
+  wallet: { address: string; utxos?: string[] } | null;
+  built: BuiltTx;
+  until: number;
+  expiresAt: number;
+  vaultId: string | null;
+  accountIds: string[];
+  positionId: string | null;
+};
+
+type Watch =
+  | { kind: "open"; positionId: string }
+  | { kind: "settle"; positionIds: string[] }
+  | { kind: "other"; owner: string | null };
+
+export type Listener = {
+  owner: string | null;
+  address: string | null;
+  send: (event: string, data: unknown) => void;
+};
+
+const MAX_BATCH = 6;
+const HISTORY_LIMIT = 400;
+/** ADA a new trading account UTxO starts with: its minimum, with room. */
+const ACCOUNT_LOVELACE = 2_500_000n;
+
+const isHex = (text: string) => /^[0-9a-f]+$/i.test(text);
+
+/** A wallet address as bech32, with its payment key hash. Takes bech32 or hex. */
+export function normalizeAddress(input: string, networkId: number): { address: string; keyHash: string } {
+  const text = input.trim();
+  if (isHex(text) && text.length >= 58) {
+    const type = parseInt(text.slice(0, 1), 16);
+    if (type !== 0 && type !== 2 && type !== 6) {
+      throw new ApiError(400, "BAD_ADDRESS", "A wallet (key) address is needed");
+    }
+    const payment = text.slice(2, 58).toLowerCase();
+    const stake = type === 6 ? undefined : text.slice(58, 114).toLowerCase();
+    return {
+      address: serializeAddressObj(pubKeyAddress(payment, stake, type === 2), networkId),
+      keyHash: payment,
+    };
+  }
+  try {
+    const parts = deserializeAddress(text);
+    if (!parts.pubKeyHash) throw new Error("no payment key");
+    return { address: text, keyHash: parts.pubKeyHash };
+  } catch {
+    throw new ApiError(400, "BAD_ADDRESS", "A wallet (key) address is needed");
+  }
+}
+
+/** The expiry a trade placed now gets: the next round end at least `cutoff` away. */
+export function expiryFor(now: number, duration: Duration): number {
+  const period = duration.seconds * 1000;
+  return Math.ceil((now + duration.cutoff * 1000) / period) * period;
+}
+
+function amount(value: unknown, name: string): bigint {
+  if (typeof value !== "string" || !/^[0-9]{1,30}$/.test(value)) {
+    throw new ApiError(400, "BAD_AMOUNT", `${name} must be a whole number of base units`);
+  }
+  const parsed = BigInt(value);
+  if (parsed <= 0n) throw new ApiError(400, "BAD_AMOUNT", `${name} must be more than zero`);
+  return parsed;
+}
+
+function describe(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export class Service {
+  readonly chain: Chain;
+  private readonly positions = new Map<string, Tracked>();
+  private readonly drafts = new Map<string, Draft>();
+  private readonly watching = new Map<string, Watch>();
+  private readonly listeners = new Set<Listener>();
+  private readonly faucetAt = new Map<string, number>();
+  /** The wallet address last seen for an owner: balance events report it. */
+  private readonly addressOf = new Map<string, string>();
+  private queue: Promise<unknown> = Promise.resolve();
+  private params!: Params;
+  private paramsAt = 0;
+  private lastScan = 0;
+  private batch = MAX_BATCH;
+  private walletAddress = "";
+  private readonly log: (line: string) => void;
+
+  private constructor(private readonly options: ServiceOptions) {
+    this.chain = new Chain(
+      options.tick,
+      options.provider,
+      options.graceMs,
+      options.patient,
+      options.cacheMs,
+    );
+    this.log = options.log ?? (() => {});
+  }
+
+  static async create(options: ServiceOptions): Promise<Service> {
+    const service = new Service(options);
+    service.walletAddress = await options.wallet.getChangeAddress();
+    await options.tick.loadReferenceScripts();
+    await service.refreshParams(true);
+    service.loadState();
+    await service.scan();
+    options.oracle.onPrice((feed, point) => {
+      service.broadcast("price", { feed, price: point.price, t: point.t });
+    });
+    return service;
+  }
+
+  private get tick(): Tick {
+    return this.options.tick;
+  }
+
+  /** Run one thing at a time: every build must see the one before it. */
+  private locked<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.queue.then(run, run);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  private async refreshParams(force = false): Promise<void> {
+    if (!force && Date.now() - this.paramsAt < 60_000) return;
+    this.params = await this.tick.fetchParams(await this.chain.settings());
+    this.paramsAt = Date.now();
+  }
+
+  // ------------------------------------------------------------------ state
+
+  private loadState(): void {
+    if (!existsSync(this.options.statePath)) return;
+    try {
+      const saved = JSON.parse(readFileSync(this.options.statePath, "utf-8")) as {
+        closed?: ApiPosition[];
+      };
+      for (const position of saved.closed ?? []) this.positions.set(position.id, position);
+    } catch {
+      // A broken state file only loses history.
+    }
+  }
+
+  private saveState(): void {
+    const closed = [...this.positions.values()]
+      .filter((p) => ["won", "lost", "tie", "refunded"].includes(p.state))
+      .slice(-HISTORY_LIMIT)
+      .map((p) => this.publicPosition(p));
+    try {
+      mkdirSync(dirname(this.options.statePath), { recursive: true });
+      writeFileSync(this.options.statePath, JSON.stringify({ closed }));
+    } catch (error) {
+      this.log(`Could not save history: ${describe(error)}`);
+    }
+  }
+
+  private publicPosition(p: Tracked): ApiPosition {
+    const { view: _view, confirmedAt: _at, outcome: _outcome, ...rest } = p;
+    return rest;
+  }
+
+  // ----------------------------------------------------------------- events
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private broadcast(event: string, data: unknown): void {
+    for (const listener of this.listeners) listener.send(event, data);
+  }
+
+  private changed(position: Tracked): void {
+    const data = this.publicPosition(position);
+    for (const listener of this.listeners) {
+      if (listener.owner === position.owner) listener.send("position", data);
+    }
+  }
+
+  /** Owners whose funds are being reported, and whether they moved again meanwhile. */
+  private readonly reporting = new Map<string, { again: boolean }>();
+
+  /**
+   * Tell an owner's listeners their funds changed, and everyone the vault did.
+   * One report at a time per owner: taps follow each other faster than a
+   * report takes, and reports run side by side could arrive out of order and
+   * leave an older balance on screen. A change during a report runs it again,
+   * so the last one sent is always newer than the last change.
+   */
+  private async fundsChanged(owner: string | null): Promise<void> {
+    const key = owner ?? "";
+    const running = this.reporting.get(key);
+    if (running !== undefined) {
+      running.again = true;
+      return;
+    }
+    const state = { again: false };
+    this.reporting.set(key, state);
+    try {
+      do {
+        state.again = false;
+        for (const listener of this.listeners) {
+          if (owner !== null && listener.owner === owner) {
+            const address = listener.address ?? this.addressOf.get(owner);
+            listener.send("balance", await this.balance(owner, address));
+          }
+        }
+        const vault = await this.vault();
+        this.broadcast("vault", vault);
+      } while (state.again);
+    } catch (error) {
+      this.log(`Could not report funds: ${describe(error)}`);
+    } finally {
+      this.reporting.delete(key);
+    }
+  }
+
+  // ------------------------------------------------------------------ reads
+
+  config() {
+    const { tick, oracle } = this.options;
+    const p = this.params;
+    return {
+      network: this.options.networkName,
+      explorer: this.options.explorer,
+      priceSource: oracle.source.label,
+      oracle: this.options.oracleKey.publicKey,
+      tusd: {
+        unit: tick.scripts.tusd.unit,
+        policyId: tick.scripts.tusd.policyId,
+        assetName: tick.scripts.tusd.unit.slice(56),
+        decimals: 6,
+      },
+      market: {
+        address: tick.scripts.market.address,
+        scriptHash: tick.scripts.market.hash,
+        vaultUnit: tick.scripts.market.vaultUnit,
+        shareUnit: tick.scripts.market.shareUnit,
+        positionUnit: tick.scripts.market.positionUnit,
+      },
+      account: { address: tick.scripts.account.address, scriptHash: tick.scripts.account.hash },
+      settings: {
+        address: tick.settingsRef.address,
+        policyId: tick.settingsRef.policyId,
+        paused: p.paused,
+      },
+      params: {
+        payoutMinBps: p.payoutMinBps,
+        payoutMaxBps: p.payoutMaxBps,
+        minStake: p.minStake.toString(),
+        maxStake: p.maxStake.toString(),
+        maxExposureBps: p.maxExposureBps,
+        minLeadMs: p.minLeadMs,
+        maxDurationMs: p.maxDurationMs,
+        maxQuoteAgeMs: p.maxQuoteAgeMs,
+        refundDelayMs: p.refundDelayMs,
+      },
+      feeds: oracle.feeds.map((f) => ({
+        id: f.id,
+        name: f.name,
+        group: f.group,
+        decimals: f.decimals,
+        payoutBps: Math.min(f.payoutBps, p.payoutMaxBps),
+      })),
+      durations: this.options.durations,
+      quoteHoldMs: this.options.quoteHoldMs,
+      faucet: {
+        tusd: this.options.faucet.tusd.toString(),
+        ada:
+          this.options.networkName === "devnet"
+            ? "30000000"
+            : this.options.faucet.ada.length > 0
+              ? this.options.faucet.ada.reduce((a, b) => a + b, 0n).toString()
+              : null,
+      },
+      blockTimeMs: this.options.blockTimeMs,
+    };
+  }
+
+  async health() {
+    const block = await this.options.provider.get("blocks/latest");
+    return {
+      ok: true,
+      network: this.options.networkName,
+      tip: { slot: Number(block?.slot), time: Number(block?.time) * 1000 },
+    };
+  }
+
+  prices(feed: string, seconds: number) {
+    if (this.options.oracle.feed(feed) === undefined) {
+      throw new ApiError(404, "NO_FEED", `Unknown feed ${feed}`);
+    }
+    const points = this.options.oracle.series(feed, Math.min(Math.max(seconds, 1), 7_200));
+    return { feed, points: points.map((p) => [p.t, p.price]) };
+  }
+
+  /** The account UTxOs of an owner, grouped by datum, the best group first. */
+  private async accountGroups(owner: string): Promise<AccountView[][]> {
+    const groups = new Map<string, AccountView[]>();
+    for (const view of await this.chain.account(owner)) {
+      groups.set(view.datum, [...(groups.get(view.datum) ?? []), view]);
+    }
+    const total = (group: AccountView[]) => group.reduce((sum, u) => sum + u.tusd, 0n);
+    const now = Date.now();
+    return [...groups.values()].sort((a, b) => {
+      const liveA = a[0]!.account.sessionExpiry > now ? 1 : 0;
+      const liveB = b[0]!.account.sessionExpiry > now ? 1 : 0;
+      if (liveA !== liveB) return liveB - liveA;
+      return total(b) > total(a) ? 1 : total(b) < total(a) ? -1 : 0;
+    });
+  }
+
+  async balance(owner: string, address?: string) {
+    const { tick } = this.options;
+    const groups = await this.accountGroups(owner);
+    const all = groups.flat();
+    const current = groups[0]?.[0]?.account;
+    let wallet: { tusd: string; lovelace: string } | null = null;
+    let shares = 0n;
+    if (address) {
+      const { address: bech32, keyHash } = normalizeAddress(address, tick.networkId);
+      if (keyHash === owner) this.addressOf.set(owner, bech32);
+      const utxos = await this.chain.utxosAt(bech32);
+      const sum = (unit: string) => utxos.reduce((total, u) => total + (u.value[unit] ?? 0n), 0n);
+      wallet = { tusd: sum(tick.scripts.tusd.unit).toString(), lovelace: sum("lovelace").toString() };
+      shares = sum(tick.scripts.market.shareUnit);
+    }
+    return {
+      wallet,
+      account: {
+        tusd: all.reduce((sum, u) => sum + u.tusd, 0n).toString(),
+        lovelace: all.reduce((sum, u) => sum + u.utxo.value.lovelace, 0n).toString(),
+        utxos: all.length,
+        session:
+          current && current.sessionExpiry > Date.now()
+            ? { keyHash: current.session, expiry: current.sessionExpiry }
+            : null,
+      },
+      shares: shares.toString(),
+    };
+  }
+
+  listPositions(owner: string) {
+    const mine = [...this.positions.values()].filter((p) => p.owner === owner);
+    const live = (p: Tracked) => p.state === "sending" || p.state === "open" || p.state === "settling";
+    return {
+      open: mine.filter(live).map((p) => this.publicPosition(p)),
+      closed: mine
+        .filter((p) => !live(p) && p.state !== "failed")
+        .sort((a, b) => b.expiry - a.expiry)
+        .slice(0, 100)
+        .map((p) => this.publicPosition(p)),
+    };
+  }
+
+  async vault(address?: string) {
+    const { tick } = this.options;
+    const vault = await this.chain.vault();
+    const nav = vault.liquid + vault.state.reserved;
+    let yourShares = 0n;
+    if (address) {
+      const { address: bech32 } = normalizeAddress(address, tick.networkId);
+      const utxos = await this.chain.utxosAt(bech32, tick.scripts.market.shareUnit);
+      yourShares = utxos.reduce((sum, u) => sum + (u.value[tick.scripts.market.shareUnit] ?? 0n), 0n);
+    }
+    return {
+      liquid: vault.liquid.toString(),
+      reserved: vault.state.reserved.toString(),
+      nav: nav.toString(),
+      shares: vault.state.shares.toString(),
+      sharePrice: sharePrice(nav, vault.state.shares),
+      openPositions: [...this.positions.values()].filter(
+        (p) => p.state === "open" || p.state === "sending" || p.state === "settling",
+      ).length,
+      exposureBps: nav === 0n ? 0 : Number((vault.state.reserved * 10_000n) / nav),
+      yourShares: yourShares.toString(),
+      yourValue: amountForShares(nav, vault.state.shares, yourShares).toString(),
+    };
+  }
+
+  // ----------------------------------------------------------------- quotes
+
+  private async quote(input: { feed: unknown; side: unknown; stake: unknown; duration: unknown }): Promise<Quote> {
+    await this.refreshParams();
+    const p = this.params;
+    const feed = this.options.oracle.feed(String(input.feed));
+    if (feed === undefined) throw new ApiError(404, "NO_FEED", `Unknown feed ${String(input.feed)}`);
+    if (input.side !== "higher" && input.side !== "lower") {
+      throw new ApiError(400, "BAD_SIDE", "side is higher or lower");
+    }
+    const duration = this.options.durations.find((d) => d.seconds === Number(input.duration));
+    if (duration === undefined) throw new ApiError(400, "BAD_DURATION", "Unknown duration");
+    const stake = amount(input.stake, "stake");
+    if (stake < p.minStake || stake > p.maxStake) {
+      throw new ApiError(400, "STAKE_LIMIT", "The stake is outside the allowed range");
+    }
+    if (p.paused) throw new ApiError(503, "PAUSED", "Trading is paused");
+
+    const now = Date.now();
+    const price = this.options.oracle.latest(feed.id, now);
+    if (price === null) throw new ApiError(503, "NO_PRICE", "No fresh price for this market");
+    const expiry = expiryFor(now, duration);
+    const until = Math.min(now + this.options.ttlMs, expiry - 1_000);
+    if (until - now < 3_000) throw new ApiError(409, "TOO_LATE", "This round is closing");
+
+    const reserve = reserveFor(stake, Math.min(feed.payoutBps, p.payoutMaxBps));
+    const vault = await this.chain.vault();
+    if (reserve > vault.liquid) throw new ApiError(409, "VAULT_FULL", "The vault cannot cover this trade right now");
+    if (!exposureOk(vault.state.reserved + reserve, vault.liquid + vault.state.reserved, p.maxExposureBps)) {
+      throw new ApiError(409, "VAULT_FULL", "The vault's exposure limit is reached, try a smaller amount");
+    }
+    return {
+      feed: feed.id,
+      side: input.side,
+      stake,
+      reserve,
+      strike: toChainPrice(price.price),
+      openedAt: now,
+      expiry,
+      until,
+    };
+  }
+
+  // ----------------------------------------------------------------- builds
+
+  /** The UTxOs a wallet-paid build may use: the wallet's own list, or ours. */
+  private async payer(wallet: { address: string; utxos?: string[] }): Promise<Payer> {
+    const utxos: UtxoInput[] =
+      wallet.utxos && wallet.utxos.length > 0 ? wallet.utxos : await this.chain.utxosAt(wallet.address);
+    return { changeAddress: wallet.address, utxos };
+  }
+
+  /** Build (or build again) the transaction of a draft on the current state. */
+  private async build(draft: Omit<Draft, "built" | "until" | "vaultId" | "accountIds"> & Partial<Draft>): Promise<Draft> {
+    const { tick } = this.options;
+    const after = this.chain.after();
+    const until = Date.now() + this.options.ttlMs;
+    const spec = draft.spec;
+    let built: BuiltTx;
+    let vaultId: string | null = null;
+    let accountIds: string[] = [];
+    let txUntil = until;
+
+    if (spec.action === "onetap") {
+      const groups = await this.accountGroups(draft.owner);
+      const now = Date.now();
+      const group = groups.find(
+        (g) => g[0]!.account.sessionExpiry > now && g.reduce((s, u) => s + u.tusd, 0n) >= spec.quote.stake,
+      );
+      if (group === undefined) {
+        throw new ApiError(409, "NO_FUNDS", "The trading account does not hold enough for this trade");
+      }
+      const vault = await this.chain.vault();
+      const opened = await tick.open({
+        payer: this.walletAddress,
+        after,
+        source: { kind: "account", utxos: group, signer: "session" },
+        ...spec.quote,
+        oracleKeyHash: this.options.oracleKey.keyHash,
+        vault,
+        settings: await this.chain.settings(),
+      });
+      built = opened.built;
+      vaultId = outRefId(vault.utxo);
+      accountIds = group.map((u) => outRefId(u.utxo));
+      txUntil = spec.quote.until;
+    } else {
+      const wallet = draft.wallet!;
+      const payer = await this.payer(wallet);
+      const common = { payer, after, until };
+      if (spec.action === "account.fund") {
+        built = await tick.accountFund({
+          ...common,
+          account: { owner: draft.owner, session: spec.session.keyHash, sessionExpiry: spec.session.expiry },
+          amount: spec.amount,
+          lovelace: ACCOUNT_LOVELACE,
+        });
+      } else if (spec.action === "account.withdraw") {
+        const utxos = await this.chain.account(draft.owner);
+        built = await tick.accountWithdraw({ ...common, utxos, amount: spec.amount });
+        accountIds = utxos.map((u) => outRefId(u.utxo));
+      } else if (spec.action === "vault.deposit") {
+        const vault = await this.chain.vault();
+        built = await tick.vaultDeposit({ ...common, amount: spec.amount, vault });
+        vaultId = outRefId(vault.utxo);
+      } else if (spec.action === "vault.withdraw") {
+        const vault = await this.chain.vault();
+        built = await tick.vaultWithdraw({ ...common, shares: spec.shares, vault });
+        vaultId = outRefId(vault.utxo);
+      } else {
+        const vault = await this.chain.vault();
+        const opened = await tick.open({
+          payer,
+          after,
+          source: { kind: "wallet", address: wallet.address, owner: draft.owner },
+          ...spec.quote,
+          oracleKeyHash: this.options.oracleKey.keyHash,
+          vault,
+          settings: await this.chain.settings(),
+        });
+        built = opened.built;
+        vaultId = outRefId(vault.utxo);
+        txUntil = spec.quote.until;
+      }
+    }
+    return { ...(draft as Draft), built, until: txUntil, vaultId, accountIds };
+  }
+
+  private async wrap<T>(run: () => Promise<T>): Promise<T> {
+    try {
+      return await run();
+    } catch (error) {
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(400, "BUILD_FAILED", describe(error));
+    }
+  }
+
+  /** The position a trade's transaction opens, as the API reports it. */
+  private positionOf(draft: Draft, quote: Quote, oneTap: boolean): Tracked {
+    const output = draft.built.outputs.find((o) => o.label === "position");
+    if (output === undefined) throw new Error("The transaction has no position output");
+    return {
+      // The id is fixed when the trade is first built and survives a rebuild.
+      id: draft.positionId ?? outRefId(output),
+      owner: draft.owner,
+      feed: quote.feed,
+      side: quote.side,
+      stake: quote.stake.toString(),
+      reserve: quote.reserve.toString(),
+      payout: (quote.stake + quote.reserve).toString(),
+      strike: fromChainPrice(quote.strike),
+      openedAt: quote.openedAt,
+      expiry: quote.expiry,
+      state: "sending",
+      openTx: draft.built.txHash,
+      closeTx: null,
+      closePrice: null,
+      oneTap,
+      view: this.tick.positionView(output) ?? undefined,
+    };
+  }
+
+  private track(draft: Draft, quote: Quote, oneTap: boolean): Tracked {
+    const position = this.positionOf(draft, quote, oneTap);
+    this.positions.set(position.id, position);
+    return position;
+  }
+
+  private draftInfo(draft: Draft) {
+    return { id: draft.id, tx: draft.built.tx, txHash: draft.built.txHash, expiresAt: draft.expiresAt };
+  }
+
+  // --------------------------------------------------------- wallet-signed
+
+  /** Build a transaction for a wallet to sign. */
+  buildWalletTx(body: { action?: unknown; params?: Record<string, unknown>; wallet?: WalletInput }) {
+    return this.locked(() =>
+      this.wrap(async () => {
+        const params = body.params ?? {};
+        if (!body.wallet?.changeAddress) throw new ApiError(400, "BAD_WALLET", "wallet.changeAddress is needed");
+        const { address, keyHash } = normalizeAddress(body.wallet.changeAddress, this.tick.networkId);
+        let spec: Action;
+        let hold = this.options.ttlMs - 5_000;
+        switch (body.action) {
+          case "account.fund": {
+            const session = params.session as { keyHash?: unknown; expiry?: unknown } | undefined;
+            if (typeof session?.keyHash !== "string" || !/^[0-9a-f]{56}$/.test(session.keyHash)) {
+              throw new ApiError(400, "BAD_SESSION", "session.keyHash is a 28-byte key hash");
+            }
+            const expiry = Number(session.expiry);
+            if (!Number.isSafeInteger(expiry) || expiry <= Date.now()) {
+              throw new ApiError(400, "BAD_SESSION", "session.expiry must be in the future");
+            }
+            spec = {
+              action: "account.fund",
+              amount: amount(params.amount, "amount"),
+              session: { keyHash: session.keyHash, expiry },
+            };
+            break;
+          }
+          case "account.withdraw":
+            spec = {
+              action: "account.withdraw",
+              amount: params.amount === "all" ? "all" : amount(params.amount, "amount"),
+            };
+            break;
+          case "vault.deposit":
+            spec = { action: "vault.deposit", amount: amount(params.amount, "amount") };
+            break;
+          case "vault.withdraw":
+            spec = { action: "vault.withdraw", shares: amount(params.shares, "shares") };
+            break;
+          case "trade": {
+            const quote = await this.quote(params as never);
+            spec = { action: "trade", quote };
+            hold = Math.min(this.options.quoteHoldMs, quote.until - quote.openedAt - 2_000);
+            break;
+          }
+          default:
+            throw new ApiError(400, "BAD_ACTION", `Unknown action ${String(body.action)}`);
+        }
+        const draft = await this.build({
+          id: randomUUID(),
+          spec,
+          owner: keyHash,
+          wallet: { address, utxos: body.wallet.utxos },
+          expiresAt: Date.now() + hold,
+          positionId: null,
+        });
+        this.drafts.set(draft.id, draft);
+        this.addressOf.set(keyHash, address);
+        const summary: Record<string, unknown> = { action: spec.action, fee: draft.built.fee.toString() };
+        if (spec.action !== "trade") return { ...this.draftInfo(draft), summary };
+        // The position as it will open, at the price held for this draft. It
+        // is tracked once the wallet has signed.
+        const preview = this.positionOf(draft, spec.quote, false);
+        draft.positionId = preview.id;
+        return { ...this.draftInfo(draft), summary, position: this.publicPosition(preview) };
+      }),
+    );
+  }
+
+  /** Add the wallet's signature to a draft and submit it. */
+  submitWalletTx(body: { id?: unknown; witnessSet?: unknown; signatures?: unknown }) {
+    return this.locked(async () => {
+      const draft = this.drafts.get(String(body.id));
+      if (draft === undefined || draft.spec.action === "onetap") {
+        throw new ApiError(404, "NO_DRAFT", "Unknown or finished transaction");
+      }
+      const position = await this.finish(draft, body);
+      return { txHash: draft.built.txHash, ...(position ? { position } : {}) };
+    });
+  }
+
+  // ---------------------------------------------------------------- one tap
+
+  /** Quote and build a trade from the owner's trading account. */
+  tradeOneTap(body: { owner?: unknown; feed?: unknown; side?: unknown; stake?: unknown; duration?: unknown }) {
+    return this.locked(() =>
+      this.wrap(async () => {
+        const owner = String(body.owner ?? "");
+        if (!/^[0-9a-f]{56}$/.test(owner)) throw new ApiError(400, "BAD_OWNER", "owner is a 28-byte key hash");
+        const pending = [...this.drafts.values()].filter((d) => d.owner === owner).length;
+        if (pending > 20) throw new ApiError(429, "TOO_MANY", "Too many trades waiting for a signature");
+        const quote = await this.quote(body as never);
+        const draft = await this.build({
+          id: randomUUID(),
+          spec: { action: "onetap", quote },
+          owner,
+          wallet: null,
+          // The trading key signs at once; a draft left alone dies quickly.
+          expiresAt: Date.now() + 15_000,
+          positionId: null,
+        });
+        const position = this.track(draft, quote, true);
+        draft.positionId = position.id;
+        this.drafts.set(draft.id, draft);
+        this.changed(position);
+        return { id: draft.id, txHash: draft.built.txHash, position: this.publicPosition(position) };
+      }),
+    );
+  }
+
+  /** Add the trading key's signature to a one-tap draft and submit it. */
+  signOneTap(body: { id?: unknown; vkey?: unknown; signature?: unknown }) {
+    return this.locked(async () => {
+      const draft = this.drafts.get(String(body.id));
+      if (draft === undefined || draft.spec.action !== "onetap") {
+        throw new ApiError(404, "NO_DRAFT", "Unknown or finished trade");
+      }
+      const position = await this.finish(draft, {
+        signatures: [{ vkey: body.vkey, signature: body.signature }],
+      });
+      return { position };
+    });
+  }
+
+  // ----------------------------------------------------------------- submit
+
+  private dropDraft(draft: Draft): void {
+    this.drafts.delete(draft.id);
+    const position = draft.positionId ? this.positions.get(draft.positionId) : undefined;
+    if (position !== undefined && position.state === "sending") {
+      position.state = "failed";
+      this.changed(position);
+      this.positions.delete(position.id);
+    }
+  }
+
+  private async stale(draft: Draft): Promise<boolean> {
+    if (draft.built.inputs.some((input) => this.chain.isSpent(outRefId(input)))) return true;
+    if (draft.vaultId !== null && outRefId((await this.chain.vault()).utxo) !== draft.vaultId) return true;
+    return false;
+  }
+
+  /** Sign a draft with what the client sent and what the service holds, and submit. */
+  private async finish(
+    draft: Draft,
+    body: { witnessSet?: unknown; signatures?: unknown },
+  ): Promise<ApiPosition | null> {
+    if (Date.now() > draft.expiresAt) {
+      this.dropDraft(draft);
+      throw new ApiError(410, "QUOTE_EXPIRED", "The quote ran out. Ask for a new one.");
+    }
+    if (await this.stale(draft)) {
+      try {
+        const rebuilt = await this.build(draft);
+        draft.built = rebuilt.built;
+        draft.until = rebuilt.until;
+        draft.vaultId = rebuilt.vaultId;
+        draft.accountIds = rebuilt.accountIds;
+      } catch (error) {
+        this.dropDraft(draft);
+        throw error instanceof ApiError ? error : new ApiError(409, "BUILD_FAILED", describe(error));
+      }
+      const position = draft.positionId ? this.positions.get(draft.positionId) : undefined;
+      if (position !== undefined) {
+        const output = draft.built.outputs.find((o) => o.label === "position");
+        position.openTx = draft.built.txHash;
+        position.view = output ? (this.tick.positionView(output) ?? undefined) : undefined;
+      }
+      throw new ApiError(409, "REBUILD", "The vault moved. Sign again.", { draft: this.draftInfo(draft) });
+    }
+
+    const signers: Signer[] = [];
+    const spec = draft.spec;
+    if (spec.action === "onetap") signers.push(this.options.wallet);
+    if (spec.action === "onetap" || spec.action === "trade") {
+      signers.push(keySigner(this.options.oracleKey.secretKey));
+    }
+    const given = Array.isArray(body.signatures) ? body.signatures : [];
+    const signatures = given
+      .filter((s): s is { vkey: string; signature: string } =>
+        typeof s?.vkey === "string" && typeof s?.signature === "string",
+      )
+      .map((s) => ({ vkey: s.vkey.toLowerCase(), signature: s.signature.toLowerCase() }));
+    if (signatures.length > 0) signers.push(async () => signatures);
+
+    try {
+      if (typeof body.witnessSet === "string" && body.witnessSet.length > 0) {
+        await draft.built.addWitnesses(body.witnessSet);
+      }
+      if (signers.length > 0) await draft.built.sign({ signers, partial: true });
+    } catch (error) {
+      throw new ApiError(400, "BAD_SIGNATURE", `The signature was not accepted: ${describe(error)}`);
+    }
+    if (draft.built.missing.length > 0) {
+      throw new ApiError(400, "MISSING_SIGNATURE", "A required signature is missing");
+    }
+
+    try {
+      await this.chain.submit(draft.built, draft.until);
+    } catch (error) {
+      this.dropDraft(draft);
+      throw new ApiError(502, "SUBMIT_FAILED", `The network refused the transaction: ${describe(error)}`);
+    }
+    this.drafts.delete(draft.id);
+
+    let position: Tracked | undefined;
+    if (spec.action === "trade") {
+      position = this.track(draft, spec.quote, false);
+    } else if (draft.positionId !== null) {
+      position = this.positions.get(draft.positionId);
+    }
+    if (position !== undefined) {
+      position.openTx = draft.built.txHash;
+      this.watching.set(draft.built.txHash, { kind: "open", positionId: position.id });
+      this.changed(position);
+    } else {
+      this.watching.set(draft.built.txHash, { kind: "other", owner: draft.owner });
+    }
+    void this.fundsChanged(draft.owner);
+    return position ? this.publicPosition(position) : null;
+  }
+
+  // ----------------------------------------------------------------- faucet
+
+  /** Operator-paid: test tUSD, and test ADA where there is some to give. */
+  faucet(body: { address?: unknown }) {
+    return this.locked(() =>
+      this.wrap(async () => {
+        const { address, keyHash } = normalizeAddress(String(body.address ?? ""), this.tick.networkId);
+        const last = this.faucetAt.get(address) ?? 0;
+        if (Date.now() - last < this.options.faucet.everyMs) {
+          throw new ApiError(429, "FAUCET_WAIT", "This address was funded a moment ago. Try again later.");
+        }
+        this.faucetAt.set(address, Date.now());
+        let ada: string | null = null;
+        const sendAda: bigint[] = [];
+        const { provider } = this.options;
+        if (provider instanceof YaciProvider) {
+          // The devnet has its own ADA faucet: one output for fees, one that
+          // can serve as collateral.
+          await topupOnDevnet(provider, address, "20");
+          await topupOnDevnet(provider, address, "10");
+          ada = "30000000";
+        } else if (this.options.faucet.ada.length > 0) {
+          const held = (await this.chain.utxosAt(address)).reduce((s, u) => s + u.value.lovelace, 0n);
+          if (held < 5_000_000n) {
+            sendAda.push(...this.options.faucet.ada);
+            ada = sendAda.reduce((a, b) => a + b, 0n).toString();
+          }
+        }
+        const until = Date.now() + this.options.ttlMs;
+        const built = await this.tick.faucet({
+          payer: this.walletAddress,
+          after: this.chain.after(),
+          until,
+          to: address,
+          amount: this.options.faucet.tusd,
+          ada: sendAda,
+        });
+        await built.sign({ signers: [this.options.wallet] });
+        await this.chain.submit(built, until);
+        this.watching.set(built.txHash, { kind: "other", owner: keyHash });
+        void this.fundsChanged(keyHash);
+        return { txHash: built.txHash, tusd: this.options.faucet.tusd.toString(), ada };
+      }),
+    );
+  }
+
+  // ----------------------------------------------------------------- keeper
+
+  /** One round of housekeeping. Call it on a timer. */
+  async keep(): Promise<void> {
+    await this.locked(async () => {
+      const now = Date.now();
+      const { confirmed, failed } = await this.chain.poll();
+      const owners = new Set<string | null>();
+
+      for (const pending of confirmed) {
+        const watch = this.watching.get(pending.built.txHash);
+        this.watching.delete(pending.built.txHash);
+        if (watch === undefined) continue;
+        if (watch.kind === "open") {
+          const position = this.positions.get(watch.positionId);
+          if (position !== undefined && position.state === "sending") {
+            position.state = "open";
+            position.confirmedAt = now;
+            this.changed(position);
+            owners.add(position.owner);
+          }
+        } else if (watch.kind === "settle") {
+          for (const id of watch.positionIds) {
+            const position = this.positions.get(id);
+            if (position === undefined || position.outcome === undefined) continue;
+            position.state = position.outcome.state;
+            position.closePrice = position.outcome.closePrice;
+            position.closeTx = pending.built.txHash;
+            position.view = undefined;
+            this.changed(position);
+            owners.add(position.owner);
+          }
+          this.saveState();
+        } else {
+          owners.add(watch.owner);
+        }
+      }
+
+      for (const pending of failed) {
+        const watch = this.watching.get(pending.built.txHash);
+        this.watching.delete(pending.built.txHash);
+        if (watch === undefined) continue;
+        if (watch.kind === "open") {
+          const position = this.positions.get(watch.positionId);
+          if (position !== undefined) {
+            position.state = "failed";
+            this.changed(position);
+            this.positions.delete(position.id);
+            owners.add(position.owner);
+          }
+        } else if (watch.kind === "settle") {
+          // The settlement did not land: the positions are still open.
+          for (const id of watch.positionIds) {
+            const position = this.positions.get(id);
+            if (position !== undefined && position.state === "settling") {
+              position.state = "open";
+              position.outcome = undefined;
+              this.changed(position);
+            }
+          }
+        } else {
+          owners.add(watch.owner);
+        }
+      }
+
+      for (const draft of [...this.drafts.values()]) {
+        if (now > draft.expiresAt + 2_000) this.dropDraft(draft);
+      }
+
+      if (now - this.lastScan > this.options.scanMs) await this.scan();
+      await this.refreshParams().catch(() => {});
+      await this.closeDue(now).catch((error) => {
+        this.log(`Settlement failed: ${describe(error)}`);
+        this.batch = 1;
+      });
+      for (const owner of owners) void this.fundsChanged(owner);
+    });
+  }
+
+  /** Find positions on chain the service does not know, and ones that are gone. */
+  private async scan(): Promise<void> {
+    const now = Date.now();
+    this.lastScan = now;
+    const onChain = await this.chain.positions();
+    const ids = new Set(onChain.map((p) => outRefId(p.utxo)));
+    const known = new Set(
+      [...this.positions.values()].map((p) => (p.view ? outRefId(p.view.utxo) : p.id)),
+    );
+    for (const view of onChain) {
+      const id = outRefId(view.utxo);
+      if (known.has(id)) continue;
+      const { position } = view;
+      this.positions.set(id, {
+        id,
+        owner: position.owner,
+        feed: position.feed,
+        side: position.side,
+        stake: position.stake.toString(),
+        reserve: position.reserve.toString(),
+        payout: (position.stake + position.reserve).toString(),
+        strike: fromChainPrice(position.strike),
+        openedAt: position.openedAt,
+        expiry: position.expiry,
+        state: "open",
+        openTx: view.utxo.txHash,
+        closeTx: null,
+        closePrice: null,
+        oneTap: position.payout.datum !== null,
+        view,
+        confirmedAt: now,
+      });
+    }
+    // An open position whose UTxO is gone was closed by someone else.
+    for (const position of this.positions.values()) {
+      if (position.state !== "open" || position.view === undefined) continue;
+      if (position.confirmedAt === undefined || now - position.confirmedAt < this.options.graceMs * 2) continue;
+      if (ids.has(outRefId(position.view.utxo))) continue;
+      const price = await this.options.oracle.priceAt(position.feed, position.expiry);
+      if (price === null) {
+        position.state = "refunded";
+      } else {
+        const strike = toChainPrice(position.strike);
+        const close = toChainPrice(price);
+        const wins = position.side === "higher" ? close > strike : close < strike;
+        position.state = close === strike ? "tie" : wins ? "won" : "lost";
+        position.closePrice = price;
+      }
+      position.view = undefined;
+      this.changed(position);
+      this.saveState();
+    }
+  }
+
+  /** Settle what has expired and is priced; refund what never will be. */
+  private async closeDue(now: number): Promise<void> {
+    const due = [...this.positions.values()]
+      .filter((p) => p.state === "open" && p.view !== undefined && p.expiry <= now)
+      .sort((a, b) => a.expiry - b.expiry);
+    if (due.length === 0) return;
+
+    const { oracle, wallet } = this.options;
+    const priced: { position: Tracked; view: PositionView }[] = [];
+    const prices = new Map<string, NonNullable<Awaited<ReturnType<Oracle["signedAt"]>>>>();
+    const stale: { position: Tracked; view: PositionView }[] = [];
+    for (const position of due) {
+      const view = position.view!;
+      const key = `${position.feed}@${position.expiry}`;
+      const signed = prices.get(key) ?? (await oracle.signedAt(position.feed, position.expiry));
+      if (signed !== null) {
+        prices.set(key, signed);
+        if (priced.length < this.batch) priced.push({ position, view });
+      } else if (now > position.expiry + this.params.refundDelayMs + 10_000) {
+        if (stale.length < this.batch) stale.push({ position, view });
+      }
+    }
+
+    const until = now + this.options.ttlMs;
+    if (priced.length > 0) {
+      const { built, results } = await this.tick.settle({
+        payer: this.walletAddress,
+        after: this.chain.after(),
+        until,
+        positions: priced.map((p) => p.view),
+        prices: [...prices.values()],
+        vault: await this.chain.vault(),
+        settings: await this.chain.settings(),
+      });
+      await built.sign({ signers: [wallet] });
+      await this.chain.submit(built, until);
+      const states: Record<Result, PositionState> = { won: "won", lost: "lost", tie: "tie" };
+      for (const { position, view } of priced) {
+        const result = results.find((r) => r.id === outRefId(view.utxo));
+        if (result === undefined) continue;
+        position.state = "settling";
+        position.outcome = { state: states[result.result], closePrice: fromChainPrice(result.price) };
+        this.changed(position);
+      }
+      this.watching.set(built.txHash, { kind: "settle", positionIds: priced.map((p) => p.position.id) });
+      this.batch = MAX_BATCH;
+      this.log(`Settling ${priced.length} position(s) in ${built.txHash}`);
+      return;
+    }
+
+    if (stale.length > 0) {
+      const tip = await chainTime(this.options.provider);
+      const from = Math.max(...stale.map((p) => p.position.expiry)) + this.params.refundDelayMs + 1_000;
+      if (tip < from) return;
+      const built = await this.tick.refund({
+        payer: this.walletAddress,
+        after: this.chain.after(),
+        until,
+        positions: stale.map((p) => p.view),
+        from,
+        vault: await this.chain.vault(),
+        settings: await this.chain.settings(),
+      });
+      await built.sign({ signers: [wallet] });
+      await this.chain.submit(built, until);
+      for (const { position } of stale) {
+        position.state = "settling";
+        position.outcome = { state: "refunded", closePrice: null };
+        this.changed(position);
+      }
+      this.watching.set(built.txHash, { kind: "settle", positionIds: stale.map((p) => p.position.id) });
+      this.log(`Refunding ${stale.length} position(s) in ${built.txHash}`);
+    }
+  }
+}

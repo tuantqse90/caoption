@@ -1,0 +1,38 @@
+{
+  "settings": {
+    "seedUtxo": {
+      "txHash": "52623778fe08098462b07aa2fde7fed393d1f80059b3c5cb3293efcf2dfe954e",
+      "outputIndex": 0
+    },
+    "authKeyHash": "c5e01b5d35428fb328138d0ef0aeb8bf98bf3b98fb1314d9bb811d58",
+    "applyDelay": 0
+  },
+  "market": {
+    "seed": {
+      "txHash": "cbd01bc3eafef89fd288370ce6d5ace7b196fbbba80fc1372d8fc206839842e4",
+      "outputIndex": 1
+    }
+  },
+  "referenceScripts": {
+    "market": {
+      "txHash": "facb1705c582d44a613611265840a23b9dd996bb814ee2263e5a73823f0fc7ab",
+      "outputIndex": 0
+    },
+    "account": {
+      "txHash": "facb1705c582d44a613611265840a23b9dd996bb814ee2263e5a73823f0fc7ab",
+      "outputIndex": 1
+    }
+  },
+  "network": "preprod",
+  "oracle": "5c90811b4b4d58059cb7d2da836baddaa5192465461268650913fdd4680cc1e9",
+  "deployedAt": "2026-12-11T21:54:45.662Z",
+  "addresses": {
+    "settings": "addr_test1wqmzfjzfdmpgq2gzs3zj4dg448urz2hqalk65n8gty6e00cacjprm",
+    "settingsPolicy": "3624c8496ec280290284452ab515a9f8312ae0efedaa4ce8593597bf",
+    "market": "addr_test1wrazv42x5lrztv8x6zcgj8wapfhtwy7tynuwpsuq0kv7jugl8ds59",
+    "marketPolicy": "fa265546a7c625b0e6d0b0891ddd0a6eb713cb24f8e0c3807d99e971",
+    "account": "addr_test1wzmjptatuypng3wy9g2ss8dfpkn7ckllzk73mapdl53dngg6w4fel",
+    "accountScriptHash": "b720afabe1033445c42a15081da90da7ec5bff15bd1df42dfd22d9a1",
+    "tusdPolicy": "e3b7948ecdc2dfb7b81c8b6749cc88c79fc786748812d04ed7efb516"
+  }
+}

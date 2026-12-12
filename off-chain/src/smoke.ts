@@ -1,0 +1,131 @@
+import { pubKeyAddress, serializeAddressObj } from "@meshsdk/core";
+
+import { generateKeyPair, signTxHash } from "./oracle/sign.js";
+
+// A player, played by a script: it drives a running operator service over its
+// HTTP API exactly as the web app does. A new key pair is the wallet (as the
+// app's in-browser wallet is), another is the trading key. Nothing here knows
+// the chain: every transaction is built by the service and only signed here.
+//
+//   npx tsx src/cli.ts smoke [url] [trades]
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const TUSD = 1_000_000n;
+const show = (amount: string | bigint) => (Number(BigInt(amount)) / 1e6).toFixed(2);
+
+export async function smoke(
+  url: string,
+  options: { trades?: number; log?: (line: string) => void } = {},
+): Promise<void> {
+  const log = options.log ?? console.log;
+  const trades = options.trades ?? 3;
+
+  const call = async (path: string, body?: unknown): Promise<{ status: number; body: any }> => {
+    const response = await fetch(`${url}${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: body === undefined ? undefined : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const ok = async (path: string, body?: unknown) => {
+    const result = await call(path, body);
+    if (result.status !== 200) {
+      throw new Error(`${path} answered ${result.status}: ${JSON.stringify(result.body.error ?? result.body)}`);
+    }
+    return result.body;
+  };
+  /** Sign and send, signing again when the service rebuilt the transaction. */
+  const signed = async (path: string, id: string, txHash: string, secretKey: string, wallet: boolean) => {
+    let hash = txHash;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const signature = signTxHash(secretKey, hash);
+      const result = await call(path, wallet ? { id, signatures: [signature] } : { id, ...signature });
+      if (result.status === 200) return result.body;
+      if (result.status === 409 && result.body.error?.code === "REBUILD") {
+        hash = result.body.draft.txHash;
+        continue;
+      }
+      throw new Error(`${path} answered ${result.status}: ${JSON.stringify(result.body.error)}`);
+    }
+    throw new Error(`${path}: rebuilt too many times`);
+  };
+  const until = async <T>(what: string, read: () => Promise<T>, done: (value: T) => boolean, seconds: number) => {
+    const deadline = Date.now() + seconds * 1000;
+    for (;;) {
+      const value = await read();
+      if (done(value)) return value;
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}`);
+      await wait(2_000);
+    }
+  };
+
+  const config = await ok("/v1/config");
+  const networkId = config.network === "mainnet" ? 1 : 0;
+  const block = Math.max(config.blockTimeMs, 2_000) / 1000;
+  log(`Service on ${config.network}, prices from ${config.priceSource}.`);
+
+  const walletKey = generateKeyPair();
+  const session = generateKeyPair();
+  const owner = walletKey.keyHash;
+  const address = serializeAddressObj(pubKeyAddress(owner), networkId);
+  const balance = () => ok(`/v1/balance?owner=${owner}&address=${address}`);
+  const walletTx = async (action: string, params: Record<string, unknown>) => {
+    const draft = await ok("/v1/tx/build", { action, params, wallet: { changeAddress: address } });
+    return signed("/v1/tx/submit", draft.id, draft.txHash, walletKey.secretKey, true);
+  };
+  log(`Player ${address}`);
+
+  const faucet = await ok("/v1/faucet", { address });
+  log(`Faucet: ${show(faucet.tusd)} tUSD in ${faucet.txHash}`);
+  // The wallet pays the fee and the collateral of its own transactions, so
+  // its ADA has to be in a block first.
+  await until("the faucet's ADA", balance, (b) => BigInt(b.wallet.lovelace) >= 5_000_000n, block * 30);
+
+  const fund = await walletTx("account.fund", {
+    amount: (100n * TUSD).toString(),
+    session: { keyHash: session.keyHash, expiry: Date.now() + 3_600_000 },
+  });
+  log(`Trading account funded with 100.00 tUSD in ${fund.txHash}`);
+
+  const duration = config.durations[0].seconds as number;
+  const ids: string[] = [];
+  const started = Date.now();
+  for (let i = 0; i < trades; i++) {
+    const feed = config.feeds[i % config.feeds.length].id as string;
+    const side = i % 2 === 0 ? "higher" : "lower";
+    const quote = await ok("/v1/trade", { owner, feed, side, stake: (5n * TUSD).toString(), duration });
+    const { position } = await signed("/v1/trade/sign", quote.id, quote.txHash, session.secretKey, false);
+    ids.push(position.id);
+    log(`  tap ${i + 1}: ${feed} ${side} 5.00 at ${position.strike}, ends ${new Date(position.expiry).toISOString()}`);
+  }
+  log(`${trades} one-tap trade(s) sent in ${((Date.now() - started) / 1000).toFixed(1)} s, none waiting for a block.`);
+
+  const positions = async () => (await ok(`/v1/positions?owner=${owner}`)) as { open: any[]; closed: any[] };
+  await until("the trades to confirm", positions, (list) => list.open.every((p) => p.state !== "sending"), block * 30);
+  log("All trades are in a block. Waiting for the rounds to end and the keeper to settle ...");
+  const closed = await until(
+    "settlement",
+    positions,
+    (list) => ids.every((id) => list.closed.some((p) => p.id === id)),
+    duration * 2 + block * 30,
+  );
+  let expected = 100n * TUSD;
+  for (const position of closed.closed) {
+    expected -= BigInt(position.stake);
+    if (position.state === "won") expected += BigInt(position.payout);
+    if (position.state === "tie" || position.state === "refunded") expected += BigInt(position.stake);
+    log(`  ${position.feed} ${position.side}: ${position.state} (strike ${position.strike}, close ${position.closePrice}) in ${position.closeTx}`);
+  }
+  await until("the account balance", balance, (b) => b.account.tusd === expected.toString(), block * 30);
+  log(`Trading account now holds ${show(expected)} tUSD, as the results say.`);
+
+  const withdrawn = await walletTx("account.withdraw", { amount: "all" });
+  await until("the withdrawal", balance, (b) => b.account.tusd === "0", block * 30);
+  const end = await balance();
+  log(`Withdrew everything in ${withdrawn.txHash}. Wallet: ${show(end.wallet.tusd)} tUSD.`);
+  if (BigInt(end.wallet.tusd) !== BigInt(faucet.tusd) - 100n * TUSD + expected) {
+    throw new Error("The wallet does not hold what the results say it should");
+  }
+  log("OK");
+}

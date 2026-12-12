@@ -1,7 +1,7 @@
 {
   "name": "caoption-off-chain",
   "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for caoption — importable as a library",
+  "description": "Tick: the off-chain protocol library and operator service of caoption (transactions, oracle, API, keeper)",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -31,11 +31,13 @@
     "prestart": "npm run bundle-blueprint",
     "start": "tsx src/cli.ts",
     "pretest": "npm run bundle-blueprint",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --passWithNoTests --no-file-parallelism"
   },
   "dependencies": {
     "@contracts-library/meshjs": "0.2.0",
     "@meshsdk/core": "2.0.1",
+    "@noble/curves": "1.9.7",
+    "@noble/hashes": "1.8.0",
     "dotenv": "^16.4.0"
   },
   "devDependencies": {
