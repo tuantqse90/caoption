@@ -23,11 +23,11 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 
 | | |
 |---|---|
-| **Live** | [caoption.nerfdev.com](https://caoption.nerfdev.com) on preprod. 24 transactions of the deployed instance are linked on this page: its deployment, a whole session, the pause switch. |
+| **Live** | [caoption.nerfdev.com](https://caoption.nerfdev.com) on preprod. 36 transactions are linked on this page, 30 of them of the deployed instance: its deployment, a whole session, the security review's attack replayed, the protocol's fee collected, the pause switch. |
 | **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 8 vault actions, one more that closes a position without the vault, 15 parameters. |
 | **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
 | **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
-| **Tests** | 266 validator tests, 147 off-chain, 157 frontend, and 3 end-to-end runs on a throwaway devnet. One command: `just test`. |
+| **Tests** | 266 validator tests, 162 off-chain, 157 frontend, and 3 end-to-end runs on a throwaway devnet. One command: `just test`. |
 | **Specified** | [`spec/tick.md`](spec/tick.md): 17 transactions, 13 invariants, and the known limits. |
 | **Run it** | `just frontend`. On preprod with nothing to set up: `API_URL=https://caoption.nerfdev.com just frontend` |
 
@@ -38,13 +38,13 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | Requirement | Where it is met |
 |-------------|-----------------|
 | The first commit is the cardano-init scaffold | [`1840eb0`](https://github.com/tuantqse90/caoption/commit/1840eb0a596cb6ff22df99da0dd899a70d6c2222), 11 December 2026, 19:15 UTC. What remains of it is listed under [Credits](#credits-and-pre-existing-code). |
-| contracts-library is used | The protocol's 15 parameters and its pause switch are a Settings instance: read on chain as a reference input, changed off chain through `@contracts-library/meshjs`. See [contracts-library](#contracts-library-beta). |
+| contracts-library is used | The protocol's 15 parameters, the pause switch among them, are a Settings instance: read on chain as a reference input, changed off chain through `@contracts-library/meshjs`. See [contracts-library](#contracts-library-beta). |
 | Validators deployed on preprod, with addresses and policy IDs | [Deployed on preprod](#deployed-on-preprod) |
 | A frontend started by one documented command | [`just frontend`](#just-frontend), with [`.env.example`](.env.example) for your own preprod provider key (Blockfrost or Demeter) |
 | `just build` and `just test` pass, devnet end-to-end included | [Tests](#tests) |
-| Tests of our own validators | 151 Aiken tests in [`on-chain/lib/tick/`](on-chain/lib/tick/) and [`on-chain/validators/tusd.ak`](on-chain/validators/tusd.ak) |
+| Tests of our own validators | 266 Aiken tests in [`on-chain/lib/tick/`](on-chain/lib/tick/) and [`on-chain/validators/tusd.ak`](on-chain/validators/tusd.ak), listed by the [attack each refuses](#attacks-and-the-tests-that-refuse-them) |
 | Pre-existing and open-source code identified | [Credits and pre-existing code](#credits-and-pre-existing-code) |
-| A pitch that shows the possible profitability | [`pitch.pdf`](pitch.pdf): the margin, the measured cost of a trade and the risk are on page 7 |
+| A pitch that shows the possible profitability | [`pitch.pdf`](pitch.pdf): what a win pays, what the protocol takes and the risk are on page 7. The same figures are on this page: [What a win pays](#what-a-win-pays), [What the protocol takes](#what-the-protocol-takes) |
 | Team and overview | This page |
 
 ### Team
@@ -169,13 +169,13 @@ Five things a fast options market needs and a UTxO chain does not give for free.
 
 ## Architecture
 
-Fourteen diagrams, from the whole system down to a single transaction:
+Fifteen diagrams, from the whole system down to a single transaction:
 
 | View | Where |
 |------|-------|
 | The whole system | [System map](#system-map), and [how it is built, tested and started](#build-test-and-run) |
 | What is on chain | [Tokens and the vault's actions](#on-chain-one-script-one-place-where-rules-run), [the data model](#the-data-model), [the oracle's two signatures](#the-oracle-twice) |
-| Single transactions | [Open](#open-a-one-tap-trade-as-the-ledger-sees-it) and [Settle](#settle-a-batch-in-one-transaction) as the ledger sees them, and [every transaction of the protocol](#every-transaction) |
+| Single transactions | [Open](#open-a-one-tap-trade-as-the-ledger-sees-it), [Settle](#settle-a-batch-in-one-transaction) and [Decide](#decide-a-result-nobody-can-hold-up) as the ledger sees them, and [every transaction of the protocol](#every-transaction) |
 | Flows | [One tap](#one-tap-step-by-step), [transaction chaining](#tap-again-transaction-chaining), [the keeper](#the-keeper) |
 | Lifecycles | [A trade](#a-trades-life-on-chain-and-on-screen), [a withdrawal](#the-vault-two-prices-and-notice), [a change of Settings](#contracts-library-beta) |
 | At run time | [The operator service and how it is hosted](#the-operator-service), [the web app's layers](#the-web-app) |
@@ -198,7 +198,7 @@ flowchart TB
     SVC["service<br/>quotes, drafts,<br/>signatures, faucet"]
     ORA["oracle<br/>price source,<br/>Ed25519 signer"]
     OVL["chain<br/>overlay of unconfirmed<br/>transactions"]
-    KEEP["keeper<br/>settle, refund,<br/>pay withdrawals"]
+    KEEP["keeper<br/>settle, decide, refund,<br/>pay withdrawals,<br/>collect fees"]
     LIB["protocol library<br/>one method<br/>per transaction"]
     API --> SVC
     ORA --> SVC
@@ -260,15 +260,15 @@ flowchart LR
   end
   subgraph TEST["just test, in this order"]
     direction LR
-    T0["on-chain build<br/>the blueprint"] --> T1["on-chain<br/>151 Aiken tests"]
-    T1 --> T2["off-chain<br/>134 unit tests"]
-    T2 --> T3["frontend<br/>152 unit tests"]
-    T3 --> T4["devnet<br/>a throwaway Yaci chain,<br/>2 end-to-end runs"]
+    T0["on-chain build<br/>the blueprint"] --> T1["on-chain<br/>266 Aiken tests"]
+    T1 --> T2["off-chain<br/>162 unit tests"]
+    T2 --> T3["frontend<br/>157 unit tests"]
+    T3 --> T4["devnet<br/>a throwaway Yaci chain,<br/>3 end-to-end runs"]
   end
   BUILD ~~~ TEST
 ```
 
-The blueprint is the only thing one build hands to the next; the frontend build needs neither of the others. `just test` builds the blueprint, runs each component's tests, then starts a throwaway devnet, runs the two end-to-end tests against it and tears it down, whatever the result.
+The blueprint is the only thing one build hands to the next; the frontend build needs neither of the others. `just test` builds the blueprint, runs each component's tests, then starts a throwaway devnet, plays the three end-to-end runs against it and tears it down, whatever the result.
 
 `just frontend` finds what there is to talk to:
 
@@ -293,7 +293,7 @@ The `market` script plays every role of the market, so nothing depends on anothe
 
 | Token under the `market` policy | Role |
 |-------|------|
-| `VAULT` | State token. Minted once, with a seed UTxO. The UTxO that holds it is the vault: the free tUSD, and a datum of two numbers, `shares` and `reserved`. |
+| `VAULT` | State token. Minted once, with a seed UTxO. The UTxO that holds it is the vault: the providers' free tUSD and the protocol's fees, and a datum of three numbers, `shares`, `reserved` and `fees`. |
 | `TICK-LP` | A share of the vault. |
 | `POS` | Marks an open position: a UTxO holding the trader's stake and the vault's reserve (the winnings), with the trade in its datum. Burnt when the vault closes it, or takes in what a position closed without the vault left behind. |
 | `WDR` | Marks a withdrawal request: a UTxO holding the shares that are leaving. Burnt when it is paid or cancelled. |
@@ -337,6 +337,7 @@ classDiagram
     <<holds VAULT>>
     shares Int
     reserved Int
+    fees Int
   }
   class Position {
     <<holds POS>>
@@ -382,6 +383,7 @@ classDiagram
     Refund(vault_out, payouts_from)
     Close()
     Decide(price, payout_out, rest_out)
+    Collect(vault_out)
   }
   class SignedPrice {
     feed ByteArray
@@ -411,6 +413,8 @@ classDiagram
     refund_delay_ms
     withdraw_delay_ms
     auto_pay_max_bps
+    protocol_fee_bps
+    treasury VerificationKeyHash
   }
   MarketDatum *-- VaultState
   MarketDatum *-- Position
@@ -430,17 +434,17 @@ Every UTxO at the market script carries a `MarketDatum`, and the token it holds 
 ```mermaid
 flowchart LR
   subgraph INPUTS["Inputs"]
-    V0["Vault<br/>VAULT + free tUSD<br/>datum: shares, reserved<br/>redeemer: Open"]
+    V0["Vault<br/>VAULT + tUSD<br/>datum: shares, reserved, fees<br/>redeemer: Open"]
     A0["Trading account<br/>tUSD + ADA<br/>datum: owner, trading key, expiry<br/>redeemer: Trade"]
     O0["Operator<br/>ADA for the fee"]
   end
   subgraph REFS["Reference inputs"]
-    R1["Settings<br/>parameters, pause flag,<br/>oracle key"]
+    R1["Settings<br/>parameters, pause flag,<br/>oracle key, fee rate"]
     R2["market and account<br/>reference scripts"]
   end
   TX{{"Open<br/>mints one POS<br/>signed by the trading key,<br/>the oracle and the operator<br/>valid only while the quote is fresh"}}
   subgraph OUTPUTS["Outputs"]
-    V1["Vault<br/>free tUSD less the reserve<br/>reserved plus the reserve"]
+    V1["Vault<br/>tUSD less the reserve<br/>reserved plus the reserve<br/>fees plus the protocol's fee"]
     P1["Position<br/>POS + stake + reserve<br/>datum: owner, payout, feed, side,<br/>strike, opened_at, expiry"]
     A1["Trading account<br/>what is left,<br/>same address and datum"]
     O1["Operator change"]
@@ -456,7 +460,7 @@ flowchart LR
   TX --> O1
 ```
 
-Two validators run. `market` checks the vault's side: the reserve, the limits, the oracle's signature, the timing. `account` checks the trader's side, over the whole transaction: the tUSD that left the account equals the stakes of positions that hold the market's `POS`, belong to the account's owner and pay back to this address with this datum, and no ADA left. The two scripts are stored once as reference scripts, so a trade carries a pointer to them, not their code.
+Two validators run. `market` checks the vault's side: the reserve, the protocol's fee, the limits, the oracle's signature, the timing. `account` checks the trader's side, over the whole transaction: the tUSD that left the account equals the stakes of positions that hold the market's `POS`, belong to the account's owner and pay back to this address with this datum, and no ADA left. The two scripts are stored once as reference scripts, so a trade carries a pointer to them, not their code.
 
 #### Settle: a batch in one transaction
 
@@ -525,7 +529,7 @@ flowchart LR
 #### Every transaction
 
 <details>
-<summary>The sixteen transactions of the protocol: inputs, mint, outputs, signers</summary>
+<summary>The seventeen transactions of the protocol: inputs, mint, outputs, signers</summary>
 
 | Transaction | Inputs | Mint | Outputs | Signed by |
 |-------------|--------|------|---------|-----------|
@@ -544,6 +548,7 @@ flowchart LR
 | Settle | vault (`Settle`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
 | Decide | one position (`Decide`); Settings as reference | none | the trader's payout when there is one, the vault's part with the position token and a `DecidedState` datum | keeper |
 | Refund | vault (`Refund`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position refunded | keeper |
+| Collect fees | vault (`Collect`); Settings as reference | none | vault, the fees to wherever the treasury sends them | treasury |
 | Pause, unpause, change parameters | Settings | none | Settings (propose, then apply) | operator |
 
 </details>
@@ -559,7 +564,7 @@ The oracle key takes part in a trade at two moments, in two different ways:
 | When | What the oracle signs | How the validator checks it |
 |------|----------------------|-----------------------------|
 | The trade opens | The opening transaction itself. The service signs only a transaction whose strike is its price at `opened_at`. | `Open` requires the oracle's key hash among the transaction's signatories, and bounds the quote's age. |
-| The round ends | A message, with Ed25519: `"TICK" ‖ len(feed), 1 byte ‖ feed ‖ time, 8 bytes ‖ price, 8 bytes`. | `Settle` verifies every price in its redeemer against the key in the Settings, and uses the one whose feed and time are the position's. |
+| The round ends | A message, with Ed25519: `"TICK" ‖ len(feed), 1 byte ‖ feed ‖ time, 8 bytes ‖ price, 8 bytes`. | `Settle` and `Decide` verify every price in their redeemer against the key in the Settings, and use the one whose feed and time are the position's. |
 
 The first fixes the entry price at the tap. The second decides the trade, and lets anyone settle it. Off chain, the price source is polled into a per-second history, so the price of any expiry in the last hours can be signed; after a restart the service looks that second up in the exchange's one-second candles.
 
@@ -651,20 +656,23 @@ These are the states the app shows (the API calls them `sending`, `open`, `settl
 flowchart TD
   PASS(["Each pass of the keeper"]) --> EXP{"Open positions<br/>past their expiry?"}
   PASS --> DUE{"Withdrawal requests<br/>that are due?"}
+  PASS --> FEES{"Protocol fees<br/>waiting in the vault?"}
   EXP -- "the oracle has the price<br/>of that instant" --> SETTLE["Settle<br/>up to 6 positions,<br/>signed prices in the redeemer"]
   EXP -- "priced, and a settlement<br/>of it did not land,<br/>or 90 s have passed" --> DECIDE["Decide<br/>one position,<br/>no vault in the transaction"]
   EXP -- "no price, and the<br/>refund delay has passed" --> REFUND["Refund<br/>stakes back to traders,<br/>reserves back to the vault"]
   DECIDE -. "what it left for the vault<br/>rides in with the next Settle" .-> SETTLE
   DUE -- "at most 1% of the<br/>vault is reserved" --> PAY["Withdraw<br/>up to 4 requests,<br/>oldest first"]
   DUE -- "more is reserved" --> HOLD["Wait for a quieter moment.<br/>Only the owner can take it now."]
+  FEES -- "COLLECT_FEES_AT has gathered,<br/>and the operator's key<br/>is the treasury" --> COLLECT["Collect<br/>the fees to the treasury,<br/>nothing else moves"]
   SETTLE --> SUBMIT["Submit on top of the overlay.<br/>The operator pays the fee."]
   DECIDE --> SUBMIT
   REFUND --> SUBMIT
   PAY --> SUBMIT
+  COLLECT --> SUBMIT
   SUBMIT -- "no block before its validity ran out,<br/>or someone else spent the vault first" --> AGAIN(["Nothing moved: the next pass tries again"])
 ```
 
-The keeper is a loop in the operator service, and it holds no special right: `Settle`, `Refund` and `Withdraw` check prices, times and amounts, never who submits. Anyone holding a signed price can settle, and anyone can refund, or pay a due request while the vault is quiet. The keeper is there so that nobody has to: a win arrives in the trading account and a withdrawal in the wallet without another signature. A request the keeper has failed to pay three times is left to its owner.
+The keeper is a loop in the operator service, and where a trader or a provider is paid it holds no special right: `Settle`, `Decide`, `Refund` and `Withdraw` check prices, times and amounts, never who submits. Anyone holding a signed price can settle, and anyone can refund, or pay a due request while the vault is quiet. The keeper is there so that nobody has to: a win arrives in the trading account and a withdrawal in the wallet without another signature. A request the keeper has failed to pay three times is left to its owner. The one thing it does under a key is `Collect`: when the operator's key is the instance's treasury, it takes the protocol's fees out once `COLLECT_FEES_AT` tUSD have gathered (100 by default), and that signature moves nothing else.
 
 A settlement is the one thing the keeper does that somebody gains by stopping, so it is not left to luck. The batch through the vault is the normal path: one transaction for up to six positions. A position whose settlement did not land, because someone spent the vault first, because a node refused it, or because its validity ran out, is not put in another batch. It is closed on its own with [`Decide`](#decide-a-result-nobody-can-hold-up), and so is any priced position still open 90 seconds after its expiry (15 on a devnet). A settlement that finds its position already closed, by anyone who held the signed price, is dropped as soon as a transaction in a block is seen to have spent that position, and the result is recorded from the oracle's price. And a transaction the ledger refuses, when it stands on nothing of the service's own that is still waiting, is given up after 45 seconds, not at the end of its validity: nothing built behind it waits longer than that. What those leave for the vault goes in with the next settlement, or after a minute in a transaction made for it. A priced position still open three minutes after its expiry is written to the log as an alert, and `GET /v1/health` reports how many are waiting and how many are late (`settlement.late`, which should be 0). With `refund_delay_ms` at hours, that is a signal with time to act on.
 
@@ -771,11 +779,13 @@ One Node process ([`off-chain/`](off-chain/)). It holds the oracle key and a wal
 | [`protocol/settings.ts`](off-chain/src/protocol/settings.ts) | The contracts-library Settings: launch, propose, apply, decode. |
 | [`oracle/`](off-chain/src/oracle/) | Price sources (Binance spot, or a seeded random walk), a per-second history so the price of any expiry in the last hours can be signed, and the signer. |
 | [`service/chain.ts`](off-chain/src/service/chain.ts) | The overlay of unconfirmed transactions, and the check that gives one up when someone else has spent the vault under it. |
-| [`service/service.ts`](off-chain/src/service/service.ts) | Quotes, drafts and signatures; the faucet; the keeper, which settles in batches, closes without the vault what a batch missed, refunds, and pays the withdrawals that are due. |
+| [`service/service.ts`](off-chain/src/service/service.ts) | Quotes, drafts and signatures; the faucet; the keeper, which settles in batches, closes without the vault what a batch missed, refunds, pays the withdrawals that are due, and collects the protocol's fees. |
+| [`service/payout.ts`](off-chain/src/service/payout.ts) | What a win pays on each market: the stakes of its last hour that reached a block, and the step of the band they put the rate on. See [What a win pays](#what-a-win-pays). |
 | [`service/performance.ts`](off-chain/src/service/performance.ts) | The vault's record: share price samples, the yearly figure, the last day of trades. |
 | [`service/social.ts`](off-chain/src/service/social.ts) | Names and pictures, the feed of what everybody does, the leaderboard. |
 | [`service/bots.ts`](off-chain/src/service/bots.ts) | The house bots: demo traders and a liquidity bot, off unless asked for. See [below](#players-the-feed-and-the-house-bots). |
 | [`service/limits.ts`](off-chain/src/service/limits.ts) | Rationing of what the operator pays for, on a public network: 30 faucet grants an hour and 3 per caller, a burst of 10 one-tap trades per owner and one more every 20 seconds, and 200 ADA kept back for settlements and refunds. |
+| [`service/setup.ts`](off-chain/src/service/setup.ts) | The first run: it stands in the API's place while the operator wallet waits for funds and the instance is deployed, and answers `GET /v1/health` with what the service is waiting for. |
 | [`service/api.ts`](off-chain/src/service/api.ts) | The HTTP server. |
 
 | Call | What it is for |
@@ -813,7 +823,7 @@ Between runs it keeps only its trade history, the vault's share price record, an
 flowchart LR
   subgraph UI["ui/"]
     direction TB
-    SCREENS["Shell, Trade, Screens, Sheets"]
+    SCREENS["Shell, Trade, Screens, Sheets,<br/>Social, Setup"]
     CHART["Chart, chart-draw<br/>canvas, no charting library"]
   end
   STORE["store/<br/>one Store: state,<br/>trade and vault flows"]
@@ -828,7 +838,7 @@ flowchart LR
     BW["wallet/browser<br/>a key in this browser"]
     TK["lib/keys<br/>the trading key"]
   end
-  LIB["lib/<br/>money, expiry grid, candles,<br/>indicators, vault maths"]
+  LIB["lib/<br/>money, expiry grid, candles,<br/>indicators, vault maths, win rates"]
   UI --> STORE
   STORE --> API
   STORE --> SIGN
@@ -877,6 +887,8 @@ A market nobody else seems to be on is a dull one, so what everybody does is on 
 | Transaction chaining in the service | One vault UTxO becomes a queue, not a limit of one trade per block. |
 | Two prices for liquidity, and no price from the oracle | Entering and leaving cannot take part of a result from those who stay, and both work with the oracle offline. |
 | Withdrawal by request, with a notice longer than the longest trade | Traders can count on the vault for the next round. |
+| What a win pays steps up with a market's volume, inside a band the validator holds | A thin margin is safe only over many trades. The rate is the operator's quote; the reserve it puts in the position is what the validator checks. |
+| The protocol's fee is a part of the stake, paid by the vault and counted apart in its datum | The trader gets what the ticket said, the protocol earns on volume and carries no risk, and no figure of the providers' counts money that is not theirs. |
 | Parameters in a Settings UTxO, read as a reference input | Parameters and the pause change without redeploying, and reading them does not contend with trades. |
 | The pause blocks `Open` and nothing else | A switch that can stop new risk and can never trap funds. |
 | The browser never builds a transaction | The frontend carries no chain code and no provider key. The HTTP contract is the seam. |
@@ -1053,7 +1065,7 @@ Not vulnerabilities: what the validators leave to trust or to the service, and s
 
 ## contracts-library (beta)
 
-The protocol's parameters live in a **Settings** instance of IOG's [contracts-library](https://github.com/input-output-hk/contracts-library), read by the `market` validator as a reference input: the oracle key, the payout band, stake limits, the vault's exposure cap, timing limits, the notice a withdrawal gives, and `pause_protocol`. A proposed change counts for nothing until it is applied: the validator reads only the `current` value.
+The protocol's parameters live in a **Settings** instance of IOG's [contracts-library](https://github.com/input-output-hk/contracts-library), read by the `market` validator as a reference input: the oracle key, the payout band, stake limits, the vault's exposure cap, timing limits, the notice a withdrawal gives, the protocol's fee and the treasury key that collects it, and `pause_protocol`. A proposed change counts for nothing until it is applied: the validator reads only the `current` value.
 
 ```mermaid
 flowchart LR
@@ -1064,12 +1076,13 @@ flowchart LR
   SU -. "payout_min_bps" .-> A1["Deposit"]
   SU -. "withdraw_delay_ms" .-> A2["Request"]
   SU -. "auto_pay_max_bps" .-> A3["Withdraw"]
-  SU -. "pause, oracle key,<br/>limits, timing" .-> A4["Open"]
-  SU -. "oracle key" .-> A5["Settle"]
+  SU -. "pause, oracle key, limits,<br/>timing, protocol_fee_bps" .-> A4["Open"]
+  SU -. "oracle key" .-> A5["Settle, Decide"]
   SU -. "refund_delay_ms" .-> A6["Refund"]
+  SU -. "treasury" .-> A7["Collect"]
 ```
 
-The Settings UTxO is launched once: a seed UTxO is spent, and the settings NFT is minted and locked with the parameters. A change takes two transactions signed by the Settings key, `propose` and `apply`, with the apply delay between them (none on this instance). Each vault action reads only the parameters it needs, from the `current` value; `Cancel` reads none.
+The Settings UTxO is launched once: a seed UTxO is spent, and the settings NFT is minted and locked with the parameters. A change takes two transactions signed by the Settings key, `propose` and `apply`, with the apply delay between them (none on this instance). Each action reads only the parameters it needs, from the `current` value; `Cancel` reads none.
 
 - On-chain: `input-output-hk/contracts-library-aiken` v0.1.0 (`get_settings_datum`) in [`on-chain/lib/protocol_settings.ak`](on-chain/lib/protocol_settings.ak).
 - Off-chain: `@contracts-library/meshjs` 0.2.0 launches Settings and builds the propose and apply transactions, in [`off-chain/src/protocol/settings.ts`](off-chain/src/protocol/settings.ts). The Settings validator ships precompiled in that package, so it is not in `blueprint/plutus.json`.
@@ -1077,6 +1090,7 @@ The Settings UTxO is launched once: a seed UTxO is spent, and the settings NFT i
 ```bash
 just -f off-chain/Justfile pause      # propose pause_protocol = true, then apply it
 just -f off-chain/Justfile unpause
+just -f off-chain/Justfile set protocolFeeBps 50   # any other parameter, the same way: propose, then apply
 ```
 
 A pause stops new trades only. Open positions still settle, refunds still work, and liquidity providers and traders can still withdraw, so a pause never traps funds. The library is pre-release and not audited: its behavior and script hashes may change between v0.x versions, so the Aiken and npm packages are pinned and bumped together.
@@ -1156,10 +1170,10 @@ The same script, on the previous instance earlier that day, showed the keeper ho
 
 | Where | What | Run |
 |-------|------|-----|
-| `on-chain/` | 151 Aiken tests of our validators: 108 of the market, 23 of the trading account, 8 of the arithmetic, 7 of the oracle's proof, 5 of the stablecoin. Every action's happy path and the attacks on it, as listed under [Security](#attacks-and-the-tests-that-refuse-them). | `just test-on-chain` |
-| `off-chain/` | 134 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature, what the service answers while it sets up a first instance, and the order its environment files are read in. | `just test-off-chain` |
-| `frontend/` | 152 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client, and waiting for a service that is still setting up. | `just test-frontend` |
-| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, the win rate stepping up with the stakes that landed and a trade refused because its page showed a rate the market no longer pays, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. | `just test-integration` |
+| `on-chain/` | 266 Aiken tests of our validators: 175 of the market, 44 of the protocol's fee, 24 of the trading account, 11 of the arithmetic, 7 of the oracle's proof, 5 of the stablecoin. Every action's happy path and the attacks on it, as listed under [Security](#attacks-and-the-tests-that-refuse-them). | `just test-on-chain` |
+| `off-chain/` | 162 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the protocol's fee and its bounds, the vault's record (APY, the last day, the fee on every stake), what a win pays at each volume, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, when the overlay gives up a transaction that someone else outran, whose position someone else closed, or that the ledger refuses, and when it must not, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, the house bots against a service that checks every signature, what the service answers while it sets up a first instance, and the order its environment files are read in. | `just test-off-chain` |
+| `frontend/` | 157 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, what a win pays and the rate promised on the ticket, the protocol's fee and its collection in the simulation, signed profiles, the feed and the leaderboard, the HTTP client, and waiting for a service that is still setting up. | `just test-frontend` |
+| devnet | Three end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), positions closed without the vault and taken in by it afterwards, pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice; and at the end the protocol's fee: turned on through Settings, set aside when a position opens, refused to anyone but the treasury key, and collected by it. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, the win rate stepping up with the stakes that landed and a trade refused because its page showed a rate the market no longer pays, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself, the protocol's fees counted apart from the vault's value and taken out by the keeper; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. The **attack of the security review**: a stranger's deposit takes the vault from under the keeper's settlement, and the keeper closes the position at its price in a transaction that spends no vault; then a stranger closes a second position with the oracle's price before the keeper does, and the keeper drops its own settlement, records the result and takes in what was left. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
 
@@ -1183,9 +1197,9 @@ caoption/
 
 | Component | Size |
 |-----------|------|
-| `on-chain/` | About 1,300 lines of validators and rules, and 2,000 of tests and fixtures. |
-| `off-chain/` | About 9,400 lines of TypeScript, 2,400 of them tests. |
-| `frontend/` | About 11,900 lines of TypeScript and 2,800 of CSS, 2,100 of them tests. |
+| `on-chain/` | About 1,600 lines of validators and rules, and 3,600 of tests and fixtures. |
+| `off-chain/` | About 12,300 lines of TypeScript, 4,000 of them tests. |
+| `frontend/` | About 12,900 lines of TypeScript and 3,000 of CSS, 2,700 of them tests. |
 
 The folders cardano-init generated (`on-chain/`, `off-chain/`, `devnet/`, `blueprint/`, `spec/`) are where it put them. Three were added: `frontend/`, a component like the others with its own `Justfile` (`build`, `test`, `clean`, `dev`); `docs/`, the build briefs, the screenshots and the source of the pitch; and `deploy/`, how the hosted instance runs. The last two are not needed to build, test or run the project.
 
