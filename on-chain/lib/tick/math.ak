@@ -44,6 +44,24 @@ pub fn reserve_ok(stake: Int, reserve: Int, min_bps: Int, max_bps: Int) -> Bool 
   reserve * 10_000 >= stake * min_bps && reserve * 10_000 <= stake * max_bps
 }
 
+/// The most the protocol may take of a stake, whatever the Settings say: 2%.
+pub const max_protocol_fee_bps = 200
+
+/// The protocol's fee on a stake, rounded down.
+pub fn protocol_fee(stake: Int, fee_bps: Int) -> Int {
+  stake * fee_bps / 10_000
+}
+
+/// May the protocol take `fee` of a position of `stake` and `reserve`? The
+/// rate is within its cap, and the fee is at most the vault's margin on the
+/// position at even odds, `(stake - reserve) / 2`: no setting makes the vault
+/// pay the protocol more than a trade is expected to bring it.
+pub fn fee_ok(stake: Int, reserve: Int, fee: Int, fee_bps: Int) -> Bool {
+  fee_bps >= 0 && fee_bps <= max_protocol_fee_bps && (
+    fee == 0 || fee * 2 <= stake - reserve
+  )
+}
+
 /// Is the vault's exposure within its cap?
 pub fn exposure_ok(reserved: Int, nav: Int, max_bps: Int) -> Bool {
   reserved * 10_000 <= nav * max_bps
@@ -140,5 +158,40 @@ test outcomes() {
     outcome(Lower, 100, 101, 10, 8) == (0, 18),
     outcome(Higher, 100, 100, 10, 8) == (10, 8),
     outcome(Lower, 100, 100, 10, 8) == (10, 8),
+  }
+}
+
+test protocol_fee_rounds_down() {
+  and {
+    // 0.5% of 10.
+    protocol_fee(10_000_000, 50) == 50_000,
+    // 0.5% of 199 units is 0.995: nothing.
+    protocol_fee(199, 50) == 0,
+    protocol_fee(200, 50) == 1,
+    protocol_fee(10_000_000, 0) == 0,
+  }
+}
+
+test fee_is_capped() {
+  and {
+    fee_ok(10_000_000, 9_000_000, 200_000, 200),
+    // 2.01% is over the cap, whatever the margin.
+    !fee_ok(10_000_000, 7_000_000, 201_000, 201),
+    !fee_ok(10_000_000, 9_000_000, 0, -1),
+  }
+}
+
+test fee_is_at_most_the_margin_at_even_odds() {
+  and {
+    // A win pays 95%: the vault's margin on 10 is 0.25, and so is the most
+    // the protocol may take.
+    fee_ok(10_000_000, 9_500_000, 200_000, 200),
+    fee_ok(10_000_000, 9_500_000, 250_000, 200),
+    !fee_ok(10_000_000, 9_500_000, 250_001, 200),
+    // A win pays 99%: 0.5% would be all the margin and 1% more than it.
+    fee_ok(10_000_000, 9_900_000, 50_000, 50),
+    !fee_ok(10_000_000, 9_900_000, 100_000, 100),
+    // No fee is always fine, even where the vault has no margin.
+    fee_ok(10_000_000, 10_000_000, 0, 0),
   }
 }

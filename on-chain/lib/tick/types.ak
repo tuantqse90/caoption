@@ -53,8 +53,10 @@ pub type Withdrawal {
 /// The datum of every UTxO at the market script.
 pub type MarketDatum {
   /// The one vault UTxO, marked by the state token. `reserved` is the sum of
-  /// the reserves locked in open positions.
-  VaultState { shares: Int, reserved: Int }
+  /// the reserves locked in open positions. `fees` is the part of the
+  /// stablecoin it holds that is the protocol's, waiting to be collected: it
+  /// is no part of the vault's worth.
+  VaultState { shares: Int, reserved: Int, fees: Int }
   /// An open position, marked by a position token.
   PositionState { position: Position }
   /// Shares waiting to be redeemed, marked by a request token.
@@ -102,6 +104,8 @@ pub type MarketAction {
   /// at `payout_out`; the vault's part waits at `rest_out`, with the position
   /// token, for the vault to take it in.
   Decide { price: SignedPrice, payout_out: Int, rest_out: Int }
+  /// Take fees the protocol is owed out of the vault, signed by the treasury.
+  Collect { vault_out: Int }
 }
 
 pub type MintAction {
@@ -150,4 +154,9 @@ pub type Params {
   /// A due request is paid without its owner's signature only while at most
   /// this part of the vault is set aside for open positions.
   auto_pay_max_bps: Int,
+  /// What the protocol takes of every stake, in basis points. The vault sets
+  /// it aside when a position opens.
+  protocol_fee_bps: Int,
+  /// The key that collects the protocol's fees.
+  treasury: VerificationKeyHash,
 }

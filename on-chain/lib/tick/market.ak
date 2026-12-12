@@ -27,9 +27,9 @@ use protocol_settings
 use tick/math
 use tick/oracle
 use tick/types.{
-  Cancel, Close, Decide, DecidedState, Deposit, Follow, Init, MarketAction,
-  MarketDatum, MintAction, Open, Payout, Position, PositionState, Refund,
-  Request, Settle, SignedPrice, VaultState, Withdraw, WithdrawalState,
+  Cancel, Close, Collect, Decide, DecidedState, Deposit, Follow, Init,
+  MarketAction, MarketDatum, MintAction, Open, Payout, Position, PositionState,
+  Refund, Request, Settle, SignedPrice, VaultState, Withdraw, WithdrawalState,
 }
 
 /// The state token of the vault.
@@ -133,7 +133,7 @@ fn is_new_vault(output: Output, policy_id: PolicyId) -> Bool {
     expect InlineDatum(data) = output.datum
     expect datum: MarketDatum = data
     and {
-      datum == VaultState { shares: 0, reserved: 0 },
+      datum == VaultState { shares: 0, reserved: 0, fees: 0 },
       assets.without_lovelace(output.value) == assets.from_asset(
         policy_id,
         vault_name,
@@ -158,8 +158,17 @@ pub fn spend(
   expect Some(own_input) = transaction.find_input(tx.inputs, own_ref)
   expect Script(own_hash) = own_input.output.address.payment_credential
   when datum is {
-    Some(VaultState { shares, reserved }) ->
-      vault(config, own_hash, own_input.output, shares, reserved, action, tx)
+    Some(VaultState { shares, reserved, fees }) ->
+      vault(
+        config,
+        own_hash,
+        own_input.output,
+        shares,
+        reserved,
+        fees,
+        action,
+        tx,
+      )
     Some(PositionState { position }) ->
       when action is {
         // The vault is spent in this transaction and positions are being
@@ -272,33 +281,58 @@ fn decide(
   }
 }
 
-/// The vault as it is after the transaction: (liquid, shares, reserved).
-/// The output keeps the address, holds the state token, the stablecoin and
-/// ADA only, and no less ADA than before.
+/// The vault as it is after the transaction: (liquid, shares, reserved,
+/// fees). The output keeps the address, holds the state token, the stablecoin
+/// and ADA only, and no less ADA than before. Of the stablecoin it holds,
+/// `fees` is the protocol's and `liquid` is the rest; neither is negative.
+fn next_state(
+  config: Config,
+  own_hash: PolicyId,
+  own_output: Output,
+  outputs: List<Output>,
+  index: Int,
+) -> (Int, Int, Int, Int) {
+  expect Some(output) = list.at(outputs, index)
+  expect InlineDatum(data) = output.datum
+  expect datum: MarketDatum = data
+  expect VaultState { shares, reserved, fees } = datum
+  let held = assets.quantity_of(
+    output.value,
+    config.stable_policy,
+    config.stable_name,
+  )
+  let liquid = held - fees
+  let expected = assets.from_asset(own_hash, vault_name, 1)
+    |> assets.add(config.stable_policy, config.stable_name, held)
+  expect and {
+      (output.address == own_output.address)?,
+      (output.reference_script == None)?,
+      (assets.without_lovelace(output.value) == expected)?,
+      (assets.lovelace_of(output.value) >= assets.lovelace_of(own_output.value))?,
+      (fees >= 0)?,
+      (liquid >= 0)?,
+    }
+  (liquid, shares, reserved, fees)
+}
+
+/// The same, for an action that leaves the protocol's fees alone: it fails
+/// unless they are still `fees`. Returns (liquid, shares, reserved).
 fn next_vault(
   config: Config,
   own_hash: PolicyId,
   own_output: Output,
   outputs: List<Output>,
   index: Int,
+  fees: Int,
 ) -> (Int, Int, Int) {
-  expect Some(output) = list.at(outputs, index)
-  expect InlineDatum(data) = output.datum
-  expect datum: MarketDatum = data
-  expect VaultState { shares, reserved } = datum
-  let liquid = assets.quantity_of(
-    output.value,
-    config.stable_policy,
-    config.stable_name,
+  let (liquid, shares, reserved, next_fees) = next_state(
+    config,
+    own_hash,
+    own_output,
+    outputs,
+    index,
   )
-  let expected = assets.from_asset(own_hash, vault_name, 1)
-    |> assets.add(config.stable_policy, config.stable_name, liquid)
-  expect and {
-      (output.address == own_output.address)?,
-      (output.reference_script == None)?,
-      (assets.without_lovelace(output.value) == expected)?,
-      (assets.lovelace_of(output.value) >= assets.lovelace_of(own_output.value))?,
-    }
+  expect (next_fees == fees)?
   (liquid, shares, reserved)
 }
 
@@ -308,16 +342,18 @@ fn vault(
   own_output: Output,
   shares: Int,
   reserved: Int,
+  fees: Int,
   action: MarketAction,
   tx: Transaction,
 ) -> Bool {
   // A UTxO with a vault datum and no state token is not the vault.
   expect assets.quantity_of(own_output.value, own_hash, vault_name) == 1
+  // What the vault holds, less the fees it keeps for the protocol.
   let liquid = assets.quantity_of(
     own_output.value,
     config.stable_policy,
     config.stable_name,
-  )
+  ) - fees
   let nav = liquid + reserved
   let minted = assets.tokens(tx.mint, own_hash) |> dict.to_pairs
   when action is {
@@ -333,6 +369,7 @@ fn vault(
         own_output,
         tx.outputs,
         vault_out,
+        fees,
       )
       let amount = next_liquid - liquid
       let issued = next_shares - shares
@@ -358,6 +395,7 @@ fn vault(
         own_output,
         tx.outputs,
         vault_out,
+        fees,
       )
       expect Some(output) = list.at(tx.outputs, request_out)
       expect InlineDatum(data) = output.datum
@@ -396,6 +434,7 @@ fn vault(
         own_output,
         tx.outputs,
         vault_out,
+        fees,
       )
       let earliest = lower_bound(tx.validity_range)
       // With little at stake the exit price is close to the share price and
@@ -438,6 +477,7 @@ fn vault(
         own_output,
         tx.outputs,
         vault_out,
+        fees,
       )
       let count = cancel_requests(own_hash, tx.inputs, tx.extra_signatories, 0)
       and {
@@ -455,7 +495,7 @@ fn vault(
         config.settings_policy,
         config.settings_token_name,
       )
-      let (next_liquid, next_shares, next_reserved) = next_vault(
+      let (next_liquid, next_shares, next_reserved, next_fees) = next_state(
         config,
         own_hash,
         own_output,
@@ -480,6 +520,8 @@ fn vault(
         = position
       let holds = assets.from_asset(own_hash, position_name, 1)
         |> assets.add(config.stable_policy, config.stable_name, stake + reserve)
+      // What the protocol takes of this stake.
+      let fee = math.protocol_fee(stake, params.protocol_fee_bps)
       let latest = upper_bound(tx.validity_range)
       and {
         (!params.pause_protocol)?,
@@ -487,10 +529,14 @@ fn vault(
         // at `opened_at`.
         list.has(tx.extra_signatories, crypto.blake2b_224(params.oracle))?,
         (minted == [Pair(position_name, 1)])?,
-        // The vault moves exactly the reserve into the position.
+        // The vault moves exactly the reserve into the position, and sets
+        // exactly the protocol's fee aside. The fee stays in the vault's
+        // UTxO until it is collected, and counts for nothing in its worth.
         (next_shares == shares)?,
-        (next_liquid == liquid - reserve)?,
+        (next_liquid == liquid - reserve - fee)?,
         (next_reserved == reserved + reserve)?,
+        (next_fees == fees + fee)?,
+        math.fee_ok(stake, reserve, fee, params.protocol_fee_bps)?,
         math.exposure_ok(next_reserved, nav, params.max_exposure_bps)?,
         // The position: at this script, the marker, stake and reserve.
         (output.address == own_output.address)?,
@@ -544,7 +590,7 @@ fn vault(
         config,
         own_hash,
         own_output,
-        (liquid, shares, reserved),
+        (liquid, shares, reserved, fees),
         minted,
         vault_out,
         payouts_from,
@@ -568,13 +614,41 @@ fn vault(
         config,
         own_hash,
         own_output,
-        (liquid, shares, reserved),
+        (liquid, shares, reserved, fees),
         minted,
         vault_out,
         payouts_from,
         resolve,
         tx,
       )
+    }
+
+    // The protocol takes fees it is owed. Nothing that is the providers'
+    // moves, and nothing rides along: with no mint, no position and no
+    // request can be spent in this transaction.
+    Collect { vault_out } -> {
+      let params = protocol_settings.read(
+        tx,
+        config.settings_policy,
+        config.settings_token_name,
+      )
+      let (next_liquid, next_shares, next_reserved, next_fees) = next_state(
+        config,
+        own_hash,
+        own_output,
+        tx.outputs,
+        vault_out,
+      )
+      and {
+        list.has(tx.extra_signatories, params.treasury)?,
+        (minted == [])?,
+        (next_liquid == liquid)?,
+        (next_shares == shares)?,
+        (next_reserved == reserved)?,
+        // Something is taken; `next_state` keeps what is left from going
+        // below zero.
+        (next_fees < fees)?,
+      }
     }
 
     // Redeemers of a position or request input, never of the vault.
@@ -591,20 +665,21 @@ fn close(
   config: Config,
   own_hash: PolicyId,
   own_output: Output,
-  before: (Int, Int, Int),
+  before: (Int, Int, Int, Int),
   minted: Pairs<AssetName, Int>,
   vault_out: Int,
   payouts_from: Int,
   resolve: fn(Position) -> (Int, Int),
   tx: Transaction,
 ) -> Bool {
-  let (liquid, shares, reserved) = before
+  let (liquid, shares, reserved, fees) = before
   let (next_liquid, next_shares, next_reserved) = next_vault(
     config,
     own_hash,
     own_output,
     tx.outputs,
     vault_out,
+    fees,
   )
   let (to_vault, released, count) = close_positions(
     config,

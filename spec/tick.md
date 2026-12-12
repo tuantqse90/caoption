@@ -14,6 +14,10 @@ provider asks to withdraw, the shares wait for a notice period, and then they
 are paid. Entering and leaving are priced so that neither can take part of a
 result from the providers who stay (see *Two prices*).
 
+The **protocol** takes a fee: a part of every stake, which the vault sets aside
+when the trade opens and a **treasury** key collects. It is the same whether
+the trade is won or lost, and it is no part of what the providers own.
+
 Prices come from an **oracle** key. It co-signs every trade when it opens, which
 fixes the entry price, and signs the price at expiry, which decides the trade.
 With that signed price a position can be closed in a transaction of its own,
@@ -40,6 +44,7 @@ is what makes a trade one tap, with no wallet popup.
 | Oracle | An Ed25519 key in the Settings. Signs each opening transaction and signs expiry prices. |
 | Keeper | Anyone. Submits the transactions that settle, decide or refund expired positions, and that pay withdrawal requests that are due. |
 | Operator | Owns the Settings: proposes and applies parameter changes, including the pause. |
+| Treasury | A key hash in the Settings. Takes the protocol's fees out of the vault. |
 
 ## Units
 
@@ -79,6 +84,8 @@ it as a reference input, identified by the settings NFT, and use only its
 | `refund_delay_ms` | How long after expiry a position may be refunded without a price. It is the time the oracle and the keeper have to close it at its price: see *Trust and known limits*. |
 | `withdraw_delay_ms` | The notice a withdrawal gives: the least time between a request and its payment. |
 | `auto_pay_max_bps` | A request that is due is paid without its owner's signature only while at most this part of the vault is reserved. |
+| `protocol_fee_bps` | What the protocol takes of every stake when a position opens. `Open` fails unless it is between 0 and 200 (2%). |
+| `treasury: VerificationKeyHash` | The key that signs `Collect`. |
 
 `max_duration_ms` is meant to be shorter than `withdraw_delay_ms`, so that
 every position that was open when a provider asked to leave has expired before
@@ -108,7 +115,8 @@ Parameters:
 Datum, on every UTxO at the market address:
 
 ```
-MarketDatum = VaultState { shares: Int, reserved: Int }      -- constructor 0
+MarketDatum = VaultState { shares: Int, reserved: Int,
+                           fees: Int }                       -- constructor 0
             | PositionState { position: Position }           -- constructor 1
             | WithdrawalState { withdrawal: Withdrawal }     -- constructor 2
             | DecidedState { reserve: Int }                  -- constructor 3
@@ -126,8 +134,11 @@ Withdrawal { owner: VerificationKeyHash,
 
 `reserved` is the sum of the reserves of the positions the vault has not closed:
 the open ones, and the ones decided without it that it has not taken in yet (a
-`DecidedState` carries the reserve for that). The vault's **net asset value** is
-`NAV = liquid + reserved`, where `liquid` is the stablecoin in the vault UTxO.
+`DecidedState` carries the reserve for that). `fees` is the part of the
+stablecoin in the vault UTxO that is the protocol's: fees set aside when
+positions opened and not collected yet. `liquid` is the rest: the stablecoin in
+the vault UTxO less `fees`. The vault's **net asset value** is
+`NAV = liquid + reserved`. The fees are in no value, price or limit below.
 
 **Two prices.** `NAV` counts an open position as if it were a draw. Each one
 really ends one of two ways: the vault gets its reserve back with the trader's
@@ -168,7 +179,11 @@ without a datum cannot be spent (reference scripts are stored that way).
 Every vault action names the output that continues the vault (`vault_out`).
 That output must keep the vault's address, hold the state token, the stablecoin
 and ADA only, no less ADA than before, a `VaultState` datum and no reference
-script. Below, `liquid'`, `shares'` and `reserved'` are its values.
+script. Below, `liquid'`, `shares'`, `reserved'` and `fees'` are its values;
+`liquid'` is what it holds less `fees'`, as `liquid` is what the input holds
+less `fees`. `fees' >= 0` and `liquid' >= 0`, so the vault never owes the
+protocol more than it holds and never pays anything out of the fees. Every
+action but `Open` and `Collect` must leave `fees' = fees`.
 
 | Action | Must hold |
 |--------|-----------|
@@ -179,6 +194,7 @@ script. Below, `liquid'`, `shares'` and `reserved'` are its values.
 | `Open { vault_out, position_out }` | See below. |
 | `Settle { vault_out, payouts_from, prices }` | Every price in `prices` is signed by the oracle key. Positions close as described below, each at the price for its `feed` whose `time` is its `expiry`; a position without such a price fails the transaction. A position pays the trader `stake + reserve` if it won, nothing if it lost, and `stake` if the price equals the strike; the rest of `stake + reserve` goes to the vault. |
 | `Refund { vault_out, payouts_from }` | The validity range starts at or after `expiry + refund_delay_ms` of every position closed. Each pays the trader `stake` and the vault `reserve`. |
+| `Collect { vault_out }` | Signed by the Settings' `treasury`. Nothing is minted or burnt under the policy. `liquid' = liquid`, `shares' = shares`, `reserved' = reserved` and `fees' < fees`: what leaves the vault UTxO is fees, at most all of them, and where it goes is up to the treasury. Reads the Settings. |
 | `Close` | Only for a position input, decided or not, or a request input: the vault is among the inputs and tokens of that kind (`POS`, or `WDR`) are burnt in the transaction. Every vault action fixes its mint exactly, so a position can only ride with `Settle` or `Refund`, and a request only with `Withdraw` or `Cancel`. |
 | `Decide { price, payout_out, rest_out }` | Only for a position input that is not decided yet, in a transaction without the vault. See below. |
 
@@ -189,7 +205,15 @@ script. Below, `liquid'`, `shares'` and `reserved'` are its values.
   only transactions whose `strike` is its price at `opened_at`, so the entry
   price is fixed at the quote and cannot be chosen after seeing the market move.
 - Exactly one position token is minted and nothing else under the policy.
-- `shares' = shares`, `liquid' = liquid - reserve`, `reserved' = reserved + reserve`.
+- With `fee = floor(stake * protocol_fee_bps / 10,000)`: `shares' = shares`,
+  `liquid' = liquid - reserve - fee`, `reserved' = reserved + reserve` and
+  `fees' = fees + fee`. The vault pays the fee out of its own money and keeps
+  it in its UTxO for the protocol; the trader's stake and winnings are as they
+  would be without it.
+- `0 <= protocol_fee_bps <= 200`, and `fee = 0` or `2 * fee <= stake - reserve`:
+  the fee is at most the vault's margin on the position at even odds, so no
+  setting makes the vault pay the protocol more than a trade is expected to
+  bring it.
 - `reserved' * 10,000 <= NAV * max_exposure_bps`.
 - The output `position_out` is at the vault's address, holds one position token,
   exactly `stake + reserve` of the stablecoin and ADA, has no reference script,
@@ -215,13 +239,16 @@ validity range with a start). Then:
 - At least one position is closed or taken in, and exactly that many position
   tokens are burnt and nothing else under the policy.
 - `shares' = shares`.
-- `liquid' = liquid + (the sum paid to the vault)`.
+- `liquid' = liquid + (the sum paid to the vault)`, both less the fees, which
+  stay as they are.
 - `reserved' = reserved - (the sum of the closed positions' reserves)`.
 - The transaction spends from no script but the market's (see *A payout*).
 
 Neither action checks who submits it or whether the protocol is paused. A
 `Settle` with no prices and only decided inputs is how the vault takes them in
-when there is nothing else to settle.
+when there is nothing else to settle. The fee a
+position paid when it opened stays the protocol's however it closes, a refund
+included.
 
 **A payout** of an amount to a `Payout { address, datum }` is an output at that
 address that holds at least the amount in the stablecoin, holds nothing else
@@ -389,6 +416,7 @@ scripts for `market` and `account` are stored at the market address.
 | Settle | vault (`Settle`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position that pays | keeper |
 | Decide | one position (`Decide`); Settings as reference | none | the trader's payout when there is one, the vault's part with the position token and a `DecidedState` datum | keeper |
 | Refund | vault (`Refund`), positions and decided positions (`Close`); Settings as reference | `POS` −n (`Follow`) | vault, one payout per position refunded | keeper |
+| Collect fees | vault (`Collect`); Settings as reference | none | vault, the fees to wherever the treasury sends them | treasury |
 | Pause, unpause, change parameters | Settings | none | Settings (propose, then apply) | operator |
 
 ## Invariants
@@ -435,6 +463,12 @@ scripts for `market` and `account` are stored at the market address.
     closed in a transaction that spends only that position and its submitter's
     own funds. Spending the vault, however often, does not delay it; and what
     a decided position leaves for the vault can go nowhere but into the vault.
+13. **The fee is bounded and apart.** Fees grow only when a position opens, by
+    exactly `floor(stake * protocol_fee_bps / 10,000)`, at most 2% of the stake
+    and at most the vault's margin on it at even odds. They leave only with the
+    treasury's signature, and that signature moves nothing else: shares are
+    never bought, redeemed or valued with the fees in the count, and no
+    reserve, stake or free liquidity can be taken as a fee.
 
 ## Trust and known limits
 
@@ -446,6 +480,12 @@ scripts for `market` and `account` are stored at the market address.
 - **The operator is trusted** with the parameters, including the oracle key.
   The Settings instance is launched with no delay between proposing and
   applying a change.
+- **The operator sets the fee and names the treasury.** It can raise the fee to
+  the cap for positions opened from then on, and point `treasury` at any key,
+  which then collects every fee not yet collected. It cannot reach anything
+  else through either.
+- **The vault pays the fee whatever the outcome.** A position that ends in a
+  draw or a refund has cost the providers its fee and brought them nothing.
 - **If the oracle disappears**, positions are refunded after
   `refund_delay_ms`: traders get their stake, the vault its reserve.
 - **A refund needs no signature, so it rests on time.** `Refund` cannot tell a

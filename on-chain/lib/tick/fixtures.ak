@@ -41,6 +41,10 @@ pub const session: VerificationKeyHash =
 pub const stranger: VerificationKeyHash =
   #"03030303030303030303030303030303030303030303030303030303"
 
+/// The key that collects the protocol's fees.
+pub const treasury: VerificationKeyHash =
+  #"04040404040404040404040404040404040404040404040404040404"
+
 /// The oracle key of the signed test prices below: the Ed25519 key whose seed
 /// is 32 bytes of 0x07.
 pub const oracle_key: VerificationKey =
@@ -110,6 +114,9 @@ pub fn params() -> Params {
     refund_delay_ms: 600_000,
     withdraw_delay_ms: 1_800_000,
     auto_pay_max_bps: 100,
+    // No fee by default: the tests of the fee turn it on (`fee_test.ak`).
+    protocol_fee_bps: 0,
+    treasury,
   }
 }
 
@@ -160,12 +167,17 @@ pub fn settings(current: Params) -> Input {
 }
 
 pub fn vault(liquid: Int, shares: Int, reserved: Int) -> Output {
+  vault_owing(liquid, shares, reserved, 0)
+}
+
+/// A vault that keeps `fees` for the protocol on top of its `liquid`.
+pub fn vault_owing(liquid: Int, shares: Int, reserved: Int, fees: Int) -> Output {
   Output {
     address: market_address(),
     value: assets.from_lovelace(3_000_000)
       |> assets.add(market_hash, market.vault_name, 1)
-      |> assets.add(stable_policy, stable_name, liquid),
-    datum: InlineDatum(VaultState { shares, reserved }),
+      |> assets.add(stable_policy, stable_name, liquid + fees),
+    datum: InlineDatum(VaultState { shares, reserved, fees }),
     reference_script: None,
   }
 }

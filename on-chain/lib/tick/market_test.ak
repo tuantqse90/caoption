@@ -42,7 +42,7 @@ fn new_vault() -> Output {
     address: market_address(),
     value: assets.from_lovelace(3_000_000)
       |> assets.add(market_hash, vault_name, 1),
-    datum: InlineDatum(VaultState { shares: 0, reserved: 0 }),
+    datum: InlineDatum(VaultState { shares: 0, reserved: 0, fees: 0 }),
     reference_script: None,
   }
 }
@@ -77,7 +77,7 @@ test init_creates_an_empty_vault() {
   // A vault that claims shares nobody paid for.
   let rigged = Output {
     ..new_vault(),
-    datum: InlineDatum(VaultState { shares: 5_000_000, reserved: 0 }),
+    datum: InlineDatum(VaultState { shares: 5_000_000, reserved: 0, fees: 0 }),
   }
   !market.mint(ref(7), Init, market_hash, init_tx(rigged))
 }
