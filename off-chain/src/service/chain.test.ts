@@ -1,5 +1,5 @@
 import type { BuiltTx } from "@meshsdk/core";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { NodeProvider } from "../node.js";
 import type { Tick } from "../protocol/tick.js";
@@ -14,6 +14,8 @@ import { Chain } from "./chain.js";
 const MARKET =
   "addr_test1qrz7qx6ax4pglvegzwxsau9whzle30emnra3x9xehwq36k9d309zjg6xv5c23dp4jzc2rvqemc49pyf2zrxgrj64lkys765avg";
 const VAULT = "ab".repeat(28) + "5641554c54";
+const POSITION = "ab".repeat(28) + "504f53";
+const REQUEST = "ab".repeat(28) + "574452";
 const hash = (tag: string) => tag.padEnd(64, "0");
 const ref = (tag: string, index = 0) => `${hash(tag)}#${index}`;
 
@@ -41,20 +43,37 @@ function world() {
     vault: vaultAt("a0") as Out | undefined,
     /** Transactions in a block, with the vault output each spent. */
     blocks: new Map<string, string | null>(),
+    /** The positions and the withdrawal requests at the market. */
+    held: [] as Out[],
     asked: [] as string[],
     broken: false,
+    /** The provider does not answer for the market's UTxOs. */
+    silent: false,
     time: 0,
   };
   const provider = {
-    fetchAddressUTxOs: async (_address: string, unit?: string) =>
-      state.vault === undefined || unit !== VAULT
+    fetchAddressUTxOs: async (_address: string, unit?: string) => {
+      if (unit !== VAULT) {
+        if (state.silent) throw new Error("no answer");
+        return state.held
+          .filter((out) => unit !== undefined && (out.value[unit] ?? 0n) > 0n)
+          .map((out) => ({
+            input: { txHash: out.txHash, outputIndex: out.outputIndex },
+            output: {
+              address: MARKET,
+              amount: Object.entries(out.value).map(([u, quantity]) => ({ unit: u, quantity: quantity.toString() })),
+            },
+          }));
+      }
+      return state.vault === undefined
         ? []
         : [
             {
               input: { txHash: state.vault.txHash, outputIndex: state.vault.outputIndex },
               output: { address: MARKET, amount: [{ unit: "lovelace", quantity: "2000000" }, { unit: VAULT, quantity: "1" }] },
             },
-          ],
+          ];
+    },
     fetchUTxOs: async (txHash: string) => (state.blocks.has(txHash) ? [{}] : []),
     get: async (path: string) => {
       state.asked.push(path);
@@ -77,7 +96,7 @@ function world() {
       };
     },
   };
-  const tick = { scripts: { market: { address: MARKET, vaultUnit: VAULT, positionUnit: "ab".repeat(28) + "504f53", requestUnit: "ab".repeat(28) + "574452" } } };
+  const tick = { scripts: { market: { address: MARKET, vaultUnit: VAULT, positionUnit: POSITION, requestUnit: REQUEST } } };
   const chain = new Chain(tick as unknown as Tick, provider as unknown as NodeProvider, 60_000, true);
   /** Someone else's transaction lands: it spends the vault at `spends` and makes a new one. */
   const lands = (tag: string, spends: string) => {
@@ -208,5 +227,147 @@ describe("a settlement someone else has outrun", () => {
     const asked = state.asked.length;
     expect((await chain.poll()).failed).toEqual([]);
     expect(state.asked.length).toBe(asked);
+  });
+});
+
+// Anyone who holds the signed price can settle or decide a position, and an
+// owner can take their own withdrawal. A transaction of the service that
+// spends what someone else has spent can never land either, whatever the vault
+// it stands on: it has to go at once, with everything built on it, and again
+// never on one look.
+
+/** A position (or what a decided one left) at the market, in a block. */
+const positionAt = (tag: string, unit = POSITION): Out => ({
+  txHash: hash(tag),
+  outputIndex: 1,
+  address: MARKET,
+  value: { lovelace: 2_000_000n, [unit]: 1n },
+});
+
+/** Move the clock on; a look is believed only after a moment. */
+const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
+
+describe("a settlement of a position someone else has closed", () => {
+  afterEach(() => vi.useRealTimers());
+
+  it("is given up once the position is gone on two looks", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const position = positionAt("c1");
+    state.held = [position];
+    await chain.submit(tx("b1", vaultAt("a0"), [position]), until());
+    expect((await chain.poll()).failed).toEqual([]);
+
+    // Someone else's transaction closed it: the vault is untouched.
+    state.held = [];
+    expect((await chain.poll()).failed).toEqual([]);
+    later(3_000);
+    const result = await chain.poll();
+    expect(result.failed.map((p) => p.built.txHash)).toEqual([hash("b1")]);
+    expect([...result.gone]).toEqual([hash("b1")]);
+    expect([...result.outrun]).toEqual([]);
+    expect(chain.after()).toEqual([]);
+  });
+
+  it("is not given up on one look: an indexer can miss an output for a moment", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const position = positionAt("c1");
+    state.held = [position];
+    await chain.submit(tx("b1", vaultAt("a0"), [position]), until());
+    state.held = [];
+    expect((await chain.poll()).failed).toEqual([]);
+    // It is back at the next look, and the count starts again.
+    state.held = [position];
+    later(3_000);
+    expect((await chain.poll()).failed).toEqual([]);
+    state.held = [];
+    later(3_000);
+    expect((await chain.poll()).failed).toEqual([]);
+    later(3_000);
+    expect([...(await chain.poll()).gone]).toEqual([hash("b1")]);
+  });
+
+  it("takes with it everything built on it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const position = positionAt("c1");
+    state.held = [position];
+    await chain.submit(tx("b1", vaultAt("a0"), [position]), until());
+    // A trade on the vault output the settlement would have made.
+    await chain.submit(tx("b2", vaultAt("b1")), until());
+    state.held = [];
+    await chain.poll();
+    later(3_000);
+    const result = await chain.poll();
+    expect(result.failed.map((p) => p.built.txHash).sort()).toEqual([hash("b1"), hash("b2")]);
+    expect([...result.gone]).toEqual([hash("b1")]);
+  });
+
+  it("is left alone when it has landed itself", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const position = positionAt("c1");
+    state.held = [position];
+    await chain.submit(tx("b1", vaultAt("a0"), [position]), until());
+    // Its own landing is what spent the position.
+    state.held = [];
+    state.blocks.set(hash("b1"), ref("a0"));
+    state.vault = vaultAt("b1");
+    const landed = await chain.poll();
+    expect(landed.confirmed.map((p) => p.built.txHash)).toEqual([hash("b1")]);
+    later(3_000);
+    expect((await chain.poll()).failed).toEqual([]);
+  });
+
+  it("is not doubted over what one of its own waiting transactions makes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    // A close without the vault, and the taking in of what it leaves, built
+    // on it before it is in a block: what it leaves is not on the chain yet.
+    const position = positionAt("c1");
+    state.held = [position];
+    const left = positionAt("d1");
+    const decide = {
+      txHash: hash("d1"),
+      inputs: [position],
+      outputs: [{ txHash: hash("d1"), outputIndex: 0, address: MARKET, value: { lovelace: 1n } }, left],
+      submit: async () => {},
+    } as unknown as BuiltTx;
+    await chain.submit(decide, until());
+    await chain.submit(tx("b1", vaultAt("a0"), [left]), until());
+    for (let i = 0; i < 3; i++) {
+      later(3_000);
+      expect((await chain.poll()).failed).toEqual([]);
+    }
+    expect(chain.has(hash("b1"))).toBe(true);
+  });
+
+  it("is not given up when the provider does not answer", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const position = positionAt("c1");
+    state.held = [position];
+    await chain.submit(tx("b1", vaultAt("a0"), [position]), until());
+    state.held = [];
+    state.silent = true;
+    for (let i = 0; i < 3; i++) {
+      later(3_000);
+      expect((await chain.poll()).failed).toEqual([]);
+    }
+    expect(chain.has(hash("b1"))).toBe(true);
+  });
+
+  it("goes the same way when it pays a withdrawal its owner has taken", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const { chain, state } = world();
+    const request = positionAt("c2", REQUEST);
+    state.held = [request];
+    await chain.submit(tx("b1", vaultAt("a0"), [request]), until());
+    expect((await chain.poll()).failed).toEqual([]);
+    state.held = [];
+    await chain.poll();
+    later(3_000);
+    expect([...(await chain.poll()).gone]).toEqual([hash("b1")]);
   });
 });

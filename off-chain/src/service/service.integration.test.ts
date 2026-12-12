@@ -592,16 +592,17 @@ function brew(provider: YaciProvider): MeshWallet {
         expect((await renameOther("bill bytes")).body.error.code).toBe("BAD_NAME");
         expect((await renameOther("Own Key")).body.profile).toMatchObject({ owner: other.keyHash, name: "Own Key" });
         // The liquidity bot: a faucet's worth, then what is still missing to
-        // the target. The vault set the fee of every bot trade aside in the
-        // meantime, so the second deposit is a little more than 2,000.
+        // the target. That is 2,000 less whatever the bots' trades have
+        // brought the vault in the meantime, or more by what they took and
+        // by the fees set aside: close to 2,000, on either side of it.
         const deposits = await until(
           async () => told().filter((e) => e.kind === "deposit" && e.name === "Jerome Printer"),
           (list) => list.length >= 2,
           240,
         );
         expect(BigInt(deposits[0]!.amount!)).toBe(10_000n * TUSD);
-        expect(BigInt(deposits[1]!.amount!)).toBeGreaterThanOrEqual(2_000n * TUSD);
-        expect(BigInt(deposits[1]!.amount!)).toBeLessThan(2_001n * TUSD);
+        expect(BigInt(deposits[1]!.amount!)).toBeGreaterThan(1_800n * TUSD);
+        expect(BigInt(deposits[1]!.amount!)).toBeLessThan(2_200n * TUSD);
         await until(() => ok("/v1/vault"), (v) => BigInt(v.nav) > target - 500n * TUSD, 60);
       } finally {
         clearInterval(stepping);
@@ -620,7 +621,7 @@ function brew(provider: YaciProvider): MeshWallet {
   // the vault from under the keeper's settlement. The keeper has to see it on
   // the chain, give the settlement up without waiting for its validity to run
   // out, and close the position in a transaction that does not need the vault.
-  it("closes a position whose settlement someone else outran", async () => {
+  it("closes a position whose settlement someone else outran, and lets go of one someone else closed", async () => {
     const raw = new YaciProvider(indexerUrl, adminUrl);
     const network = await resolveNetwork(
       { network: "preprod", provider: { kind: "yaci", url: indexerUrl, adminUrl } },
@@ -670,21 +671,31 @@ function brew(provider: YaciProvider): MeshWallet {
 
     // The service submits through a provider the test can arm. Armed, it holds
     // back the next transaction that spends the vault, as a mempool does with
-    // a transaction that lost the race for a block, and the stranger's deposit
-    // lands instead.
-    let armed = false;
+    // a transaction that lost the race for a block, and a transaction of the
+    // stranger's lands instead: a deposit, which spends the vault, or a
+    // `Decide` of the open position, which spends the position.
+    let armed: "deposit" | "decide" | null = null;
     const heldBack: string[] = [];
     const provider = new Proxy(raw, {
       get(target, property) {
         if (property === "submitTx") {
           return async (tx: string) => {
             // A vault output: the script's hash, then the token's name.
-            if (!armed || !tx.includes(tick.scripts.market.hash) || !tx.includes("455641554c54")) {
+            if (armed === null || !tx.includes(tick.scripts.market.hash) || !tx.includes("455641554c54")) {
               return target.submitTx(tx);
             }
-            armed = false;
-            const deposit = await tick.vaultDeposit({ payer: stranger, amount: 1n * TUSD });
-            await signSubmitWait(raw, deposit, strangerAddress);
+            const how = armed;
+            armed = null;
+            if (how === "deposit") {
+              const deposit = await tick.vaultDeposit({ payer: stranger, amount: 1n * TUSD });
+              await signSubmitWait(raw, deposit, strangerAddress);
+            } else {
+              // The oracle's signed price is anyone's to use once it exists.
+              const [open] = await tick.fetchPositions();
+              const price = await running.oracle.signedAt(open!.position.feed, open!.position.expiry);
+              const decided = await tick.decide({ payer: stranger, position: open!, price: price! });
+              await signSubmitWait(raw, decided.built, strangerAddress);
+            }
             const txHash = resolveTxHash(tx);
             heldBack.push(txHash);
             return txHash;
@@ -750,7 +761,7 @@ function brew(provider: YaciProvider): MeshWallet {
       const vaultBefore = await tick.fetchVault();
 
       // From here the keeper's next transaction on the vault is the settlement.
-      armed = true;
+      armed = "deposit";
       const closed = await until(positions, (list) => list.closed.length === 1, 120);
       const position = closed.closed[0]!;
 
@@ -786,6 +797,48 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(vault.liquid).toBe(vaultBefore.liquid + 1n * TUSD + toVault);
       expect(await tick.fetchDecided()).toEqual([]);
       expect(logs.some((line) => line.includes("Taking in 1 position(s) closed without the vault"))).toBe(true);
+      expect((await ok("/v1/vault")).reserved).toBe("0");
+      expect((await ok("/v1/health")).settlement).toMatchObject({ due: 0, late: 0 });
+      expect(logs.some((line) => line.includes("ALERT"))).toBe(false);
+
+      // ------------------------------------------- closed by someone else
+      // A `Decide` is anyone's to send. A second trade runs out, and this
+      // time the stranger closes it with the oracle's price before the
+      // keeper's settlement lands. The settlement then spends a position that
+      // is gone, whatever the vault it stands on. The keeper has to see that
+      // on the chain, drop the settlement instead of offering it until its
+      // validity ends, take the result from the price, and take in what the
+      // stranger's transaction left.
+      const again = await ok("/v1/trade", { owner, feed: "ADA/USD", side: "lower", stake: stake.toString(), duration: 20 });
+      await ok("/v1/trade/sign", { id: again.id, ...signTxHash(session.secretKey, again.txHash) });
+      await until(positions, (list) => list.open.some((p) => p.state === "open"));
+      const accountThen = BigInt((await balance()).account.tusd);
+      const vaultThen = await tick.fetchVault();
+      armed = "decide";
+      const both = await until(positions, (list) => list.closed.length === 2, 120);
+      const second = both.closed.find((p) => p.id !== position.id)!;
+
+      expect(heldBack).toHaveLength(2);
+      expect(logs.some((line) => line.includes("Spent by someone else") && line.includes(heldBack[1]!))).toBe(true);
+      expect(logs.some((line) => line.includes("No block in time"))).toBe(false);
+      // The keeper did not close it: it records the result and no transaction.
+      expect(second.closeTx).toBeNull();
+      const strike2 = toChainPrice(second.strike);
+      const close2 = toChainPrice(second.closePrice!);
+      expect(second.state).toBe(close2 === strike2 ? "tie" : close2 < strike2 ? "won" : "lost");
+      // The trader was paid by the stranger's transaction, in full.
+      const reserve2 = BigInt(second.payout) - stake;
+      const toTrader2 = second.state === "won" ? stake + reserve2 : second.state === "tie" ? stake : 0n;
+      await until(balance, (b) => b.account.tusd === (accountThen + toTrader2).toString());
+      // And the vault took in the rest: its books are exact again.
+      const settled = await until(
+        () => tick.fetchVault(),
+        (v) => v.state.reserved === 0n,
+        60,
+      );
+      expect(settled.liquid).toBe(vaultThen.liquid + stake + reserve2 - toTrader2);
+      expect(await tick.fetchDecided()).toEqual([]);
+      expect(await tick.fetchPositions()).toEqual([]);
       expect((await ok("/v1/vault")).reserved).toBe("0");
       expect((await ok("/v1/health")).settlement).toMatchObject({ due: 0, late: 0 });
       expect(logs.some((line) => line.includes("ALERT"))).toBe(false);

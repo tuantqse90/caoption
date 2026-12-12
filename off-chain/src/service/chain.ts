@@ -26,6 +26,8 @@ export type Pending = {
   confirmedAt?: number;
   /** False while no node has accepted it yet: it is offered again. */
   delivered: boolean;
+  /** Since when a position or a request it spends has been missing from the chain. */
+  missingSince?: number;
 };
 
 export type PollResult = {
@@ -37,11 +39,23 @@ export type PollResult = {
    * someone else spent the vault output they stood on.
    */
   outrun: Set<string>;
+  /**
+   * Hashes, among `failed`, of the transactions that lost an input: a
+   * position they close, what a decided one left, or a withdrawal request
+   * they pay was spent by someone else's transaction first.
+   */
+  gone: Set<string>;
 };
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** How many vault transactions back an outrun transaction is looked for. */
 const MAX_WALK = 8;
+/**
+ * How long a position or a request a transaction spends has to be missing
+ * from the chain before the transaction is given up: an indexer between two
+ * blocks can miss an output once, so one look is not believed.
+ */
+const GONE_AFTER_MS = 3_000;
 
 /** Why a node refused, in one short line for the log. */
 function reason(error: unknown): string {
@@ -288,13 +302,69 @@ export class Chain {
   }
 
   /**
+   * The tracked transactions that spend a position, or a withdrawal request,
+   * somebody else has spent. Anyone holding the signed price can settle or
+   * decide a position, an owner can take or cancel their own request, and a
+   * service that starts again can find its own earlier settlement still on
+   * its way; either way what a waiting transaction takes from the market is
+   * then no longer there, and the transaction can never land. Without this it
+   * would be offered until its validity ends, with every later transaction
+   * built on the vault output it will never make.
+   *
+   * It looks at the inputs that hold a position or a request token and were
+   * in a block when the transaction was built. One of them missing from the
+   * market on two looks, a moment apart, while the transaction itself is in
+   * no block, is taken as proof. A provider that does not answer proves
+   * nothing.
+   */
+  private async goneBy(now: number): Promise<Pending[]> {
+    const { address, positionUnit, requestUnit } = this.tick.scripts.market;
+    const unconfirmed = new Set(
+      this.pending.filter((p) => p.confirmedAt === undefined).map((p) => p.built.txHash),
+    );
+    const waiting = this.pending.filter((p) => p.confirmedAt === undefined);
+    const missing = new Set<Pending>();
+    for (const unit of [positionUnit, requestUnit]) {
+      const taken = (p: Pending) =>
+        p.built.inputs.filter((input) => (input.value[unit] ?? 0n) > 0n && !unconfirmed.has(input.txHash));
+      const takers = waiting.filter((p) => taken(p).length > 0);
+      if (takers.length === 0) continue;
+      let there: Set<string>;
+      try {
+        there = new Set((await this.read(address, unit)).map(outRefId));
+      } catch {
+        // No proof this time, for any of them.
+        return [];
+      }
+      for (const p of takers) {
+        if (!taken(p).every((input) => there.has(outRefId(input)))) missing.add(p);
+      }
+    }
+    const dead: Pending[] = [];
+    // Two looks have to be two reads: the second comes after the first has
+    // left the cache.
+    const patience = Math.max(GONE_AFTER_MS, this.cacheMs);
+    for (const p of waiting) {
+      if (!missing.has(p)) {
+        p.missingSince = undefined;
+      } else if (p.missingSince === undefined) {
+        p.missingSince = now;
+      } else if (now - p.missingSince >= patience) {
+        dead.push(p);
+      }
+    }
+    return dead;
+  }
+
+  /**
    * Look at every tracked transaction: which are now in a block, and which
-   * can no longer land, because their validity ended or because someone else
-   * spent the vault they stood on. A dead transaction takes with it every
-   * transaction built on its outputs.
+   * can no longer land, because their validity ended, because someone else
+   * spent the vault they stood on, or because someone else closed a position
+   * they spend. A dead transaction takes with it every transaction built on
+   * its outputs.
    */
   async poll(): Promise<PollResult> {
-    const result: PollResult = { confirmed: [], failed: [], outrun: new Set() };
+    const result: PollResult = { confirmed: [], failed: [], outrun: new Set(), gone: new Set() };
     if (this.pending.length === 0) return result;
     const now = Date.now();
     let tip: number | null = null;
@@ -333,6 +403,12 @@ export class Chain {
       if (result.failed.includes(p)) continue;
       result.failed.push(p);
       result.outrun.add(p.built.txHash);
+    }
+
+    for (const p of await this.goneBy(now)) {
+      if (result.failed.includes(p)) continue;
+      result.failed.push(p);
+      result.gone.add(p.built.txHash);
     }
 
     if (result.failed.length > 0) {

@@ -1594,7 +1594,7 @@ export class Service {
   async keep(): Promise<void> {
     await this.locked(async () => {
       const now = Date.now();
-      const { confirmed, failed, outrun } = await this.chain.poll();
+      const { confirmed, failed, outrun, gone } = await this.chain.poll();
       const owners = new Set<string | null>();
 
       for (const pending of confirmed) {
@@ -1638,11 +1638,15 @@ export class Service {
         const watch = this.watching.get(pending.built.txHash);
         this.watching.delete(pending.built.txHash);
         const waited = Math.round((now - pending.submittedAt) / 1000);
+        const lost = gone.has(pending.built.txHash);
         this.log(
           outrun.has(pending.built.txHash)
             ? `Outrun: someone else spent the vault under ${watch?.kind ?? "a"} transaction` +
                 ` ${pending.built.txHash}, given up after ${waited} s`
-            : `No block in time for ${watch?.kind ?? "a"} transaction ${pending.built.txHash}` +
+            : lost
+              ? `Spent by someone else: what ${watch?.kind ?? "a"} transaction` +
+                ` ${pending.built.txHash} takes from the market is no longer there, given up after ${waited} s`
+              : `No block in time for ${watch?.kind ?? "a"} transaction ${pending.built.txHash}` +
                 ` (${pending.delivered ? "waited" : "never accepted by a node,"} ${waited} s)`,
         );
         if (watch === undefined) continue;
@@ -1656,16 +1660,21 @@ export class Service {
           }
         } else if (watch.kind === "settle") {
           // The settlement did not land: the positions are still open, and
-          // from now on each is closed on its own, without the vault.
+          // from now on each is closed on its own, without the vault. Unless
+          // one of them was closed by someone else's transaction: then the
+          // rest go through the vault again, and nothing was missed.
           for (const id of watch.positionIds) {
             const position = this.positions.get(id);
             if (position !== undefined && position.state === "settling") {
               position.state = "open";
               position.outcome = undefined;
-              position.missed = (position.missed ?? 0) + 1;
+              if (!lost) position.missed = (position.missed ?? 0) + 1;
               this.changed(position);
             }
           }
+          // Before any of them is tried again, look at the chain: a position
+          // that is no longer there is closed, not late.
+          this.lastScan = 0;
         } else if (watch.kind === "pay") {
           // The payment did not land: the requests are still there, and due.
           for (const owner of watch.owners) owners.add(owner);
@@ -1937,6 +1946,8 @@ export class Service {
         // vault again, and a miss there brings it back here.
         position.missed = 0;
         position.noDirectUntil = now + RETRY_VAULT_MS;
+        // It may be gone: the next round looks before it builds again.
+        this.lastScan = 0;
         this.log(`Closing position ${position.id} without the vault failed: ${describe(error)}`);
       }
     }
