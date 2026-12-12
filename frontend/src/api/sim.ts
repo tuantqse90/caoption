@@ -1,0 +1,973 @@
+import { expiryFor } from "../lib/grid";
+import { isHex } from "../lib/hex";
+import { keyHash, paymentKeyHash, verifyTxHash } from "../lib/keys";
+import { mulBps, toBig, tusd } from "../lib/money";
+import {
+  ApiError,
+  type ApiClient,
+  type Balance,
+  type BuildRequest,
+  type BuildResponse,
+  type Config,
+  type Draft,
+  type FaucetResponse,
+  type Health,
+  type Position,
+  type PricePoint,
+  type Session,
+  type Side,
+  type StreamHandlers,
+  type SubmitRequest,
+  type SubmitResponse,
+  type TradeRequest,
+  type TradeResponse,
+  type TradeSignRequest,
+  type Vault,
+} from "./types";
+
+// An in-memory stand-in for the whole operator service: prices that wander,
+// balances, a faucet, a trading account, a vault, and trades that go
+// sending -> open -> won / lost / tie on the same clock the real service keeps.
+// Nothing here touches a chain. The app runs on it when no service is
+// reachable (and says so), and the tests run on it with a clock they control.
+//
+// It is strict where the real service is strict: signatures are verified
+// against the transaction hash, a trading key can only place trades, limits
+// and balances are enforced, and quotes expire.
+
+export type SimOptions = {
+  /** The clock. Tests pass their own and call `step()`. */
+  now?: () => number;
+  /** Seed of the price walk and of every "random" hash. */
+  seed?: number;
+  /** Time from sending to a block. */
+  blockTimeMs?: number;
+  /** Share of one-tap trades that never land, 0 to 1. */
+  failRate?: number;
+  /** Delay of every answer, as a network would add. */
+  latencyMs?: number;
+  /** Share of submits answered with "the vault moved, sign again", 0 to 1. */
+  rebuildRate?: number;
+};
+
+type FeedState = {
+  id: string;
+  name: string;
+  decimals: number;
+  payoutBps: number;
+  base: number;
+  /** Standard deviation of the relative move per second. */
+  vol: number;
+  price: number;
+  history: PricePoint[];
+};
+
+type Wallet = {
+  owner: string;
+  address: string | null;
+  walletTusd: bigint;
+  walletLovelace: bigint;
+  accountTusd: bigint;
+  accountLovelace: bigint;
+  utxos: number;
+  session: Session | null;
+  shares: bigint;
+};
+
+type SimPosition = Position & {
+  signed: boolean;
+  createdAt: number;
+  landAt: number;
+  settleAt: number;
+  willFail: boolean;
+  /** Where the stake came from and a win goes: the trading account or the wallet. */
+  fromAccount: boolean;
+};
+
+type PendingBuild = {
+  id: string;
+  owner: string;
+  request: BuildRequest;
+  txHash: string;
+  expiresAt: number;
+  position?: SimPosition;
+  rebuilds: number;
+};
+
+/** One-tap trades waiting for the trading key's signature. */
+type PendingTrade = { position: SimPosition; rebuilds: number };
+
+type Subscriber = { owner: string | null; handlers: StreamHandlers };
+
+const QUANTUM_MS = 250;
+const HISTORY_SECONDS = 3600;
+const FEE_LOVELACE = 350_000n;
+const ACCOUNT_DEPOSIT_LOVELACE = 2_000_000n;
+const UNSIGNED_TRADE_TTL_MS = 30_000;
+
+/** mulberry32: a small seeded generator, enough for a price walk. */
+function rng(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export class SimService implements ApiClient {
+  readonly kind = "sim" as const;
+
+  private readonly now: () => number;
+  private readonly random: () => number;
+  private readonly blockTimeMs: number;
+  private readonly latencyMs: number;
+  failRate: number;
+
+  private readonly feeds: FeedState[];
+  private readonly wallets = new Map<string, Wallet>();
+  private readonly builds = new Map<string, PendingBuild>();
+  private readonly trades = new Map<string, PendingTrade>();
+  private readonly rebuildRate: number;
+  private forcedRebuilds = 0;
+  private live: SimPosition[] = [];
+  private done: SimPosition[] = [];
+  private readonly effects: { at: number; run: () => void }[] = [];
+  private readonly subscribers = new Set<Subscriber>();
+  private queue: (() => void)[] = [];
+  private lastQuantum: number;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private counter = 0;
+
+  private liquid = tusd(250_000);
+  private reserved = 0n;
+  private shares = tusd(240_000);
+
+  constructor(options: SimOptions = {}) {
+    this.now = options.now ?? (() => Date.now());
+    this.random = rng(options.seed ?? 20261212);
+    this.blockTimeMs = options.blockTimeMs ?? 6000;
+    this.failRate = options.failRate ?? 0;
+    this.latencyMs = options.latencyMs ?? 0;
+    this.rebuildRate = options.rebuildRate ?? 0;
+    this.feeds = [
+      { id: "BTC/USD", name: "Bitcoin", decimals: 2, payoutBps: 8400, base: 97_250, vol: 0.00016, price: 97_250, history: [] },
+      { id: "ETH/USD", name: "Ethereum", decimals: 2, payoutBps: 8400, base: 3_642, vol: 0.0002, price: 3_642, history: [] },
+      { id: "SOL/USD", name: "Solana", decimals: 3, payoutBps: 8200, base: 221.5, vol: 0.00026, price: 221.5, history: [] },
+      { id: "ADA/USD", name: "Cardano", decimals: 4, payoutBps: 8000, base: 0.4521, vol: 0.0003, price: 0.4521, history: [] },
+    ];
+    // Half an hour of history, so the chart is full on the first frame.
+    const now = Math.floor(this.now() / 1000) * 1000;
+    let t = now - 1800_000;
+    while (t < now) {
+      t += QUANTUM_MS;
+      this.walk(t);
+    }
+    this.lastQuantum = now;
+  }
+
+  // ---------------------------------------------------------------- clock
+
+  /** Run in real time: advance four times a second. */
+  start(): void {
+    if (this.timer === null) this.timer = setInterval(() => this.step(), QUANTUM_MS);
+  }
+
+  stop(): void {
+    if (this.timer !== null) clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  /** Bring everything up to the clock: prices, blocks, expiries. */
+  step(): void {
+    const now = this.now();
+    let q = this.lastQuantum;
+    const oldest = now - HISTORY_SECONDS * 1000;
+    if (q < oldest) q = Math.floor(oldest / QUANTUM_MS) * QUANTUM_MS;
+    while (q + QUANTUM_MS <= now) {
+      q += QUANTUM_MS;
+      this.walk(q);
+      this.process(q);
+    }
+    this.lastQuantum = q;
+    for (const feed of this.feeds) {
+      const event = { feed: feed.id, price: feed.price, t: q };
+      this.emit(null, (h) => h.price?.(event));
+    }
+    this.flush();
+  }
+
+  private gaussian(): number {
+    const u = Math.max(this.random(), 1e-12);
+    const v = this.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+
+  private walk(t: number): void {
+    const scale = Math.sqrt(QUANTUM_MS / 1000);
+    for (const feed of this.feeds) {
+      const pull = (feed.base - feed.price) * 0.00002;
+      feed.price = Math.max(feed.base * 0.2, feed.price * (1 + feed.vol * scale * this.gaussian()) + pull);
+      if (t % 1000 === 0) {
+        feed.history.push([t, feed.price]);
+        if (feed.history.length > HISTORY_SECONDS) feed.history.splice(0, feed.history.length - HISTORY_SECONDS);
+      }
+    }
+  }
+
+  private process(t: number): void {
+    for (let i = 0; i < this.effects.length; ) {
+      const effect = this.effects[i]!;
+      if (effect.at <= t) {
+        this.effects.splice(i, 1);
+        effect.run();
+      } else i++;
+    }
+    for (const [id, build] of this.builds) if (build.expiresAt + 60_000 < t) this.builds.delete(id);
+    for (const [id, trade] of this.trades) if (t - trade.position.createdAt > 300_000) this.trades.delete(id);
+
+    for (const p of [...this.live]) {
+      if (p.state === "sending") {
+        const stale = !p.signed && t - p.createdAt > UNSIGNED_TRADE_TTL_MS;
+        if (stale || t >= p.expiry || (p.signed && p.landAt <= t && p.willFail)) this.fail(p);
+        else if (p.signed && p.landAt <= t) {
+          p.state = "open";
+          const reserve = toBig(p.reserve);
+          this.liquid -= reserve;
+          this.reserved += reserve;
+          this.emitPosition(p);
+          this.emitVault();
+        }
+      } else if (p.state === "open" && t >= p.expiry) {
+        p.state = "settling";
+        p.closePrice = this.feed(p.feed).price;
+        p.settleAt = t + Math.round(this.blockTimeMs * 0.6);
+        this.emitPosition(p);
+      } else if (p.state === "settling" && p.settleAt <= t) {
+        this.settle(p);
+      }
+    }
+  }
+
+  private fail(p: SimPosition): void {
+    p.state = "failed";
+    this.live = this.live.filter((x) => x !== p);
+    const wallet = this.wallet(p.owner);
+    if (p.fromAccount) wallet.accountTusd += toBig(p.stake);
+    else wallet.walletTusd += toBig(p.stake);
+    this.emitPosition(p);
+    this.emitBalance(p.owner);
+  }
+
+  private settle(p: SimPosition): void {
+    const close = p.closePrice ?? this.feed(p.feed).price;
+    const stake = toBig(p.stake);
+    const reserve = toBig(p.reserve);
+    const won = p.side === "higher" ? close > p.strike : close < p.strike;
+    const tie = close === p.strike;
+    const wallet = this.wallet(p.owner);
+    const credit = (amount: bigint) => {
+      if (p.fromAccount) {
+        wallet.accountTusd += amount;
+        wallet.utxos += 1;
+        wallet.accountLovelace += ACCOUNT_DEPOSIT_LOVELACE;
+      } else wallet.walletTusd += amount;
+    };
+    this.reserved -= reserve;
+    if (tie) {
+      p.state = "tie";
+      credit(stake);
+      this.liquid += reserve;
+    } else if (won) {
+      p.state = "won";
+      credit(stake + reserve);
+    } else {
+      p.state = "lost";
+      this.liquid += stake + reserve;
+    }
+    p.closeTx = this.hash();
+    this.live = this.live.filter((x) => x !== p);
+    this.done.unshift(p);
+    this.emitPosition(p);
+    this.emitBalance(p.owner);
+    this.emitVault();
+  }
+
+  // --------------------------------------------------------------- events
+
+  private emit(owner: string | null, send: (handlers: StreamHandlers) => void): void {
+    for (const sub of this.subscribers) {
+      if (owner !== null && sub.owner !== owner) continue;
+      this.queue.push(() => send(sub.handlers));
+    }
+  }
+
+  private flush(): void {
+    const queue = this.queue;
+    this.queue = [];
+    for (const send of queue) send();
+  }
+
+  private emitPosition(p: SimPosition): void {
+    const copy = this.publicPosition(p);
+    this.emit(p.owner, (h) => h.position?.(copy));
+  }
+
+  private emitBalance(owner: string): void {
+    const balance = this.balanceOf(owner);
+    this.emit(owner, (h) => h.balance?.(balance));
+  }
+
+  private emitVault(): void {
+    for (const sub of this.subscribers) {
+      const address = sub.owner ? this.wallets.get(sub.owner)?.address ?? undefined : undefined;
+      const vault = this.vaultOf(address);
+      this.queue.push(() => sub.handlers.vault?.(vault));
+    }
+  }
+
+  // --------------------------------------------------------------- helpers
+
+  private async lag(): Promise<void> {
+    if (this.latencyMs > 0) await new Promise((r) => setTimeout(r, this.latencyMs));
+  }
+
+  /** Answer the next `count` submits with 409 `REBUILD`, as when the vault moves. */
+  rebuildNext(count: number): void {
+    this.forcedRebuilds = count;
+  }
+
+  /** Whether this submit finds the vault moved. Never more than 3 times in a row by chance. */
+  private vaultMoved(rebuilds: number): boolean {
+    if (this.forcedRebuilds > 0) {
+      this.forcedRebuilds--;
+      return true;
+    }
+    return this.rebuildRate > 0 && rebuilds < 3 && this.random() < this.rebuildRate;
+  }
+
+  /** Not a transaction: only its hash is ever signed here. */
+  private fakeTx(): string {
+    return `84a400${this.hash()}${this.hash()}a0f5f6`;
+  }
+
+  private hash(): string {
+    let out = "";
+    for (let i = 0; i < 8; i++) out += Math.floor(this.random() * 0x100000000).toString(16).padStart(8, "0");
+    return out;
+  }
+
+  private feed(id: string): FeedState {
+    const feed = this.feeds.find((f) => f.id === id);
+    if (!feed) throw new ApiError("UNKNOWN_FEED", `There is no market called ${id}.`, 404);
+    return feed;
+  }
+
+  private wallet(owner: string): Wallet {
+    if (!isHex(owner, 28)) throw new ApiError("BAD_OWNER", "The owner must be a 28-byte key hash in hex.");
+    let wallet = this.wallets.get(owner);
+    if (!wallet) {
+      wallet = {
+        owner,
+        address: null,
+        walletTusd: 0n,
+        walletLovelace: 0n,
+        accountTusd: 0n,
+        accountLovelace: 0n,
+        utxos: 0,
+        session: null,
+        shares: 0n,
+      };
+      this.wallets.set(owner, wallet);
+    }
+    return wallet;
+  }
+
+  private walletAt(address: string): Wallet {
+    let owner: string;
+    try {
+      owner = paymentKeyHash(address);
+    } catch {
+      throw new ApiError("BAD_ADDRESS", "That is not a wallet address.");
+    }
+    const wallet = this.wallet(owner);
+    wallet.address = address;
+    return wallet;
+  }
+
+  private nav(): bigint {
+    return this.liquid + this.reserved;
+  }
+
+  private publicPosition(p: SimPosition): Position {
+    return {
+      id: p.id,
+      owner: p.owner,
+      feed: p.feed,
+      side: p.side,
+      stake: p.stake,
+      reserve: p.reserve,
+      payout: p.payout,
+      strike: p.strike,
+      openedAt: p.openedAt,
+      expiry: p.expiry,
+      state: p.state,
+      openTx: p.openTx,
+      closeTx: p.closeTx,
+      closePrice: p.closePrice,
+      oneTap: p.oneTap,
+    };
+  }
+
+  private balanceOf(owner: string, address?: string): Balance {
+    const wallet = this.wallet(owner);
+    if (address) wallet.address = address;
+    return {
+      wallet:
+        wallet.address === null
+          ? null
+          : { tusd: wallet.walletTusd.toString(), lovelace: wallet.walletLovelace.toString() },
+      account: {
+        tusd: wallet.accountTusd.toString(),
+        lovelace: wallet.accountLovelace.toString(),
+        utxos: wallet.utxos,
+        session: wallet.session,
+      },
+      shares: wallet.shares.toString(),
+    };
+  }
+
+  private vaultOf(address?: string): Vault {
+    const nav = this.nav();
+    let yours = 0n;
+    if (address) {
+      try {
+        yours = this.wallets.get(paymentKeyHash(address))?.shares ?? 0n;
+      } catch {
+        yours = 0n;
+      }
+    }
+    return {
+      liquid: this.liquid.toString(),
+      reserved: this.reserved.toString(),
+      nav: nav.toString(),
+      shares: this.shares.toString(),
+      sharePrice: this.shares === 0n ? 1 : Number(nav) / Number(this.shares),
+      openPositions: this.live.filter((p) => p.state === "open" || p.state === "settling").length,
+      exposureBps: nav === 0n ? 0 : Number((this.reserved * 10_000n) / nav),
+      yourShares: yours.toString(),
+      yourValue: (this.shares === 0n ? 0n : (yours * nav) / this.shares).toString(),
+    };
+  }
+
+  private configNow(): Config {
+    return {
+      network: "devnet",
+      explorer: null,
+      tusd: { unit: `${"5d".repeat(28)}74555344`, policyId: "5d".repeat(28), assetName: "74555344", decimals: 6 },
+      market: {
+        address: "addr_test1wq…simulated",
+        scriptHash: "3a".repeat(28),
+        vaultUnit: `${"3a".repeat(28)}5641554c54`,
+        shareUnit: `${"3a".repeat(28)}5449434b2d4c50`,
+        positionUnit: `${"3a".repeat(28)}504f53`,
+      },
+      account: { address: "addr_test1wp…simulated", scriptHash: "7c".repeat(28) },
+      settings: { address: "addr_test1wz…simulated", policyId: "e1".repeat(28), paused: false },
+      params: {
+        payoutMinBps: 7000,
+        payoutMaxBps: 9000,
+        minStake: tusd(1).toString(),
+        maxStake: tusd(5000).toString(),
+        maxExposureBps: 3000,
+        minLeadMs: 30_000,
+        maxDurationMs: 3_600_000,
+        maxQuoteAgeMs: 180_000,
+        refundDelayMs: 600_000,
+      },
+      feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, payoutBps: f.payoutBps })),
+      durations: [
+        { seconds: 180, cutoff: 45 },
+        { seconds: 300, cutoff: 60 },
+        { seconds: 900, cutoff: 120 },
+      ],
+      priceSource: "Simulated",
+      quoteHoldMs: 20_000,
+      faucet: { tusd: tusd(1000).toString(), ada: "50000000" },
+      blockTimeMs: this.blockTimeMs,
+    };
+  }
+
+  /** Opaque, and the same through a rebuild, when the opening transaction changes. */
+  private positionId(): string {
+    return `pos-${(++this.counter).toString(36)}-${this.hash().slice(0, 10)}`;
+  }
+
+  /** Check a trade against the limits and make the position it would open. */
+  private quote(owner: string, feedId: string, side: Side, stakeText: string, duration: number, oneTap: boolean): SimPosition {
+    const config = this.configNow();
+    const feed = this.feed(feedId);
+    if (side !== "higher" && side !== "lower") throw new ApiError("BAD_SIDE", "A trade is higher or lower.");
+    const slot = config.durations.find((d) => d.seconds === duration);
+    if (!slot) throw new ApiError("BAD_DURATION", "Trades last 3, 5 or 15 minutes.");
+    const stake = toBig(stakeText);
+    if (stake < toBig(config.params.minStake)) throw new ApiError("STAKE_TOO_SMALL", "The smallest trade is $1.");
+    if (stake > toBig(config.params.maxStake)) throw new ApiError("STAKE_TOO_LARGE", "The largest trade is $5,000.");
+    const reserve = mulBps(stake, feed.payoutBps);
+    if (reserve > this.liquid) throw new ApiError("VAULT_EMPTY", "The vault cannot cover this trade right now.");
+    if ((this.reserved + reserve) * 10_000n > BigInt(config.params.maxExposureBps) * this.nav()) {
+      throw new ApiError("EXPOSURE", "The vault has reached its limit of open trades. Try a smaller amount.");
+    }
+    const now = this.now();
+    const txHash = this.hash();
+    return {
+      id: this.positionId(),
+      owner,
+      feed: feed.id,
+      side,
+      stake: stake.toString(),
+      reserve: reserve.toString(),
+      payout: (stake + reserve).toString(),
+      strike: feed.price,
+      openedAt: now,
+      expiry: expiryFor(now, slot.seconds, slot.cutoff),
+      state: "sending",
+      openTx: txHash,
+      closeTx: null,
+      closePrice: null,
+      oneTap,
+      signed: false,
+      createdAt: now,
+      landAt: 0,
+      settleAt: 0,
+      willFail: false,
+      fromAccount: oneTap,
+    };
+  }
+
+  // ------------------------------------------------------------------ API
+
+  async health(): Promise<Health> {
+    await this.lag();
+    const now = this.now();
+    return { ok: true, network: "devnet", tip: { slot: Math.floor(now / 1000), time: now } };
+  }
+
+  async config(): Promise<Config> {
+    await this.lag();
+    return this.configNow();
+  }
+
+  stream(owner: string | null, handlers: StreamHandlers): () => void {
+    const sub: Subscriber = { owner, handlers };
+    this.subscribers.add(sub);
+    queueMicrotask(() => handlers.status?.(true));
+    return () => {
+      this.subscribers.delete(sub);
+    };
+  }
+
+  async prices(feedId: string, seconds: number): Promise<{ feed: string; points: PricePoint[] }> {
+    await this.lag();
+    const feed = this.feed(feedId);
+    const from = this.now() - seconds * 1000;
+    return { feed: feed.id, points: feed.history.filter(([t]) => t >= from).map(([t, p]) => [t, p]) };
+  }
+
+  async balance(owner: string, address?: string): Promise<Balance> {
+    await this.lag();
+    return this.balanceOf(owner, address);
+  }
+
+  async positions(owner: string): Promise<{ open: Position[]; closed: Position[] }> {
+    await this.lag();
+    return {
+      open: this.live.filter((p) => p.owner === owner).map((p) => this.publicPosition(p)),
+      closed: this.done.filter((p) => p.owner === owner).map((p) => this.publicPosition(p)),
+    };
+  }
+
+  async vault(address?: string): Promise<Vault> {
+    await this.lag();
+    return this.vaultOf(address);
+  }
+
+  async faucet(address: string): Promise<FaucetResponse> {
+    await this.lag();
+    const wallet = this.walletAt(address);
+    const config = this.configNow();
+    if (wallet.walletTusd > tusd(50_000)) {
+      throw new ApiError("FAUCET_LIMIT", "This wallet already holds plenty of test funds.", 429);
+    }
+    const txHash = this.hash();
+    this.effects.push({
+      at: this.now() + this.blockTimeMs,
+      run: () => {
+        wallet.walletTusd += toBig(config.faucet.tusd);
+        wallet.walletLovelace += toBig(config.faucet.ada);
+        this.emitBalance(wallet.owner);
+      },
+    });
+    return { txHash, tusd: config.faucet.tusd, ada: config.faucet.ada };
+  }
+
+  async buildTx(request: BuildRequest): Promise<BuildResponse> {
+    await this.lag();
+    const wallet = this.walletAt(request.wallet.changeAddress);
+    const now = this.now();
+    let expiresAt = now + 120_000;
+    let position: SimPosition | undefined;
+    let summary: Record<string, unknown> = { action: request.action };
+
+    if (wallet.walletLovelace < FEE_LOVELACE) {
+      throw new ApiError("NO_ADA", "This wallet has no test ADA for the network fee. Get test funds first.");
+    }
+    switch (request.action) {
+      case "account.fund": {
+        const amount = toBig(request.params.amount);
+        const session = request.params.session;
+        if (amount <= 0n) throw new ApiError("BAD_AMOUNT", "Enter an amount to move.");
+        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        if (!isHex(session.keyHash, 28)) throw new ApiError("BAD_SESSION", "The trading key hash must be 28 bytes in hex.");
+        if (session.expiry <= now) throw new ApiError("BAD_SESSION", "The trading key would already be expired.");
+        if (wallet.walletLovelace < FEE_LOVELACE + ACCOUNT_DEPOSIT_LOVELACE) {
+          throw new ApiError("NO_ADA", "Your wallet needs about 2.5 test ADA to open the trading account.");
+        }
+        summary = { ...summary, amount: amount.toString(), session };
+        break;
+      }
+      case "account.withdraw": {
+        const amount = request.params.amount === "all" ? wallet.accountTusd : toBig(request.params.amount);
+        if (amount <= 0n) throw new ApiError("BAD_AMOUNT", "There is nothing to withdraw.");
+        if (amount > wallet.accountTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your trading account does not hold that much.");
+        summary = { ...summary, amount: amount.toString() };
+        break;
+      }
+      case "vault.deposit": {
+        const amount = toBig(request.params.amount);
+        if (amount <= 0n) throw new ApiError("BAD_AMOUNT", "Enter an amount to deposit.");
+        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        const minted = this.shares === 0n ? amount : (amount * this.shares) / this.nav();
+        summary = { ...summary, amount: amount.toString(), shares: minted.toString() };
+        break;
+      }
+      case "vault.withdraw": {
+        const shares = toBig(request.params.shares);
+        if (shares <= 0n) throw new ApiError("BAD_AMOUNT", "Enter how much to withdraw.");
+        if (shares > wallet.shares) throw new ApiError("INSUFFICIENT_FUNDS", "You do not hold that many shares.");
+        const amount = (shares * this.nav()) / this.shares;
+        if (amount > this.liquid) {
+          throw new ApiError("VAULT_BUSY", "Part of the vault is locked in open trades. Try a smaller amount or wait a few minutes.");
+        }
+        summary = { ...summary, shares: shares.toString(), amount: amount.toString() };
+        break;
+      }
+      case "trade": {
+        const { feed, side, stake, duration } = request.params;
+        position = this.quote(wallet.owner, feed, side, stake, duration, false);
+        if (toBig(stake) > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        expiresAt = Math.min(now + this.configNow().quoteHoldMs, position.expiry);
+        summary = { ...summary, strike: position.strike, expiry: position.expiry };
+        break;
+      }
+    }
+
+    const id = `b${++this.counter}`;
+    const txHash = position?.openTx ?? this.hash();
+    this.builds.set(id, { id, owner: wallet.owner, request, txHash, expiresAt, position, rebuilds: 0 });
+    return {
+      id,
+      tx: this.fakeTx(),
+      txHash,
+      expiresAt,
+      summary,
+      position: position ? this.publicPosition(position) : undefined,
+    };
+  }
+
+  async submitTx(request: SubmitRequest): Promise<SubmitResponse> {
+    await this.lag();
+    const build = this.builds.get(request.id);
+    if (!build) throw new ApiError("UNKNOWN_TX", "That transaction is no longer waiting. Start again.", 404);
+    const now = this.now();
+    if (now > build.expiresAt) {
+      this.builds.delete(build.id);
+      throw new ApiError("QUOTE_EXPIRED", "That took too long and the transaction expired. Start again.", 410);
+    }
+    if (request.witnessSet !== undefined && !request.signatures?.length) {
+      throw new ApiError("SIM_WALLET", "The simulation only takes signatures from the wallet in this browser.");
+    }
+    const signed = (request.signatures ?? []).some(
+      (s) => isHex(s.vkey, 32) && keyHash(s.vkey) === build.owner && verifyTxHash(s.vkey, build.txHash, s.signature),
+    );
+    if (!signed) throw new ApiError("BAD_SIGNATURE", "The transaction was not signed by the wallet that pays for it.");
+    if (this.vaultMoved(build.rebuilds)) {
+      // Same request, same id, a new transaction to sign. A held price stays held.
+      build.rebuilds++;
+      build.txHash = this.hash();
+      if (build.position) build.position.openTx = build.txHash;
+      throw this.rebuild({ id: build.id, tx: this.fakeTx(), txHash: build.txHash, expiresAt: build.expiresAt });
+    }
+    this.builds.delete(build.id);
+
+    const wallet = this.wallet(build.owner);
+    const landAt = now + this.blockTimeMs;
+    const action = build.request;
+    wallet.walletLovelace -= FEE_LOVELACE;
+    let position: SimPosition | undefined;
+
+    switch (action.action) {
+      case "account.fund": {
+        const amount = toBig(action.params.amount);
+        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        wallet.walletTusd -= amount;
+        wallet.walletLovelace -= ACCOUNT_DEPOSIT_LOVELACE;
+        this.effects.push({
+          at: landAt,
+          run: () => {
+            wallet.accountTusd += amount;
+            wallet.accountLovelace += ACCOUNT_DEPOSIT_LOVELACE;
+            wallet.utxos += 1;
+            wallet.session = action.params.session;
+            this.emitBalance(wallet.owner);
+          },
+        });
+        break;
+      }
+      case "account.withdraw": {
+        const amount = action.params.amount === "all" ? wallet.accountTusd : toBig(action.params.amount);
+        if (amount > wallet.accountTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your trading account does not hold that much.");
+        wallet.accountTusd -= amount;
+        const emptied = wallet.accountTusd === 0n;
+        this.effects.push({
+          at: landAt,
+          run: () => {
+            wallet.walletTusd += amount;
+            if (emptied && wallet.accountTusd === 0n) {
+              wallet.walletLovelace += wallet.accountLovelace;
+              wallet.accountLovelace = 0n;
+              wallet.utxos = 0;
+              wallet.session = null;
+            }
+            this.emitBalance(wallet.owner);
+          },
+        });
+        break;
+      }
+      case "vault.deposit": {
+        const amount = toBig(action.params.amount);
+        if (amount > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        wallet.walletTusd -= amount;
+        this.effects.push({
+          at: landAt,
+          run: () => {
+            const minted = this.shares === 0n ? amount : (amount * this.shares) / this.nav();
+            this.liquid += amount;
+            this.shares += minted;
+            wallet.shares += minted;
+            this.emitBalance(wallet.owner);
+            this.emitVault();
+          },
+        });
+        break;
+      }
+      case "vault.withdraw": {
+        const shares = toBig(action.params.shares);
+        if (shares > wallet.shares) throw new ApiError("INSUFFICIENT_FUNDS", "You do not hold that many shares.");
+        wallet.shares -= shares;
+        this.effects.push({
+          at: landAt,
+          run: () => {
+            const value = (shares * this.nav()) / this.shares;
+            const amount = value > this.liquid ? this.liquid : value;
+            this.shares -= shares;
+            this.liquid -= amount;
+            wallet.walletTusd += amount;
+            this.emitBalance(wallet.owner);
+            this.emitVault();
+          },
+        });
+        break;
+      }
+      case "trade": {
+        position = build.position!;
+        const stake = toBig(position.stake);
+        if (stake > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
+        wallet.walletTusd -= stake;
+        position.signed = true;
+        position.landAt = landAt;
+        this.live.push(position);
+        this.emitPosition(position);
+        break;
+      }
+    }
+    this.emitBalance(wallet.owner);
+    this.flush();
+    return { txHash: build.txHash, position: position ? this.publicPosition(position) : undefined };
+  }
+
+  async trade(request: TradeRequest): Promise<TradeResponse> {
+    await this.lag();
+    const wallet = this.wallet(request.owner);
+    const now = this.now();
+    if (!wallet.session) throw new ApiError("NO_SESSION", "One tap is not turned on for this wallet.");
+    if (wallet.session.expiry <= now) throw new ApiError("SESSION_EXPIRED", "Your trading key has expired. Turn one tap on again.");
+    const position = this.quote(request.owner, request.feed, request.side, request.stake, request.duration, true);
+    const stake = toBig(position.stake);
+    if (stake > wallet.accountTusd) {
+      throw new ApiError("INSUFFICIENT_FUNDS", "Your trading account does not hold that much. Deposit to keep trading.");
+    }
+    wallet.accountTusd -= stake;
+    const id = `t${++this.counter}`;
+    this.trades.set(id, { position, rebuilds: 0 });
+    this.live.push(position);
+    this.emitPosition(position);
+    this.emitBalance(request.owner);
+    this.flush();
+    return { id, txHash: position.openTx, position: this.publicPosition(position) };
+  }
+
+  async tradeSign(request: TradeSignRequest): Promise<{ position: Position }> {
+    await this.lag();
+    const pending = this.trades.get(request.id);
+    if (!pending || pending.position.signed) {
+      throw new ApiError("UNKNOWN_TRADE", "That trade is no longer waiting for a signature.", 404);
+    }
+    const position = pending.position;
+    if (position.state !== "sending") {
+      this.trades.delete(request.id);
+      throw new ApiError("QUOTE_EXPIRED", "That trade waited too long for its signature. Place it again.", 410);
+    }
+    const session = this.wallet(position.owner).session;
+    const ok =
+      session !== null &&
+      isHex(request.vkey, 32) &&
+      keyHash(request.vkey) === session.keyHash &&
+      verifyTxHash(request.vkey, position.openTx, request.signature);
+    if (!ok) throw new ApiError("BAD_SIGNATURE", "The trade was not signed by this account's trading key.");
+    if (this.vaultMoved(pending.rebuilds)) {
+      pending.rebuilds++;
+      position.openTx = this.hash();
+      this.emitPosition(position);
+      this.flush();
+      throw this.rebuild({
+        id: request.id,
+        tx: this.fakeTx(),
+        txHash: position.openTx,
+        expiresAt: position.createdAt + UNSIGNED_TRADE_TTL_MS,
+      });
+    }
+    this.trades.delete(request.id);
+    position.signed = true;
+    position.landAt = this.now() + Math.round(this.blockTimeMs * (0.6 + this.random() * 0.8));
+    position.willFail = this.random() < this.failRate;
+    return { position: this.publicPosition(position) };
+  }
+
+  private rebuild(draft: Draft): ApiError {
+    return new ApiError("REBUILD", "The vault moved. Sign the transaction again.", 409, draft);
+  }
+
+  // ----------------------------------------------------------------- demo
+
+  /**
+   * Put a wallet into a ready-made state, for screenshots and manual checks of
+   * the simulation: funded, one tap on, one trade on chain and three sending.
+   * With no session: funded only.
+   */
+  seedDemo(address: string, session: Session | null): void {
+    const wallet = this.walletAt(address);
+    const now = this.now();
+    wallet.walletTusd = tusd(875);
+    wallet.walletLovelace = 46_800_000n;
+    if (session === null) {
+      // Funded, nothing else: the state just before one tap is turned on.
+      wallet.walletTusd = tusd(1000);
+      wallet.walletLovelace = 50_000_000n;
+      wallet.accountTusd = 0n;
+      wallet.accountLovelace = 0n;
+      wallet.utxos = 0;
+      wallet.session = null;
+      return;
+    }
+    wallet.accountTusd = tusd(400);
+    wallet.accountLovelace = ACCOUNT_DEPOSIT_LOVELACE;
+    wallet.utxos = 1;
+    wallet.session = session;
+    wallet.shares = tusd(960);
+    const make = (feedId: string, side: Side, dollars: number, agoMs: number, state: "open" | "sending", offset: number): void => {
+      const feed = this.feed(feedId);
+      const at = now - agoMs;
+      const past = feed.history.find(([t]) => t >= at)?.[1] ?? feed.price;
+      const stake = tusd(dollars);
+      const reserve = mulBps(stake, feed.payoutBps);
+      const txHash = this.hash();
+      const p: SimPosition = {
+        id: this.positionId(),
+        owner: wallet.owner,
+        feed: feed.id,
+        side,
+        stake: stake.toString(),
+        reserve: reserve.toString(),
+        payout: (stake + reserve).toString(),
+        strike: past * (1 + offset),
+        openedAt: at,
+        expiry: expiryFor(now, 180, 45),
+        state,
+        openTx: txHash,
+        closeTx: null,
+        closePrice: null,
+        oneTap: true,
+        signed: true,
+        createdAt: at,
+        landAt: state === "sending" ? now + this.blockTimeMs + agoMs : 0,
+        settleAt: 0,
+        willFail: false,
+        fromAccount: true,
+      };
+      if (state === "open") {
+        this.liquid -= reserve;
+        this.reserved += reserve;
+      }
+      this.live.push(p);
+    };
+    const first = this.feeds[0]!.id;
+    make(first, "lower", 25, 38_000, "open", 0.00035);
+    make(first, "higher", 25, 3_000, "sending", 0);
+    make(first, "higher", 25, 2_000, "sending", 0.00002);
+    make(first, "higher", 25, 1_000, "sending", -0.00003);
+    // Two finished trades, so History is not empty.
+    for (const [side, dollars, won] of [["higher", 50, true], ["lower", 25, false]] as const) {
+      const feed = this.feeds[1]!;
+      const stake = tusd(dollars);
+      const reserve = mulBps(stake, feed.payoutBps);
+      const txHash = this.hash();
+      const strike = feed.price * 0.999;
+      this.done.push({
+        id: this.positionId(),
+        owner: wallet.owner,
+        feed: feed.id,
+        side,
+        stake: stake.toString(),
+        reserve: reserve.toString(),
+        payout: (stake + reserve).toString(),
+        strike,
+        openedAt: now - 600_000,
+        expiry: now - 420_000,
+        state: won ? "won" : "lost",
+        openTx: txHash,
+        closeTx: this.hash(),
+        closePrice: (side === "higher") === won ? strike * 1.0006 : strike * 0.9994,
+        oneTap: true,
+        signed: true,
+        createdAt: now - 600_000,
+        landAt: 0,
+        settleAt: 0,
+        willFail: false,
+        fromAccount: true,
+      });
+    }
+  }
+}

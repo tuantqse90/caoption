@@ -1,0 +1,804 @@
+import {
+  ApiError,
+  isQuoteExpired,
+  rebuildOf,
+  type ApiClient,
+  type Balance,
+  type BuildAction,
+  type BuildResponse,
+  type Config,
+  type Draft,
+  type Feed,
+  type Position,
+  type PriceEvent,
+  type PricePoint,
+  type Side,
+  type SubmitResponse,
+  type Vault,
+} from "../api/types";
+import { toBig, usd } from "../lib/money";
+import type { KeyStore } from "../lib/storage";
+import {
+  browserWallet,
+  createTradingKey,
+  forgetTradingKey,
+  loadTradingKey,
+  usableTradingKey,
+  type TradingKey,
+} from "../wallet/browser";
+import { connectCip30 } from "../wallet/cip30";
+import { WalletDeclined, type WalletConnection } from "../wallet/types";
+
+// The app's state and everything that changes it. React reads it through
+// useStore; nothing here imports React, so the tests drive it directly.
+//
+// Two channels: `state` for what changes rarely (wallet, balances, positions,
+// which screen), and `live` for prices, which change several times a second
+// and are read by the chart on its own clock.
+
+export type Route = "trade" | "history" | "vault" | "wallet" | "account";
+
+export type Sheet =
+  | { kind: "connect" }
+  | { kind: "onetap" }
+  | { kind: "deposit" }
+  | { kind: "withdraw" }
+  | { kind: "confirm"; side: Side }
+  | { kind: "receipt"; id: string }
+  | { kind: "markets" }
+  | { kind: "positions" }
+  | { kind: "menu" }
+  | null;
+
+export type Notice = {
+  id: number;
+  tone: "win" | "loss" | "info" | "error";
+  title: string;
+  text?: string;
+};
+
+/** A transaction this session sent, for the wallet's activity list. */
+export type Activity = {
+  id: string;
+  label: string;
+  detail: string;
+  amount: string;
+  txHash: string;
+  at: number;
+};
+
+export type AppState = {
+  phase: "loading" | "ready" | "error";
+  error: string | null;
+  /** True on the built-in simulation: nothing is on a chain. */
+  sim: boolean;
+  /** Whether the event stream is connected. */
+  online: boolean;
+  config: Config | null;
+  wallet: WalletConnection | null;
+  balance: Balance | null;
+  vault: Vault | null;
+  /** Sending, open and settling, oldest first. */
+  positions: Position[];
+  /** Finished, newest first. */
+  closed: Position[];
+  feed: string;
+  duration: number;
+  stake: bigint;
+  /** The trader's choice; one tap also needs a usable trading key. */
+  oneTapOn: boolean;
+  route: Route;
+  sheet: Sheet;
+  notices: Notice[];
+  activity: Activity[];
+  /** Taps sent and not yet answered. */
+  inFlight: number;
+  /** Past the welcome screen: connected, or looking around without a wallet. */
+  entered: boolean;
+};
+
+export type Live = {
+  prices: Map<string, { price: number; t: number }>;
+  /** One point a second per market, oldest first. */
+  history: Map<string, PricePoint[]>;
+};
+
+export type StoreOptions = {
+  api: ApiClient;
+  storage: KeyStore;
+  now?: () => number;
+  /** False in tests: no polling, no timers. */
+  timers?: boolean;
+};
+
+const PREFS_KEY = "tick.prefs.v1";
+const CONNECTED_KEY = "tick.connected.v1";
+const HISTORY_CAP = 3700;
+const FINAL: ReadonlySet<Position["state"]> = new Set(["won", "lost", "tie", "refunded"]);
+
+type Prefs = { feed?: string; duration?: number; stake?: string; oneTapOn?: boolean };
+
+export function isFinal(state: Position["state"]): boolean {
+  return FINAL.has(state);
+}
+
+/**
+ * Where the prices come from, as the service names it. The built-in
+ * simulation signs nothing, so there the oracle is not mentioned.
+ */
+export function priceSourceText(config: Config | null, sim: boolean): string {
+  const source = config?.priceSource?.trim() || (sim ? "Simulated" : "a public exchange feed");
+  return sim ? `Prices: ${source}` : `Prices: ${source}, signed by the Tick oracle`;
+}
+
+/** How many times a transaction is signed again because the vault moved under it. */
+export const MAX_REBUILDS = 5;
+/** How many times a build that expired before it was sent is asked for again. */
+const MAX_REQUOTES = 2;
+
+/** What a person should read when something failed. */
+export function describeError(err: unknown): string {
+  if (err instanceof WalletDeclined) return err.message;
+  // Only reached when every signature in a row met a vault that had moved again.
+  if (rebuildOf(err)) return "The vault kept changing while this was sent. Try again in a moment.";
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof Error && err.message) return err.message;
+  return "Something went wrong. Try again.";
+}
+
+export class Store {
+  readonly api: ApiClient;
+  readonly storage: KeyStore;
+  readonly now: () => number;
+  readonly live: Live = { prices: new Map(), history: new Map() };
+  state: AppState;
+
+  private readonly timers: boolean;
+  private readonly listeners = new Set<() => void>();
+  private readonly liveListeners = new Set<() => void>();
+  private closeStream: (() => void) | null = null;
+  private poll: ReturnType<typeof setInterval> | null = null;
+  private noticeId = 0;
+  /** Positions this browser gave up on; later events about them are ignored. */
+  private readonly dropped = new Set<string>();
+  /** When each position was first seen here, to survive a stale list. */
+  private readonly seenAt = new Map<string, number>();
+  /** When each finished position's result arrived, for the chart's result marks. */
+  readonly closedAt = new Map<string, number>();
+  /** When each position was first seen on chain, for the "On chain" mark. */
+  readonly landedAt = new Map<string, number>();
+  /** Counts balance events, to tell whether one arrived during a request. */
+  private balanceEvents = 0;
+
+  constructor(options: StoreOptions) {
+    this.api = options.api;
+    this.storage = options.storage;
+    this.now = options.now ?? (() => Date.now());
+    this.timers = options.timers ?? true;
+    this.state = {
+      phase: "loading",
+      error: null,
+      sim: options.api.kind === "sim",
+      online: false,
+      config: null,
+      wallet: null,
+      balance: null,
+      vault: null,
+      positions: [],
+      closed: [],
+      feed: "",
+      duration: 180,
+      stake: 25_000_000n,
+      oneTapOn: true,
+      route: "trade",
+      sheet: null,
+      notices: [],
+      activity: [],
+      inFlight: 0,
+      entered: false,
+    };
+  }
+
+  // ------------------------------------------------------------ plumbing
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  subscribeLive = (listener: () => void): (() => void) => {
+    this.liveListeners.add(listener);
+    return () => this.liveListeners.delete(listener);
+  };
+
+  getState = (): AppState => this.state;
+
+  private set(patch: Partial<AppState>): void {
+    this.state = { ...this.state, ...patch };
+    for (const listener of this.listeners) listener();
+  }
+
+  private later(ms: number, run: () => void): void {
+    if (this.timers) setTimeout(run, ms);
+  }
+
+  dispose(): void {
+    this.closeStream?.();
+    this.closeStream = null;
+    if (this.poll !== null) clearInterval(this.poll);
+    this.poll = null;
+  }
+
+  // ---------------------------------------------------------------- start
+
+  async init(): Promise<void> {
+    try {
+      const config = await this.api.config();
+      const prefs = this.readPrefs();
+      const feed = config.feeds.find((f) => f.id === prefs.feed)?.id ?? config.feeds[0]?.id ?? "";
+      const duration =
+        config.durations.find((d) => d.seconds === prefs.duration)?.seconds ?? config.durations[0]?.seconds ?? 180;
+      const min = toBig(config.params.minStake);
+      const max = toBig(config.params.maxStake);
+      let stake = prefs.stake ? toBig(prefs.stake) : 25_000_000n;
+      if (stake < min) stake = min;
+      if (stake > max) stake = max;
+      this.set({ config, feed, duration, stake, oneTapOn: prefs.oneTapOn ?? true });
+
+      await Promise.all(
+        config.feeds.map(async (f) => {
+          try {
+            const { points } = await this.api.prices(f.id, 1800);
+            this.live.history.set(f.id, points.slice(-HISTORY_CAP));
+            const last = points[points.length - 1];
+            if (last) this.live.prices.set(f.id, { price: last[1], t: last[0] });
+          } catch {
+            this.live.history.set(f.id, []);
+          }
+        }),
+      );
+      try {
+        this.set({ vault: await this.api.vault() });
+      } catch {
+        // The vault panel shows a dash until the next refresh.
+      }
+      this.openStream(null);
+      this.set({ phase: "ready" });
+      await this.reconnect();
+      if (this.timers) this.poll = setInterval(() => void this.refresh(), 8000);
+    } catch (err) {
+      this.set({ phase: "error", error: describeError(err) });
+    }
+  }
+
+  private openStream(owner: string | null): void {
+    this.closeStream?.();
+    this.closeStream = this.api.stream(owner, {
+      price: (event) => this.onPrice(event),
+      position: (position) => this.onPosition(position),
+      balance: (balance) => this.onBalance(balance),
+      vault: (vault) => this.onVault(vault),
+      status: (online) => {
+        if (online !== this.state.online) this.set({ online });
+      },
+    });
+  }
+
+  /** Come back as the wallet used last time, without asking anything. */
+  private async reconnect(): Promise<void> {
+    const last = this.storage.get(CONNECTED_KEY);
+    if (last === null) return;
+    try {
+      if (last === "browser") await this.connectBrowser();
+      else if (last.startsWith("cip30:") && !this.state.sim) await this.connectWallet(last.slice(6));
+    } catch {
+      this.storage.remove(CONNECTED_KEY);
+    }
+  }
+
+  // --------------------------------------------------------------- prefs
+
+  private readPrefs(): Prefs {
+    try {
+      return JSON.parse(this.storage.get(PREFS_KEY) ?? "{}") as Prefs;
+    } catch {
+      return {};
+    }
+  }
+
+  private savePrefs(): void {
+    const { feed, duration, stake, oneTapOn } = this.state;
+    this.storage.set(PREFS_KEY, JSON.stringify({ feed, duration, stake: stake.toString(), oneTapOn }));
+  }
+
+  setFeed(feed: string): void {
+    if (!this.state.config?.feeds.some((f) => f.id === feed)) return;
+    this.set({ feed });
+    this.savePrefs();
+  }
+
+  setDuration(seconds: number): void {
+    if (!this.state.config?.durations.some((d) => d.seconds === seconds)) return;
+    this.set({ duration: seconds });
+    this.savePrefs();
+  }
+
+  /** Set the stake, kept within the protocol's limits. */
+  setStake(stake: bigint): void {
+    const config = this.state.config;
+    if (!config) return;
+    const min = toBig(config.params.minStake);
+    const max = toBig(config.params.maxStake);
+    this.set({ stake: stake < min ? min : stake > max ? max : stake });
+    this.savePrefs();
+  }
+
+  setOneTapOn(on: boolean): void {
+    this.set({ oneTapOn: on });
+    this.savePrefs();
+  }
+
+  go(route: Route): void {
+    this.set({ route, sheet: null, entered: true });
+  }
+
+  /** Leave the welcome screen without a wallet. */
+  enter(): void {
+    this.set({ entered: true });
+  }
+
+  open(sheet: Sheet): void {
+    this.set({ sheet });
+  }
+
+  closeSheet(): void {
+    this.set({ sheet: null });
+  }
+
+  // -------------------------------------------------------------- derived
+
+  feedOf(id: string): Feed | undefined {
+    return this.state.config?.feeds.find((f) => f.id === id);
+  }
+
+  /** The trading key this browser may use right now, or null. */
+  tradingKey(): TradingKey | null {
+    const { wallet, balance } = this.state;
+    if (!wallet || !balance) return null;
+    return usableTradingKey(loadTradingKey(this.storage, wallet.keyHash), balance.account.session, this.now());
+  }
+
+  /** One tap is set up and switched on. */
+  oneTapActive(): boolean {
+    return this.state.oneTapOn && this.tradingKey() !== null;
+  }
+
+  /** What the next trade can spend: the trading account with one tap, else the wallet. */
+  spendable(): bigint {
+    const { balance } = this.state;
+    if (!balance) return 0n;
+    return this.oneTapActive() ? toBig(balance.account.tusd) : toBig(balance.wallet?.tusd);
+  }
+
+  // --------------------------------------------------------------- wallet
+
+  private async attach(wallet: WalletConnection, remember: string): Promise<void> {
+    this.dropped.clear();
+    this.seenAt.clear();
+    this.closedAt.clear();
+    this.landedAt.clear();
+    this.set({ wallet, balance: null, positions: [], closed: [], activity: [], entered: true });
+    this.storage.set(CONNECTED_KEY, remember);
+    this.openStream(wallet.keyHash);
+    await this.refresh();
+  }
+
+  async connectBrowser(): Promise<void> {
+    const mainnet = this.state.config?.network === "mainnet";
+    await this.attach(browserWallet(this.storage, mainnet), "browser");
+  }
+
+  async connectWallet(id: string): Promise<void> {
+    const mainnet = this.state.config?.network === "mainnet";
+    await this.attach(await connectCip30(id, mainnet), `cip30:${id}`);
+  }
+
+  disconnect(): void {
+    this.storage.remove(CONNECTED_KEY);
+    this.dropped.clear();
+    this.seenAt.clear();
+    this.set({
+      wallet: null,
+      balance: null,
+      positions: [],
+      closed: [],
+      activity: [],
+      sheet: null,
+      route: "trade",
+      entered: false,
+    });
+    this.openStream(null);
+  }
+
+  /** Read balances, positions and the vault again. */
+  async refresh(): Promise<void> {
+    const wallet = this.state.wallet;
+    try {
+      if (!wallet) {
+        this.set({ vault: await this.api.vault() });
+        return;
+      }
+      const [balance, positions, vault] = await Promise.all([
+        this.api.balance(wallet.keyHash, wallet.address),
+        this.api.positions(wallet.keyHash),
+        this.api.vault(wallet.address),
+      ]);
+      if (this.state.wallet !== wallet) return;
+      this.set({ balance, vault });
+      this.applyPositions(positions.open, positions.closed);
+    } catch {
+      // Keep what is on screen; the next refresh or event corrects it.
+    }
+  }
+
+  private refreshSoon(): void {
+    const block = this.state.config?.blockTimeMs ?? 20_000;
+    this.later(800, () => void this.refresh());
+    this.later(block + 1500, () => void this.refresh());
+    this.later(block * 2 + 3000, () => void this.refresh());
+  }
+
+  // --------------------------------------------------------------- events
+
+  private onPrice(event: PriceEvent): void {
+    this.live.prices.set(event.feed, { price: event.price, t: event.t });
+    let points = this.live.history.get(event.feed);
+    if (!points) {
+      points = [];
+      this.live.history.set(event.feed, points);
+    }
+    const second = Math.floor(event.t / 1000) * 1000;
+    const last = points[points.length - 1];
+    if (last && last[0] === second) last[1] = event.price;
+    else if (!last || second > last[0]) {
+      points.push([second, event.price]);
+      if (points.length > HISTORY_CAP) points.splice(0, points.length - HISTORY_CAP);
+    }
+    for (const listener of this.liveListeners) listener();
+  }
+
+  private onBalance(balance: Balance): void {
+    const wallet = this.state.wallet;
+    if (!wallet) return;
+    this.balanceEvents++;
+    if (balance.wallet === null) {
+      // The stream knows the owner, not the wallet's address: keep the wallet
+      // part and read it again.
+      const previous = this.state.balance;
+      this.set({ balance: { ...balance, wallet: previous?.wallet ?? null, shares: previous?.shares ?? balance.shares } });
+      this.later(300, () => void this.refresh());
+    } else this.set({ balance });
+  }
+
+  private onVault(vault: Vault): void {
+    this.set({ vault });
+  }
+
+  private onPosition(position: Position): void {
+    const wallet = this.state.wallet;
+    if (!wallet || position.owner !== wallet.keyHash) return;
+    this.upsert(position, true);
+  }
+
+  /** Take one position's latest state. `announce`: tell the trader how it ended. */
+  private upsert(position: Position, announce: boolean): void {
+    if (this.dropped.has(position.id)) return;
+    const { positions, closed } = this.state;
+    const wasOpen = positions.some((p) => p.id === position.id);
+    const others = positions.filter((p) => p.id !== position.id);
+
+    if (position.state === "failed") {
+      this.dropped.add(position.id);
+      this.set({ positions: others });
+      if (wasOpen || announce) this.notify("error", "Not placed", "Your stake was not used.");
+      return;
+    }
+    if (isFinal(position.state)) {
+      const already = closed.some((p) => p.id === position.id);
+      this.set({
+        positions: others,
+        closed: [position, ...closed.filter((p) => p.id !== position.id)].sort((a, b) => b.expiry - a.expiry),
+      });
+      if (announce && !already) {
+        this.closedAt.set(position.id, this.now());
+        this.announce(position);
+      }
+      return;
+    }
+    if (!this.seenAt.has(position.id)) this.seenAt.set(position.id, this.now());
+    this.markLanded(position, positions.find((p) => p.id === position.id));
+    this.set({ positions: [...others, position].sort((a, b) => a.openedAt - b.openedAt) });
+  }
+
+  /** Note the moment a position this browser saw sending is first seen on chain. */
+  private markLanded(next: Position, previous: Position | undefined): void {
+    if (next.state === "open" && previous?.state === "sending" && !this.landedAt.has(next.id)) {
+      this.landedAt.set(next.id, this.now());
+    }
+  }
+
+  /** Take the service's full lists, keeping what it has not heard of yet. */
+  private applyPositions(open: Position[], closed: Position[]): void {
+    const now = this.now();
+    const known = new Set(open.map((p) => p.id));
+    const finished = new Set(closed.map((p) => p.id));
+    // A trade just sent may be missing from a list read a moment earlier.
+    const fresh = this.state.positions.filter(
+      (p) => !known.has(p.id) && !finished.has(p.id) && p.state === "sending" && now - (this.seenAt.get(p.id) ?? 0) < 15_000,
+    );
+    const ended = closed.filter((p) => this.state.positions.some((q) => q.id === p.id));
+    const gone = this.state.positions.filter((p) => !known.has(p.id) && !finished.has(p.id) && !fresh.includes(p));
+    for (const p of open) {
+      if (!this.seenAt.has(p.id)) this.seenAt.set(p.id, now);
+      this.markLanded(p, this.state.positions.find((q) => q.id === p.id));
+    }
+    this.set({
+      positions: [...open.filter((p) => !this.dropped.has(p.id) && p.state !== "failed" && !isFinal(p.state)), ...fresh].sort(
+        (a, b) => a.openedAt - b.openedAt,
+      ),
+      closed: closed.filter((p) => isFinal(p.state)).sort((a, b) => b.expiry - a.expiry),
+    });
+    for (const p of ended) {
+      this.closedAt.set(p.id, now);
+      this.announce(p);
+    }
+    // In neither list any more: it never landed.
+    for (const p of gone) {
+      if (p.state === "sending") {
+        this.dropped.add(p.id);
+        this.notify("error", "Not placed", "Your stake was not used.");
+      }
+    }
+  }
+
+  private announce(p: Position): void {
+    const name = `${p.feed} ${p.side === "higher" ? "Higher" : "Lower"}`;
+    if (p.state === "won") this.notify("win", usd(toBig(p.reserve), { signed: true }), `${name} won`);
+    else if (p.state === "lost") this.notify("loss", usd(-toBig(p.stake)), `${name} lost`);
+    else if (p.state === "tie") this.notify("info", `${usd(p.stake)} returned`, `${p.feed} closed at your entry price`);
+    else if (p.state === "refunded") this.notify("info", `${usd(p.stake)} returned`, "No closing price was published");
+  }
+
+  notify(tone: Notice["tone"], title: string, text?: string): void {
+    const id = ++this.noticeId;
+    this.set({ notices: [...this.state.notices.slice(-3), { id, tone, title, text }] });
+    this.later(4500, () => this.dismiss(id));
+  }
+
+  dismiss(id: number): void {
+    if (this.state.notices.some((n) => n.id === id)) {
+      this.set({ notices: this.state.notices.filter((n) => n.id !== id) });
+    }
+  }
+
+  // --------------------------------------------------------------- trades
+
+  /** Why a trade of the current stake cannot be placed, or null. */
+  blocker(): string | null {
+    const { config, stake, wallet, balance } = this.state;
+    if (!config) return "Loading";
+    if (!wallet) return null;
+    if (config.settings.paused) return "Trading is paused. Open trades still settle.";
+    if (!balance) return null;
+    if (stake > this.spendable()) {
+      return this.oneTapActive()
+        ? "Your trading account does not hold that much. Deposit to keep trading."
+        : "Your wallet does not hold that much tUSD.";
+    }
+    return null;
+  }
+
+  /**
+   * Higher or Lower was tapped. With one tap on, the trade is sent at once and
+   * the next tap does not wait for it; otherwise the confirm sheet opens.
+   */
+  tap(side: Side): void {
+    const { wallet } = this.state;
+    if (!wallet) {
+      this.open({ kind: "connect" });
+      return;
+    }
+    const blocker = this.blocker();
+    if (blocker) {
+      this.notify("error", "Can't place this trade", blocker);
+      return;
+    }
+    const key = this.oneTapActive() ? this.tradingKey() : null;
+    if (key) void this.oneTap(side, key);
+    else this.open({ kind: "confirm", side });
+  }
+
+  private async oneTap(side: Side, key: TradingKey): Promise<void> {
+    const { wallet, feed, stake, duration } = this.state;
+    if (!wallet) return;
+    let placed: Position | null = null;
+    let answered = false;
+    const eventsBefore = this.balanceEvents;
+    this.set({ inFlight: this.state.inFlight + 1 });
+    try {
+      const quoted = await this.api.trade({ owner: wallet.keyHash, feed, side, stake: stake.toString(), duration });
+      placed = quoted.position;
+      answered = true;
+      this.set({ inFlight: Math.max(0, this.state.inFlight - 1) });
+      // The line goes up now, at the price the service locked.
+      this.upsert(quoted.position, false);
+      // Unless the service's own balance event already came with the answer.
+      if (this.balanceEvents === eventsBefore) this.debit(toBig(quoted.position.stake));
+      this.upsert(await this.signTrade(quoted.id, quoted.txHash, key), true);
+    } catch (err) {
+      if (!answered) this.set({ inFlight: Math.max(0, this.state.inFlight - 1) });
+      if (placed) {
+        this.dropped.add(placed.id);
+        this.set({ positions: this.state.positions.filter((p) => p.id !== placed!.id) });
+        this.notify("error", "Not placed", "Your stake was not used.");
+        void this.refresh();
+      } else this.notify("error", "Can't place this trade", describeError(err));
+    }
+  }
+
+  /**
+   * Sign a one-tap trade with the trading key. When the vault moved since the
+   * trade was built, the service answers with the trade built again: that is
+   * signed and sent under the same id, without a word, a few times at most.
+   */
+  private async signTrade(id: string, txHash: string, key: TradingKey): Promise<Position> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return (await this.api.tradeSign({ id, vkey: key.vkey, signature: key.sign(txHash) })).position;
+      } catch (err) {
+        const draft = rebuildOf(err);
+        if (!draft || attempt >= MAX_REBUILDS) throw err;
+        id = draft.id;
+        txHash = draft.txHash;
+      }
+    }
+  }
+
+  /** Show a stake as spent before the service's balance event says so. */
+  private debit(stake: bigint): void {
+    const balance = this.state.balance;
+    if (!balance) return;
+    const left = toBig(balance.account.tusd) - stake;
+    this.set({ balance: { ...balance, account: { ...balance.account, tusd: (left < 0n ? 0n : left).toString() } } });
+    this.later(400, () => void this.refresh());
+  }
+
+  // ------------------------------------------------- wallet-signed actions
+
+  /** Ask the service for a transaction the wallet will sign. */
+  async build(action: BuildAction): Promise<BuildResponse> {
+    const wallet = this.state.wallet;
+    if (!wallet) throw new Error("Connect a wallet first.");
+    const snapshot = await wallet.snapshot();
+    return this.api.buildTx({ ...action, wallet: snapshot });
+  }
+
+  /**
+   * Sign a built transaction with the wallet and hand it back to the service.
+   * When the vault moved since it was built, the service answers with the same
+   * request built again, and that is signed instead: at once by the wallet in
+   * this browser; by another wallet after telling the person why it opens again.
+   */
+  async signAndSubmit(
+    built: BuildResponse,
+    log: { label: string; detail: string; amount: string },
+  ): Promise<SubmitResponse> {
+    const wallet = this.state.wallet;
+    if (!wallet) throw new Error("Connect a wallet first.");
+    let draft: Draft = built;
+    let result: SubmitResponse;
+    for (let attempt = 0; ; attempt++) {
+      const signed = await wallet.sign(draft.tx, draft.txHash);
+      try {
+        result = await this.api.submitTx({ id: draft.id, ...signed });
+        break;
+      } catch (err) {
+        const next = rebuildOf(err);
+        if (!next || attempt >= MAX_REBUILDS) throw err;
+        draft = next;
+        if (wallet.kind !== "browser") this.notify("info", "The vault moved, please sign again");
+      }
+    }
+    this.set({
+      activity: [{ id: built.id, ...log, txHash: result.txHash, at: this.now() }, ...this.state.activity].slice(0, 30),
+    });
+    if (result.position) this.upsert(result.position, false);
+    this.refreshSoon();
+    return result;
+  }
+
+  /**
+   * Build, sign and submit. A build that ran out before it was sent (410
+   * `QUOTE_EXPIRED`) is asked for again. Not for trades: there a new build is
+   * a new price, and the person is shown it first.
+   */
+  private async send(action: BuildAction, log: { label: string; detail: string; amount: string }): Promise<SubmitResponse> {
+    for (let attempt = 0; ; attempt++) {
+      const built = await this.build(action);
+      try {
+        return await this.signAndSubmit(built, log);
+      } catch (err) {
+        if (!isQuoteExpired(err) || attempt >= MAX_REQUOTES) throw err;
+        if (this.state.wallet?.kind !== "browser") this.notify("info", "That took too long, please sign again");
+      }
+    }
+  }
+
+  /**
+   * Move tUSD from the wallet into the trading account. With no usable trading
+   * key yet, this is also what turns one tap on: a new key is made here and
+   * named in the transaction the wallet signs.
+   */
+  async fundAccount(amount: bigint, lastsSeconds: number): Promise<SubmitResponse> {
+    const wallet = this.state.wallet;
+    if (!wallet) throw new Error("Connect a wallet first.");
+    const existing = this.tradingKey();
+    const previous = loadTradingKey(this.storage, wallet.keyHash);
+    const key = existing ?? createTradingKey(this.storage, wallet.keyHash, this.now() + lastsSeconds * 1000);
+    try {
+      const result = await this.send(
+        { action: "account.fund", params: { amount: amount.toString(), session: { keyHash: key.keyHash, expiry: key.expiry } } },
+        { label: existing ? "Deposit" : "One tap on", detail: "Wallet to trading account", amount: usd(amount) },
+      );
+      this.setOneTapOn(true);
+      return result;
+    } catch (err) {
+      // Nothing was signed with the new key: forget it.
+      if (!existing && previous === null) forgetTradingKey(this.storage, wallet.keyHash);
+      throw err;
+    }
+  }
+
+  async withdrawAccount(amount: bigint | "all"): Promise<SubmitResponse> {
+    const total = toBig(this.state.balance?.account.tusd);
+    return this.send(
+      { action: "account.withdraw", params: { amount: amount === "all" ? "all" : amount.toString() } },
+      { label: "Withdraw", detail: "Trading account to wallet", amount: usd(amount === "all" ? total : amount) },
+    );
+  }
+
+  async vaultDeposit(amount: bigint): Promise<SubmitResponse> {
+    return this.send(
+      { action: "vault.deposit", params: { amount: amount.toString() } },
+      { label: "Vault deposit", detail: "Wallet to vault", amount: usd(amount) },
+    );
+  }
+
+  async vaultWithdraw(shares: bigint, value: bigint): Promise<SubmitResponse> {
+    return this.send(
+      { action: "vault.withdraw", params: { shares: shares.toString() } },
+      { label: "Vault withdrawal", detail: "Vault to wallet", amount: usd(value) },
+    );
+  }
+
+  /** Ask the faucet for test funds. */
+  async faucet(): Promise<void> {
+    const wallet = this.state.wallet;
+    if (!wallet) throw new Error("Connect a wallet first.");
+    const result = await this.api.faucet(wallet.address);
+    this.set({
+      activity: [
+        {
+          id: `faucet-${result.txHash}`,
+          label: "Test funds",
+          detail: result.ada ? "Faucet: tUSD and test ADA" : "Faucet: tUSD",
+          amount: usd(result.tusd),
+          txHash: result.txHash,
+          at: this.now(),
+        },
+        ...this.state.activity,
+      ].slice(0, 30),
+    });
+    this.refreshSoon();
+  }
+}

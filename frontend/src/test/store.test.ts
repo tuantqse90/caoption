@@ -1,0 +1,374 @@
+import { describe, expect, it } from "vitest";
+
+import { SimService } from "../api/sim";
+import { ApiError, type ApiClient } from "../api/types";
+import { enterpriseAddress, keyHash, newKey, publicKey, signTxHash } from "../lib/keys";
+import { memoryStore } from "../lib/storage";
+import { tusd } from "../lib/money";
+import { MAX_REBUILDS, Store, describeError, priceSourceText } from "../store/store";
+import type { WalletConnection } from "../wallet/types";
+
+// The store on the simulation, with a clock the test moves and no timers:
+// what a trader's screen holds at each step of a trade.
+
+const T = 1_765_540_800_000;
+
+async function app(options: { failRate?: number } = {}) {
+  let now = T;
+  const sim = new SimService({ now: () => now, seed: 11, blockTimeMs: 4000, failRate: options.failRate ?? 0 });
+  const storage = memoryStore();
+  const store = new Store({ api: sim, storage, now: () => now, timers: false });
+  const advance = (ms: number) => {
+    now += ms;
+    sim.step();
+  };
+  /** Let the promises of a tap (two requests) run to their end. */
+  const settle = async () => {
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+  };
+  await store.init();
+  await store.connectBrowser();
+  return { sim, store, storage, advance, settle, now: () => now };
+}
+
+/** Connected, funded from the faucet, one tap on with $100 in the trading account. */
+async function ready(options: { failRate?: number } = {}) {
+  const a = await app(options);
+  await a.store.faucet();
+  a.advance(4000);
+  await a.store.refresh();
+  await a.store.fundAccount(tusd(100), 86_400);
+  a.advance(4000);
+  await a.store.refresh();
+  return a;
+}
+
+describe("store: starting up", () => {
+  it("loads the configuration, prices and the vault", async () => {
+    const { store } = await app();
+    const state = store.getState();
+    expect(state.phase).toBe("ready");
+    expect(state.sim).toBe(true);
+    expect(state.config?.feeds.map((f) => f.id)).toContain("ADA/USD");
+    expect(state.feed).toBe(state.config?.feeds[0]?.id);
+    expect(store.live.history.get(state.feed)!.length).toBeGreaterThan(1000);
+    expect(state.vault?.nav).toBe(tusd(250_000).toString());
+  });
+
+  it("connects the wallet in this browser and comes back as it after a reload", async () => {
+    const a = await app();
+    const wallet = a.store.getState().wallet!;
+    expect(wallet.kind).toBe("browser");
+    expect(wallet.address).toMatch(/^addr_test1v/);
+    expect(a.store.getState().balance?.wallet?.tusd).toBe("0");
+
+    const again = new Store({ api: a.sim, storage: a.storage, now: a.now, timers: false });
+    await again.init();
+    expect(again.getState().wallet?.address).toBe(wallet.address);
+    expect(again.getState().entered).toBe(true);
+  });
+
+  it("has one tap off until the account names this browser's trading key", async () => {
+    const a = await app();
+    expect(a.store.oneTapActive()).toBe(false);
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    await a.store.fundAccount(tusd(100), 86_400);
+    // Signed and sent, not in a block yet.
+    expect(a.store.oneTapActive()).toBe(false);
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.oneTapActive()).toBe(true);
+    expect(a.store.spendable()).toBe(tusd(100));
+    expect(a.store.getState().activity[0]).toMatchObject({ label: "One tap on", amount: "$100.00" });
+  });
+
+  it("opens the confirm sheet for a tap while one tap is off", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    a.store.tap("higher");
+    expect(a.store.getState().sheet).toEqual({ kind: "confirm", side: "higher" });
+    expect(a.store.getState().positions).toHaveLength(0);
+  });
+});
+
+describe("store: optimistic trade states", () => {
+  it("shows a tap as sending at once, then open, then its result", async () => {
+    const a = await ready();
+    const { store } = a;
+
+    store.tap("higher");
+    expect(store.getState().inFlight).toBe(1);
+    await a.settle();
+
+    // Sending: on screen before any block, at the price locked at the tap.
+    let state = store.getState();
+    expect(state.inFlight).toBe(0);
+    expect(state.sheet).toBeNull();
+    expect(state.positions).toHaveLength(1);
+    const sent = state.positions[0]!;
+    expect(sent.state).toBe("sending");
+    expect(sent.openedAt).toBe(a.now());
+    expect(sent.strike).toBe(store.live.prices.get(sent.feed)?.price ?? sent.strike);
+    expect(state.balance?.account.tusd).toBe(tusd(75).toString());
+
+    // A block later: open, same entry price, marked as just landed.
+    a.advance(6000);
+    state = store.getState();
+    expect(state.positions[0]).toMatchObject({ id: sent.id, state: "open", strike: sent.strike, openedAt: sent.openedAt });
+    expect(store.landedAt.get(sent.id)).toBe(a.now());
+
+    // At expiry: settling, still listed.
+    a.advance(sent.expiry - a.now());
+    expect(store.getState().positions[0]?.state).toBe("settling");
+
+    // Settled: off the open list, in the history, announced once.
+    a.advance(4000);
+    state = store.getState();
+    expect(state.positions).toHaveLength(0);
+    expect(state.closed).toHaveLength(1);
+    const final = state.closed[0]!;
+    expect(final.id).toBe(sent.id);
+    expect(["won", "lost", "tie"]).toContain(final.state);
+    expect(store.closedAt.get(sent.id)).toBe(a.now());
+    expect(state.notices).toHaveLength(1);
+    const notice = state.notices[0]!;
+    if (final.state === "won") {
+      expect(notice).toMatchObject({ tone: "win", title: "+$21.00" });
+      expect(state.balance?.account.tusd).toBe(tusd(121).toString());
+    } else if (final.state === "lost") {
+      expect(notice).toMatchObject({ tone: "loss", title: "-$25.00" });
+      expect(state.balance?.account.tusd).toBe(tusd(75).toString());
+    }
+
+    // Reading the lists again changes nothing and announces nothing twice.
+    await store.refresh();
+    expect(store.getState().closed).toHaveLength(1);
+    expect(store.getState().notices).toHaveLength(1);
+  });
+
+  it("follows a trade to a win", async () => {
+    // Opposite sides of one price: unless it closes exactly there, one of them wins.
+    const a = await ready();
+    a.store.tap("higher");
+    a.store.tap("lower");
+    await a.settle();
+    const [first] = a.store.getState().positions;
+    a.advance(6000);
+    a.advance(first!.expiry - a.now() + 4000);
+    const closed = a.store.getState().closed;
+    expect(closed).toHaveLength(2);
+    const states = closed.map((p) => p.state).sort();
+    if (!states.includes("tie")) {
+      expect(states).toEqual(["lost", "won"]);
+      const tones = a.store.getState().notices.map((n) => n.tone).sort();
+      expect(tones).toEqual(["loss", "win"]);
+      // $100 - $50 staked + $46 paid to the winner.
+      expect(a.store.getState().balance?.account.tusd).toBe(tusd(96).toString());
+    }
+  });
+
+  it("removes a trade that does not land and says the stake was not used", async () => {
+    const a = await ready({ failRate: 1 });
+    a.store.tap("lower");
+    await a.settle();
+    expect(a.store.getState().positions.map((p) => p.state)).toEqual(["sending"]);
+    expect(a.store.getState().balance?.account.tusd).toBe(tusd(75).toString());
+
+    a.advance(7000);
+    const state = a.store.getState();
+    expect(state.positions).toHaveLength(0);
+    expect(state.closed).toHaveLength(0);
+    expect(state.notices).toEqual([expect.objectContaining({ tone: "error", title: "Not placed", text: "Your stake was not used." })]);
+    expect(state.balance?.account.tusd).toBe(tusd(100).toString());
+
+    // Nothing brings it back.
+    await a.store.refresh();
+    expect(a.store.getState().positions).toHaveLength(0);
+    expect(a.store.getState().notices).toHaveLength(1);
+  });
+
+  it("takes several taps without waiting for the first", async () => {
+    const a = await ready();
+    a.store.tap("higher");
+    a.store.tap("higher");
+    a.store.tap("lower");
+    expect(a.store.getState().inFlight).toBe(3);
+    await a.settle();
+    const state = a.store.getState();
+    expect(state.inFlight).toBe(0);
+    expect(state.positions.map((p) => p.state)).toEqual(["sending", "sending", "sending"]);
+    expect(new Set(state.positions.map((p) => p.id)).size).toBe(3);
+    expect(state.balance?.account.tusd).toBe(tusd(25).toString());
+    a.advance(6000);
+    expect(a.store.getState().positions.map((p) => p.state)).toEqual(["open", "open", "open"]);
+  });
+
+  it("refuses a tap the account cannot cover, without sending anything", async () => {
+    const a = await ready();
+    a.store.setStake(tusd(250));
+    a.store.tap("higher");
+    await a.settle();
+    const state = a.store.getState();
+    expect(state.positions).toHaveLength(0);
+    expect(state.inFlight).toBe(0);
+    expect(state.notices[0]).toMatchObject({ tone: "error", title: "Can't place this trade" });
+  });
+
+  it("keeps the stake within the protocol's limits", async () => {
+    const { store } = await app();
+    store.setStake(1n);
+    expect(store.getState().stake).toBe(tusd(1));
+    store.setStake(tusd(9000));
+    expect(store.getState().stake).toBe(tusd(5000));
+  });
+
+  it("signs a one-tap trade again when the vault moved, without a word", async () => {
+    const a = await ready();
+    a.sim.rebuildNext(2);
+    a.store.tap("higher");
+    await a.settle();
+    await a.settle();
+    let state = a.store.getState();
+    expect(state.positions).toHaveLength(1);
+    expect(state.notices).toHaveLength(0);
+    const sent = state.positions[0]!;
+    a.advance(6000);
+    state = a.store.getState();
+    // One position, the id it had at the tap, the price it had at the tap.
+    expect(state.positions).toHaveLength(1);
+    expect(state.positions[0]).toMatchObject({ id: sent.id, state: "open", strike: sent.strike });
+    expect(state.balance?.account.tusd).toBe(tusd(75).toString());
+  });
+
+  it("gives up after five rebuilds in a row and says the trade was not placed", async () => {
+    const a = await ready();
+    a.sim.rebuildNext(MAX_REBUILDS + 1);
+    a.store.tap("higher");
+    for (let i = 0; i < 4; i++) await a.settle();
+    const state = a.store.getState();
+    expect(state.positions).toHaveLength(0);
+    expect(state.notices).toEqual([expect.objectContaining({ title: "Not placed", text: "Your stake was not used." })]);
+    // The service gives the stake back once it stops waiting for the signature.
+    a.advance(31_000);
+    await a.store.refresh();
+    expect(a.store.getState().balance?.account.tusd).toBe(tusd(100).toString());
+    expect(a.store.getState().positions).toHaveLength(0);
+  });
+
+  it("asks for a wallet before anything else", async () => {
+    const { store } = await app();
+    store.disconnect();
+    store.tap("higher");
+    expect(store.getState().sheet).toEqual({ kind: "connect" });
+  });
+});
+
+describe("store: wallet-signed transactions", () => {
+  it("signs again by itself when the vault moved, with the wallet in this browser", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    a.sim.rebuildNext(3);
+    const result = await a.store.vaultDeposit(tusd(200));
+    expect(result.txHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(a.store.getState().notices).toHaveLength(0);
+    expect(a.store.getState().activity[0]).toMatchObject({ label: "Vault deposit", amount: "$200.00", txHash: result.txHash });
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.getState().balance?.wallet?.tusd).toBe(tusd(800).toString());
+    expect(BigInt(a.store.getState().vault!.yourShares)).toBeGreaterThan(0n);
+  });
+
+  it("stops after five rebuilds in a row", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    a.sim.rebuildNext(MAX_REBUILDS + 1);
+    const err = await a.store.vaultDeposit(tusd(200)).catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "REBUILD" });
+    expect(describeError(err)).toBe("The vault kept changing while this was sent. Try again in a moment.");
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.getState().balance?.wallet?.tusd).toBe(tusd(1000).toString());
+  });
+
+  it("tells a person with another wallet why it opens again", async () => {
+    const a = await app();
+    // A wallet that is not this browser's: asked for every signature, as an extension is.
+    const key = newKey();
+    const owner = keyHash(publicKey(key));
+    const asked: string[] = [];
+    const other: WalletConnection = {
+      kind: "cip30",
+      id: "other",
+      name: "Other wallet",
+      address: enterpriseAddress(owner),
+      keyHash: owner,
+      snapshot: async () => ({ changeAddress: enterpriseAddress(owner) }),
+      sign: async (_tx, txHash) => {
+        asked.push(txHash);
+        return { signatures: [{ vkey: publicKey(key), signature: signTxHash(key, txHash) }] };
+      },
+    };
+    await (a.store as unknown as { attach(w: WalletConnection, remember: string): Promise<void> }).attach(other, "cip30:other");
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+
+    a.sim.rebuildNext(1);
+    await a.store.vaultDeposit(tusd(50));
+    expect(asked).toHaveLength(2);
+    expect(asked[0]).not.toBe(asked[1]);
+    expect(a.store.getState().notices.map((n) => n.title)).toEqual(["The vault moved, please sign again"]);
+  });
+
+  it("builds again when the build ran out before it was sent", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    // The service answers 410 to the first submit, as if the wallet had taken too long.
+    let refusals = 1;
+    let builds = 0;
+    const api: ApiClient = Object.assign(Object.create(a.sim) as ApiClient, {
+      buildTx: (request: Parameters<ApiClient["buildTx"]>[0]) => {
+        builds++;
+        return a.sim.buildTx(request);
+      },
+      submitTx: (request: Parameters<ApiClient["submitTx"]>[0]) =>
+        refusals-- > 0
+          ? Promise.reject(new ApiError("QUOTE_EXPIRED", "Too late.", 410))
+          : a.sim.submitTx(request),
+    });
+    const store = new Store({ api, storage: a.storage, now: a.now, timers: false });
+    await store.init();
+    await store.vaultDeposit(tusd(120));
+    expect(builds).toBe(2);
+    expect(store.getState().notices).toHaveLength(0);
+    a.advance(4000);
+    await store.refresh();
+    expect(store.getState().balance?.wallet?.tusd).toBe(tusd(880).toString());
+  });
+});
+
+describe("store: where prices come from", () => {
+  it("shows the source the service names, and the oracle only where one signs", async () => {
+    const { store } = await app();
+    const config = store.getState().config!;
+    expect(config.priceSource).toBe("Simulated");
+    expect(priceSourceText(config, true)).toBe("Prices: Simulated");
+    expect(priceSourceText({ ...config, priceSource: "Binance spot" }, false)).toBe(
+      "Prices: Binance spot, signed by the Tick oracle",
+    );
+    // A service that does not say: no provider is made up.
+    expect(priceSourceText({ ...config, priceSource: "" }, false)).toBe(
+      "Prices: a public exchange feed, signed by the Tick oracle",
+    );
+  });
+});
