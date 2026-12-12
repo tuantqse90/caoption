@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { BuildResponse, Position, Side } from "../api/types";
 import { clock, countdown, dayTime, durationLabel } from "../lib/grid";
 import { shorten } from "../lib/hex";
+import { INDICATOR_FIELDS, INDICATOR_INFO } from "../lib/indicators";
 import { ada, exactAmount, formatPrice, mulBps, parseAmount, toBig, usd, usdShort } from "../lib/money";
 import { useAppState, useLive, useNow, useStore } from "../store/react";
 import { isQuoteExpired } from "../api/types";
@@ -50,6 +51,8 @@ export function Sheets() {
       return <ReceiptSheet id={sheet.id} onClose={close} />;
     case "markets":
       return <MarketsSheet onClose={close} />;
+    case "indicators":
+      return <IndicatorsSheet onClose={close} />;
     case "positions":
       return <PositionsSheet onClose={close} />;
     case "menu":
@@ -741,6 +744,13 @@ function ReceiptSheet({ id, onClose }: { id: string; onClose: () => void }) {
           <dd>{p.closeTx ? <TxLink hash={p.closeTx} /> : <span className="muted">{finished ? "On its way" : "After expiry"}</span>}</dd>
         </div>
       </dl>
+      {p.state === "sending" ? (
+        <p className="receipt-note">
+          <Spinner size={12} /> Placed at the price you {p.oneTap ? "tapped" : "confirmed"}, and waiting for the next
+          Cardano block: about 20 seconds, at times a minute or two. If none comes before the round closes, the stake
+          is not used.
+        </p>
+      ) : null}
       <button className="btn btn-primary" onClick={onClose}>
         {finished ? "Trade again" : "Back to the chart"}
       </button>
@@ -749,6 +759,97 @@ function ReceiptSheet({ id, onClose }: { id: string; onClose: () => void }) {
 }
 
 // ------------------------------------------------------- markets, positions
+
+/** One number of an indicator. It keeps what is typed and passes on only what is within the limits. */
+function IndicatorNumber({
+  label,
+  value,
+  min,
+  max,
+  step,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  onChange: (value: number) => void;
+}) {
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  return (
+    <label className="ind-number">
+      <span>{label}</span>
+      <input
+        type="number"
+        inputMode="decimal"
+        min={min}
+        max={max}
+        step={step ?? 1}
+        value={text}
+        onChange={(event) => {
+          setText(event.target.value);
+          const typed = Number(event.target.value);
+          if (event.target.value !== "" && Number.isFinite(typed) && typed >= min && typed <= max) onChange(typed);
+        }}
+        onBlur={() => setText(String(value))}
+      />
+    </label>
+  );
+}
+
+/** Switch indicators on and off and set their numbers; the chart behind follows at once. */
+function IndicatorsSheet({ onClose }: { onClose: () => void }) {
+  const store = useStore();
+  const { chart } = useAppState();
+  const settings = chart.indicators;
+  const group = (place: "chart" | "below", title: string) => (
+    <section className="ind-group">
+      <h3>{title}</h3>
+      <ul>
+        {INDICATOR_INFO.filter((i) => i.place === place).map((info) => {
+          const values = settings[info.id] as Record<string, number | boolean>;
+          return (
+            <li key={info.id} className={`ind-row${values.on ? " ind-on" : ""}`}>
+              <label className="ind-main">
+                <input
+                  type="checkbox"
+                  checked={values.on === true}
+                  onChange={(event) => store.setIndicator(info.id, { on: event.target.checked })}
+                />
+                <span className="ind-name">
+                  <b>{info.name}</b>
+                  <span>{info.about}</span>
+                </span>
+              </label>
+              <div className="ind-numbers">
+                {INDICATOR_FIELDS[info.id].map((field) => (
+                  <IndicatorNumber
+                    key={field.key as string}
+                    label={field.label}
+                    value={values[field.key as string] as number}
+                    min={field.min}
+                    max={field.max}
+                    step={field.step}
+                    onChange={(value) => store.setIndicator(info.id, { [field.key as string]: value })}
+                  />
+                ))}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+  return (
+    <Sheet title="Indicators" onClose={onClose}>
+      {group("chart", "On the prices")}
+      {group("below", "Below the prices")}
+      <p className="ind-note">Indicators are worked out from the candles on the chart, so they change with the candle size.</p>
+    </Sheet>
+  );
+}
 
 function MarketsSheet({ onClose }: { onClose: () => void }) {
   const store = useStore();
@@ -760,7 +861,7 @@ function MarketsSheet({ onClose }: { onClose: () => void }) {
       <ul className="markets">
         {config.feeds.map((f) => {
           const price = store.live.prices.get(f.id)?.price;
-          const first = store.live.history.get(f.id)?.[0]?.[1];
+          const first = store.recent(f.id)[0]?.[1];
           const change = price !== undefined && first ? ((price - first) / first) * 100 : null;
           return (
             <li key={f.id}>

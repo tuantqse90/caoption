@@ -101,7 +101,10 @@ export type ServiceOptions = {
   oracleKey: KeyPair;
   networkName: NetworkName;
   durations: Duration[];
-  /** How long a transaction the service submits may take to land. */
+  /**
+   * How long a transaction the service submits may take to land. A trade gets
+   * less: its quote may only be so old (`max_quote_age_ms`) and its round ends.
+   */
   ttlMs: number;
   /** The expected time to a block, reported to the UI. */
   blockTimeMs: number;
@@ -171,7 +174,13 @@ export type Listener = {
 };
 
 const MAX_BATCH = 6;
+/** A trade's validity ends this long before its quote would be too old. */
+const QUOTE_MARGIN_MS = 5_000;
+/** How long a wallet has to sign a transaction that is not a trade. */
+const WALLET_HOLD_MS = 95_000;
 const HISTORY_LIMIT = 400;
+/** How far back `GET /v1/prices` goes: what the chart can be dragged through. */
+export const PRICE_HISTORY_SECONDS = 21_600;
 /** ADA a new trading account UTxO starts with: its minimum, with room. */
 const ACCOUNT_LOVELACE = 2_500_000n;
 
@@ -199,6 +208,15 @@ export function normalizeAddress(input: string, networkId: number): { address: s
   } catch {
     throw new ApiError(400, "BAD_ADDRESS", "A wallet (key) address is needed");
   }
+}
+
+/**
+ * Until when a trade's transaction may land: as long as the protocol lets its
+ * quote live (`max_quote_age_ms`), so that a slow block does not cost the
+ * trade, and never past the end of its round.
+ */
+export function tradeUntil(now: number, expiry: number, ttlMs: number, maxQuoteAgeMs: number): number {
+  return Math.min(now + Math.min(ttlMs, maxQuoteAgeMs - QUOTE_MARGIN_MS), expiry - 1_000);
 }
 
 /** The expiry a trade placed now gets: the next round end at least `cutoff` away. */
@@ -248,6 +266,7 @@ export class Service {
       options.graceMs,
       options.patient,
       options.cacheMs,
+      (line) => this.log(line),
     );
     this.log = options.log ?? (() => {});
     this.limits = options.limits ?? NO_LIMITS;
@@ -459,7 +478,7 @@ export class Service {
     if (this.options.oracle.feed(feed) === undefined) {
       throw new ApiError(404, "NO_FEED", `Unknown feed ${feed}`);
     }
-    const points = this.options.oracle.series(feed, Math.min(Math.max(seconds, 1), 7_200));
+    const points = this.options.oracle.series(feed, Math.min(Math.max(seconds, 1), PRICE_HISTORY_SECONDS));
     return { feed, points: points.map((p) => [p.t, p.price]) };
   }
 
@@ -581,7 +600,7 @@ export class Service {
     const price = this.options.oracle.latest(feed.id, now);
     if (price === null) throw new ApiError(503, "NO_PRICE", "No fresh price for this market");
     const expiry = expiryFor(now, duration);
-    const until = Math.min(now + this.options.ttlMs, expiry - 1_000);
+    const until = tradeUntil(now, expiry, this.options.ttlMs, p.maxQuoteAgeMs);
     if (until - now < 3_000) throw new ApiError(409, "TOO_LATE", "This round is closing");
 
     const reserve = reserveFor(stake, Math.min(feed.payoutBps, p.payoutMaxBps));
@@ -741,7 +760,8 @@ export class Service {
         if (!body.wallet?.changeAddress) throw new ApiError(400, "BAD_WALLET", "wallet.changeAddress is needed");
         const { address, keyHash } = normalizeAddress(body.wallet.changeAddress, this.tick.networkId);
         let spec: Action;
-        let hold = this.options.ttlMs - 5_000;
+        // The wallet has this long to sign; what is left is for the block.
+        let hold = Math.min(this.options.ttlMs - 5_000, WALLET_HOLD_MS);
         switch (body.action) {
           case "account.fund": {
             const session = params.session as { keyHash?: unknown; expiry?: unknown } | undefined;
@@ -1072,6 +1092,11 @@ export class Service {
       for (const pending of failed) {
         const watch = this.watching.get(pending.built.txHash);
         this.watching.delete(pending.built.txHash);
+        const waited = Math.round((now - pending.submittedAt) / 1000);
+        this.log(
+          `No block in time for ${watch?.kind ?? "a"} transaction ${pending.built.txHash}` +
+            ` (${pending.delivered ? "waited" : "never accepted by a node,"} ${waited} s)`,
+        );
         if (watch === undefined) continue;
         if (watch.kind === "open") {
           const position = this.positions.get(watch.positionId);

@@ -26,9 +26,10 @@ transaction:
    the tap, not the price when the block lands. The oracle co-signs the
    transaction at that moment and the operator submits it at once, so neither
    side can wait and see.
-3. **Optimistic UI.** The trade line is drawn immediately as "Sending" and turns
-   "On chain" when the transaction is in a block (about 20 s on public
-   networks). A trade that cannot land is removed and the stake is untouched.
+3. **Optimistic UI.** The trade line is drawn immediately as "Confirming" and
+   turns "On chain" when the transaction is in a block (about 20 s on public
+   networks, at times a minute or two). A trade that cannot land is removed
+   and the stake is untouched.
 4. **Tap again.** Trades can follow each other without waiting for a block:
    each transaction spends the outputs of the previous unconfirmed one.
 
@@ -215,6 +216,14 @@ once (`after` in Mesh's build options). A pending transaction that passes its
 validity end without landing is dropped together with everything built on it,
 and the affected trades are reported as not placed.
 
+Blocks come about 20 s apart but unevenly (one wait in a hundred is over
+100 s), so lifetimes are long on a public network: five minutes for a
+settlement, a faucet payment or a wallet's transaction, and for a trade as long
+as its quote may live (`max_quote_age_ms` less 5 s, and never past its round).
+Buying into a round closes 90 s before it ends (120 s for the 15 minute one),
+which is the least a trade ever has to reach a block. The API's state name for
+a trade that waits is still `sending`.
+
 ### 5.4 Trust and signing
 
 | Key | Held by | Can do |
@@ -249,7 +258,7 @@ GET  /v1/config            -> {
   params:  { payoutMinBps, payoutMaxBps, minStake, maxStake, maxExposureBps,
              minLeadMs, maxDurationMs, maxQuoteAgeMs, refundDelayMs },
   feeds:   [{ id: "ADA/USD", name, group: "Crypto", decimals, payoutBps }],
-  durations: [{ seconds: 180, cutoff: 45 }, { seconds: 300, cutoff: 60 }, { seconds: 900, cutoff: 120 }],
+  durations: [{ seconds: 180, cutoff: 90 }, { seconds: 300, cutoff: 90 }, { seconds: 900, cutoff: 120 }],
   quoteHoldMs: number,                // how long a wallet-signed quote is held
   faucet:  { tusd: string, ada: string | null },
   blockTimeMs: number                 // expected time to a block, for the UI
@@ -262,6 +271,7 @@ GET  /v1/stream?owner=<keyHash>       (text/event-stream)
   event: vault     data: Vault
 
 GET  /v1/prices?feed=<id>&seconds=<n> -> { feed, points: [[t, price], ...] }
+  // n up to 21,600: the six hours the chart can be dragged back through
 
 GET  /v1/balance?owner=<keyHash>&address=<addr> -> Balance
   Balance = {
@@ -341,6 +351,10 @@ service keeps a per-second history so it can sign the price at any expiry in
 the last hours, and after a restart `binance` looks the price up in the
 exchange's one-second candles.
 
+For the chart the service serves six hours of prices. One that has just
+started reads them from the same one-second candles (`PriceSource.series`).
+That history is kept apart and never settles a trade.
+
 Pyth's Hermes endpoints were the first choice and now answer 401 without an
 API key, so they are not used. The price proof on chain is the oracle key's
 signature either way.
@@ -376,9 +390,19 @@ Wallets: CIP-30 (`window.cardano.*`) and a wallet in the browser (an Ed25519
 key in localStorage with an enterprise address) so the app is usable without an
 extension. The trading key is a separate Ed25519 key.
 
-Trade states on the chart, exactly as designed: dashed line and "Sending" from
-the tap, solid line and "On chain" once in a block, then the result at expiry;
+Trade states on the chart, exactly as designed: dashed line and "Confirming"
+from the tap, solid line and "On chain" once in a block, then the result at expiry;
 "Not placed" removes the line.
+
+The chart is the app's own canvas drawing (`src/ui/chart-draw.ts`), no
+charting library. It follows the clock until it is dragged into the past, then
+holds still until the trader comes back ("Live", or a double-click). Wheel and
+pinch zoom; dragging the price axis stretches it. Candle sizes from 5 s to
+5 min, or a line. Indicators are pure functions over the candles
+(`src/lib/indicators.ts`): SMA, EMA and Bollinger Bands over the prices; RSI,
+MACD and the stochastic oscillator in panes below. Trend lines and price
+levels can be drawn, moved and removed. Settings and drawings are kept in
+localStorage, per browser.
 
 ## 7. Commands
 

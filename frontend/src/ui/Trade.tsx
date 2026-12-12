@@ -1,12 +1,13 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import type { Position } from "../api/types";
+import { candleSeconds, intervalLabel, INTERVALS } from "../lib/chart";
 import { clock, countdown, durationLabel, expiryFor } from "../lib/grid";
+import { INDICATOR_INFO } from "../lib/indicators";
 import { formatPrice, mulBps, parseAmount, toBig, usd, usdShort } from "../lib/money";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { isFinal } from "../store/store";
 import { Chart } from "./Chart";
-import { candles, candleSeconds } from "./chart-draw";
 import {
   Coin,
   IconArrowDown,
@@ -16,9 +17,14 @@ import {
   IconChevron,
   IconClock,
   IconDown,
+  IconIndicators,
+  IconLevel,
   IconLine,
   IconMinus,
+  IconPencil,
   IconPlus,
+  IconTrash,
+  IconTrend,
   IconUp,
   Spinner,
 } from "./icons";
@@ -33,14 +39,13 @@ function stepStake(stake: bigint, up: boolean): bigint {
 /** The trade screen: chart, ticket, open trades. */
 export function TradeScreen() {
   const phone = usePhone();
-  const [mode, setMode] = useState<"candles" | "line">("candles");
   const [showPositions, setShowPositions] = useState(true);
   if (phone) {
     return (
       <div className="ptrade">
         <div className="chart-pane">
-          <Chart mode={mode} compact />
-          <ChartTools mode={mode} setMode={setMode} />
+          <Chart compact />
+          <ChartTools />
         </div>
         <PhoneTicket />
       </div>
@@ -51,8 +56,8 @@ export function TradeScreen() {
       <div className="trade-main">
         <div className="chart-pane dots">
           <ChartHead />
-          <Chart mode={mode} compact={false} />
-          <ChartTools mode={mode} setMode={setMode} />
+          <Chart compact={false} />
+          <ChartTools />
         </div>
         <PositionsPanel open={showPositions} toggle={() => setShowPositions((v) => !v)} />
       </div>
@@ -67,13 +72,9 @@ function ChartHead() {
   useLive(2);
   const info = store.feedOf(feed);
   if (!config || !info) return null;
-  const points = store.live.history.get(feed) ?? [];
   const price = store.live.prices.get(feed)?.price;
-  const first = points[0]?.[1];
+  const first = store.recent(feed)[0]?.[1];
   const change = price !== undefined && first ? ((price - first) / first) * 100 : null;
-  const bars = candles(points, candleSeconds(duration), store.now() - 60_000);
-  const bar = bars[bars.length - 1];
-  const fmt = (p: number) => formatPrice(p, info.decimals);
   return (
     <div className="chart-head">
       <button className="market" onClick={() => store.open({ kind: "markets" })}>
@@ -94,29 +95,128 @@ function ChartHead() {
           last 30 min
         </span>
       ) : null}
-      {bar ? (
-        <span className="ohlc">
-          O <b>{fmt(bar.o)}</b> H <b>{fmt(bar.h)}</b> L <b>{fmt(bar.l)}</b> C <b>{fmt(bar.c)}</b>
-          <span className="ma"> MA 9</span>
-        </span>
-      ) : null}
     </div>
   );
 }
 
-function ChartTools({ mode, setMode }: { mode: "candles" | "line"; setMode: (m: "candles" | "line") => void }) {
-  const { duration } = useAppState();
+/** The chart's tools: candles or a line, the candle size, indicators, and lines to draw. */
+function ChartTools() {
+  const store = useStore();
+  const { chart, duration, tool, drawings, feed } = useAppState();
+  const [menu, setMenu] = useState<"interval" | "draw" | null>(null);
+  const root = useRef<HTMLDivElement>(null);
+  const usual = candleSeconds(duration);
+  const interval = chart.interval ?? usual;
+  const active = INDICATOR_INFO.filter((i) => chart.indicators[i.id].on).length;
+  const drawn = drawings[feed]?.length ?? 0;
+
+  // A menu closes on a press anywhere else, and on Escape.
+  useEffect(() => {
+    if (!menu) return;
+    const onDown = (event: PointerEvent) => {
+      if (root.current && !root.current.contains(event.target as Node)) setMenu(null);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setMenu(null);
+    };
+    window.addEventListener("pointerdown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("pointerdown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [menu]);
+
+  const pick = (next: "level" | "trend") => {
+    store.setTool(tool === next ? null : next);
+    setMenu(null);
+  };
   return (
-    <div className="chart-tools">
-      <button className={`tool${mode === "candles" ? " tool-on" : ""}`} onClick={() => setMode("candles")} aria-label="Candles" title="Candles">
-        <IconCandles size={18} />
+    <div className="chart-tools" ref={root}>
+      <button
+        className="tool"
+        onClick={() => store.setChartMode(chart.mode === "candles" ? "line" : "candles")}
+        aria-label={chart.mode === "candles" ? "Candles. Switch to a line" : "Line. Switch to candles"}
+        title={chart.mode === "candles" ? "Candles (switch to a line)" : "Line (switch to candles)"}
+      >
+        {chart.mode === "candles" ? <IconCandles size={18} /> : <IconLine size={18} />}
       </button>
-      <button className={`tool${mode === "line" ? " tool-on" : ""}`} onClick={() => setMode("line")} aria-label="Line" title="Line">
-        <IconLine size={18} />
+      <div className="tool-wrap">
+        <button
+          className={`tool tool-label${menu === "interval" ? " tool-on" : ""}`}
+          onClick={() => setMenu(menu === "interval" ? null : "interval")}
+          aria-haspopup="menu"
+          aria-expanded={menu === "interval"}
+          aria-label={`Candle size: ${intervalLabel(interval)}`}
+          title="Candle size"
+        >
+          {intervalLabel(interval)}
+        </button>
+        {menu === "interval" ? (
+          <div className="tool-menu tool-menu-grid" role="menu" aria-label="Candle size">
+            {INTERVALS.map((seconds) => (
+              <button
+                key={seconds}
+                role="menuitemradio"
+                aria-checked={interval === seconds}
+                className={interval === seconds ? "on" : ""}
+                onClick={() => {
+                  // The usual size for this option is stored as "follow the option".
+                  store.setChartInterval(seconds === usual ? null : seconds);
+                  setMenu(null);
+                }}
+              >
+                {intervalLabel(seconds)}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+      <button
+        className={`tool${active > 0 ? " tool-on" : ""}`}
+        onClick={() => {
+          setMenu(null);
+          store.open({ kind: "indicators" });
+        }}
+        aria-label={`Indicators: ${active} on`}
+        title="Indicators"
+      >
+        <IconIndicators size={18} />
+        {active > 0 ? <span className="tool-count">{active}</span> : null}
       </button>
-      <span className="tool tool-label" title="Candle size">
-        {candleSeconds(duration)}s
-      </span>
+      <div className="tool-wrap">
+        <button
+          className={`tool${tool || menu === "draw" ? " tool-on" : ""}`}
+          onClick={() => setMenu(menu === "draw" ? null : "draw")}
+          aria-haspopup="menu"
+          aria-expanded={menu === "draw"}
+          aria-label="Draw on the chart"
+          title="Draw on the chart"
+        >
+          <IconPencil size={18} />
+        </button>
+        {menu === "draw" ? (
+          <div className="tool-menu" role="menu" aria-label="Draw on the chart">
+            <button role="menuitem" className={tool === "trend" ? "on" : ""} onClick={() => pick("trend")}>
+              <IconTrend size={18} /> Trend line
+            </button>
+            <button role="menuitem" className={tool === "level" ? "on" : ""} onClick={() => pick("level")}>
+              <IconLevel size={18} /> Price level
+            </button>
+            <button
+              role="menuitem"
+              disabled={drawn === 0}
+              onClick={() => {
+                store.clearDrawings();
+                store.setTool(null);
+                setMenu(null);
+              }}
+            >
+              <IconTrash size={18} /> Remove all{drawn > 0 ? ` (${drawn})` : ""}
+            </button>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -128,7 +228,7 @@ function useTicket() {
   const now = useNow(500);
   const { config, feed, duration, stake } = state;
   const info = store.feedOf(feed);
-  const slot = config?.durations.find((d) => d.seconds === duration) ?? { seconds: duration, cutoff: 45 };
+  const slot = config?.durations.find((d) => d.seconds === duration) ?? { seconds: duration, cutoff: 90 };
   const payoutBps = info?.payoutBps ?? 0;
   const profit = mulBps(stake, payoutBps);
   const active = store.oneTapActive();
@@ -380,8 +480,8 @@ function PositionRow({ p }: { p: Position }) {
           <Coin symbol={p.feed} size={22} />
           <b>{row.name}</b>
           {row.pending ? (
-            <span className="tag tag-pend">
-              <Spinner size={11} /> Sending
+            <span className="tag tag-pend" title={CONFIRMING_HINT}>
+              <Spinner size={11} /> Confirming
             </span>
           ) : null}
         </span>
@@ -403,16 +503,21 @@ function PositionRow({ p }: { p: Position }) {
 
 function PositionsPanel({ open, toggle }: { open: boolean; toggle: () => void }) {
   const { positions, inFlight, wallet } = useAppState();
+  const store = useStore();
   useLive(2);
   useNow(1000);
-  const sending = positions.filter((p) => p.state === "sending").length + inFlight;
+  const waiting = positions.filter((p) => p.state === "sending");
+  const sending = waiting.length + inFlight;
+  // Blocks come unevenly: say so when one is late, so the wait is not a mystery.
+  const longest = waiting.reduce((most, p) => Math.max(most, store.now() - p.openedAt), 0);
+  const slow = longest > SLOW_BLOCK_MS;
   return (
     <section className={`positions${open ? "" : " positions-closed"}`}>
       <div className="positions-head">
         <h2>Total portfolio</h2>
         {sending > 0 ? (
-          <span className="tag tag-pend">
-            <Spinner size={11} /> {sending} sending
+          <span className="tag tag-pend" title={CONFIRMING_HINT}>
+            <Spinner size={11} /> {sending} confirming{slow ? ", the next block is slow" : ""}
           </span>
         ) : null}
         <button className="link" onClick={toggle}>
@@ -480,7 +585,7 @@ function PositionItem({ p }: { p: Position }) {
           </b>
           <span className="muted">
             {usd(p.stake)} at {row.open}
-            {row.pending ? ", sending" : ""}
+            {row.pending ? ", confirming" : ""}
           </span>
         </span>
         <span className="pitem-end">
@@ -491,6 +596,15 @@ function PositionItem({ p }: { p: Position }) {
     </li>
   );
 }
+
+/**
+ * What "Confirming" means: the trade is placed and its price is locked; it is
+ * waiting for the chain's next block.
+ */
+export const CONFIRMING_HINT =
+  "Placed, at the price you tapped. Waiting for the next Cardano block: about 20 seconds, at times a minute or two.";
+/** A wait for a block that is longer than most. */
+export const SLOW_BLOCK_MS = 45_000;
 
 /** How a finished trade reads: word, amount and tone. */
 export function outcome(p: Position): { word: string; amount: string; tone: "up" | "down" | "flat" } {
@@ -507,7 +621,7 @@ export function outcome(p: Position): { word: string; amount: string; tone: "up"
     case "failed":
       return { word: "Not placed", amount: usd(0n), tone: "flat" };
     case "sending":
-      return { word: "Sending", amount: usd(stake), tone: "flat" };
+      return { word: "Confirming", amount: usd(stake), tone: "flat" };
     case "settling":
       return { word: "Settling", amount: usd(stake), tone: "flat" };
     default:

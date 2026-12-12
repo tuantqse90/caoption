@@ -25,16 +25,22 @@ import { BinanceSource, FEEDS, Oracle, type PriceSource, SimSource } from "../or
 import { Tick } from "../protocol/tick.js";
 import { createApi } from "./api.js";
 import { NO_LIMITS, PUBLIC_LIMITS } from "./limits.js";
-import { type Duration, Service } from "./service.js";
+import { type Duration, PRICE_HISTORY_SECONDS, Service } from "./service.js";
 
 // Starting the operator service: connect, make sure an instance is deployed
 // (a devnet gets one on first start), then serve the API and keep the market.
 
 const TUSD = 1_000_000n;
 
+/**
+ * The option lengths, and how long before a round ends buying into it closes.
+ * A trade has to be in a block before its round ends, and blocks do not come
+ * evenly: about 20 s apart on average, but one wait in eight is over 45 s and
+ * one in sixty over 90 s. So buying closes 90 s ahead, not 45.
+ */
 export const DEFAULT_DURATIONS: Duration[] = [
-  { seconds: 180, cutoff: 45 },
-  { seconds: 300, cutoff: 60 },
+  { seconds: 180, cutoff: 90 },
+  { seconds: 300, cutoff: 90 },
   { seconds: 900, cutoff: 120 },
 ];
 
@@ -258,7 +264,10 @@ export async function startService(
     oracleKey,
     networkName: env.networkName,
     durations: options.durations ?? parseDurations(process.env.TICK_DURATIONS),
-    ttlMs: devnet ? 20_000 : 100_000,
+    // Five minutes on a public network: a wait of 100 s for a block happens
+    // about once in a hundred, and a settlement that runs out takes with it
+    // every trade built on it. A trade itself lives as long as its quote may.
+    ttlMs: devnet ? 20_000 : 300_000,
     blockTimeMs: devnet ? 2_000 : 20_000,
     quoteHoldMs: 20_000,
     graceMs: devnet ? 5_000 : 40_000,
@@ -281,6 +290,11 @@ export async function startService(
   });
 
   oracle.start(devnet ? 1_000 : 1_500, (error) => log(`Price source: ${String(error)}`));
+  // The chart can be dragged back through six hours; a service that has just
+  // started fills them in from the source, where the source keeps a history.
+  void oracle.backfill(PRICE_HISTORY_SECONDS).then((count) => {
+    if (count > 0) log(`Price history: ${count} past prices from ${source.label}, for the chart.`);
+  });
   let keeping = false;
   const keeper = setInterval(
     () => {

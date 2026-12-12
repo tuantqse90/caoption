@@ -502,6 +502,82 @@ input::placeholder {
 }
 .chart-box canvas {
   display: block;
+  /* The chart handles drags and pinches itself. */
+  touch-action: none;
+  cursor: crosshair;
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Zoom and "back to live", in the corner above the time axis. */
+.chart-nav {
+  position: absolute;
+  bottom: 46px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+}
+.chart-zoom,
+.chart-live {
+  height: 30px;
+  min-width: 30px;
+  border-radius: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  background: rgba(38, 44, 59, 0.92);
+  border: 1px solid var(--line-2);
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+.chart-zoom:hover,
+.chart-live:hover {
+  background: #3a4152;
+  color: #ffffff;
+}
+.chart-live {
+  padding: 0 10px 0 12px;
+  color: #ffffff;
+  border-color: var(--green);
+}
+/* The zoom buttons wait for a pointer over the chart, or the keyboard. */
+.chart-zoom {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.chart-pane:hover .chart-zoom,
+.chart-zoom:focus-visible {
+  opacity: 1;
+}
+.chart-hint {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px 6px 14px;
+  border-radius: 18px;
+  background: #3a4152;
+  color: #ffffff;
+  font-size: 13px;
+  white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+.chart-hint button {
+  padding: 3px 10px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.14);
+  font-size: 13px;
+}
+.chart-hint button:hover {
+  background: rgba(255, 255, 255, 0.24);
 }
 .chart-head {
   position: absolute;
@@ -574,9 +650,12 @@ input::placeholder {
   z-index: 2;
 }
 .tool {
+  position: relative;
   width: 32px;
   height: 32px;
   border-radius: 3px;
+  /* The tools sit over the chart: a backing keeps them readable on candles. */
+  background: rgba(38, 44, 59, 0.82);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -594,6 +673,73 @@ input::placeholder {
   font-weight: 700;
   background: var(--panel-2);
   color: #ffffff;
+}
+.tool-wrap {
+  position: relative;
+}
+.tool-count {
+  position: absolute;
+  top: -4px;
+  right: -4px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: var(--green-deep);
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+}
+/* A menu opening beside its tool. */
+.tool-menu {
+  position: absolute;
+  left: 40px;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-direction: column;
+  min-width: 168px;
+  padding: 6px;
+  border-radius: 6px;
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+.tool-menu button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 4px;
+  color: var(--soft);
+  font-size: 14px;
+  text-align: left;
+  white-space: nowrap;
+}
+.tool-menu button:hover:not(:disabled) {
+  background: var(--hover);
+  color: #ffffff;
+}
+.tool-menu button.on {
+  background: #3a4152;
+  color: #ffffff;
+}
+.tool-menu button:disabled {
+  opacity: 0.45;
+}
+.tool-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  min-width: 156px;
+}
+.tool-menu-grid button {
+  justify-content: center;
+  padding: 0;
+  font-weight: 500;
 }
 
 .ticket {
@@ -850,6 +996,22 @@ input::placeholder {
   align-items: center;
   gap: 5px;
   font-weight: 500;
+}
+.receipt-note {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--line);
+  color: var(--soft);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.receipt-note > :first-child {
+  flex: none;
+  margin-top: 3px;
 }
 .tag {
   display: inline-flex;
@@ -1437,6 +1599,101 @@ input::placeholder {
   color: var(--muted);
   font-size: 13px;
 }
+/* ---------------------------------------------------------- indicators */
+
+.ind-group h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.ind-group ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ind-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.ind-on {
+  border-color: var(--line-2);
+  background: #2c3243;
+}
+.ind-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  cursor: pointer;
+}
+.ind-main input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  accent-color: var(--green);
+}
+.ind-name {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ind-name b {
+  font-size: 15px;
+  font-weight: 500;
+}
+.ind-name span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.ind-numbers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding-left: 30px;
+}
+.ind-row:not(.ind-on) .ind-numbers {
+  display: none;
+}
+.ind-number {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--soft);
+}
+.ind-number input {
+  width: 64px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 4px;
+  border: 1px solid var(--line-2);
+  background: var(--bar);
+  color: #ffffff;
+  font: inherit;
+  font-size: 14px;
+}
+.ind-number input:focus {
+  outline: none;
+  border-color: var(--green);
+}
+.ind-note {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
 .markets {
   display: flex;
   flex-direction: column;
@@ -1868,6 +2125,13 @@ input::placeholder {
 .ptrade .chart-tools {
   left: 4px;
   bottom: 40px;
+}
+.ptrade .chart-nav {
+  bottom: 38px;
+}
+/* A finger pinches to zoom: no buttons for it on a phone. */
+.ptrade .chart-zoom {
+  display: none;
 }
 .pticket {
   flex: none;

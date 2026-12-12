@@ -55,6 +55,64 @@ describe("store: starting up", () => {
     expect(state.vault?.nav).toBe(tusd(250_000).toString());
   });
 
+  it("fetches the long price history of the market in view, in front of what it has", async () => {
+    const { store, settle } = await app();
+    await settle();
+    const feed = store.getState().feed;
+    const points = store.live.history.get(feed)!;
+    // Six hours, one price a second, oldest first and without a seam.
+    expect(points.length).toBeGreaterThan(21_000);
+    expect(points.every((p, i) => i === 0 || p[0] > points[i - 1]![0])).toBe(true);
+    // The small charts and the "last 30 min" figures still read half an hour.
+    const recent = store.recent(feed);
+    expect(recent.length).toBeGreaterThan(1_700);
+    expect(recent.length).toBeLessThanOrEqual(1_801);
+    expect(recent.at(-1)).toEqual(points.at(-1));
+    // Another market gets its own when it is chosen.
+    const other = store.getState().config!.feeds[1]!.id;
+    expect(store.live.history.get(other)!.length).toBeLessThan(2_000);
+    store.setFeed(other);
+    await settle();
+    expect(store.live.history.get(other)!.length).toBeGreaterThan(21_000);
+  });
+
+  it("keeps the chart's settings and drawings across a reload", async () => {
+    const a = await app();
+    const feed = a.store.getState().feed;
+    a.store.setChartMode("line");
+    a.store.setChartInterval(60);
+    a.store.setIndicator("rsi", { on: true, period: 7 });
+    a.store.setIndicator("sma", { period: 5000 });
+    a.store.setTool("trend");
+    expect(a.store.addDrawing({ kind: "level", price: 1.5 })).toBe(0);
+    expect(a.store.addDrawing({ kind: "trend", t1: 1, p1: 2, t2: 3, p2: 4 })).toBe(1);
+    a.store.moveDrawing(0, { kind: "level", price: 2.5 });
+    a.store.removeDrawing(1);
+
+    const again = new Store({ api: a.sim, storage: a.storage, now: a.now, timers: false });
+    await again.init();
+    const state = again.getState();
+    expect(state.chart.mode).toBe("line");
+    expect(state.chart.interval).toBe(60);
+    expect(state.chart.indicators.rsi).toEqual({ on: true, period: 7 });
+    // A number out of range is kept within the indicator's limits.
+    expect(state.chart.indicators.sma).toEqual({ on: true, period: 200 });
+    expect(state.drawings).toEqual({ [feed]: [{ kind: "level", price: 2.5 }] });
+    // The tool in hand is not something to come back to.
+    expect(state.tool).toBeNull();
+
+    again.clearDrawings();
+    expect(again.getState().drawings).toEqual({});
+    expect(a.storage.get("tick.drawings.v1")).toBe("{}");
+  });
+
+  it("puts the drawing tool down when another market is chosen", async () => {
+    const { store } = await app();
+    store.setTool("level");
+    store.setFeed(store.getState().config!.feeds[1]!.id);
+    expect(store.getState().tool).toBeNull();
+  });
+
   it("connects the wallet in this browser and comes back as it after a reload", async () => {
     const a = await app();
     const wallet = a.store.getState().wallet!;
@@ -182,7 +240,7 @@ describe("store: optimistic trade states", () => {
     const state = a.store.getState();
     expect(state.positions).toHaveLength(0);
     expect(state.closed).toHaveLength(0);
-    expect(state.notices).toEqual([expect.objectContaining({ tone: "error", title: "Not placed", text: "Your stake was not used." })]);
+    expect(state.notices).toEqual([expect.objectContaining({ tone: "error", title: "Not placed", text: "No block came before the round closed. Your stake was not used." })]);
     expect(state.balance?.account.tusd).toBe(tusd(100).toString());
 
     // Nothing brings it back.

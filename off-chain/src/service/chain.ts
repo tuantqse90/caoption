@@ -30,6 +30,12 @@ export type PollResult = { confirmed: Pending[]; failed: Pending[] };
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** Why a node refused, in one short line for the log. */
+function reason(error: unknown): string {
+  const text = error instanceof Error ? error.message : typeof error === "string" ? error : JSON.stringify(error);
+  return (text ?? "refused").replace(/\s+/g, " ").slice(0, 300);
+}
+
 export class Chain {
   private pending: Pending[] = [];
   private settingsCache: { utxo: Utxo; at: number } | null = null;
@@ -51,6 +57,7 @@ export class Chain {
      * the service's own transactions are laid over it, so they show at once.
      */
     private readonly cacheMs: number = 0,
+    private readonly log: (line: string) => void = () => {},
   ) {}
 
   private readonly cache = new Map<string, { at: number; utxos: Promise<Utxo[]> }>();
@@ -162,6 +169,7 @@ export class Chain {
       }
     }
     if (!this.patient) throw last;
+    this.log(`Not accepted by a node yet, offered again: ${built.txHash} (${reason(last)})`);
     this.pending.push({ built, until, submittedAt: Date.now(), delivered: false });
   }
 
@@ -194,6 +202,7 @@ export class Chain {
         try {
           await p.built.submit();
           p.delivered = true;
+          this.log(`Accepted by a node after ${Math.round((now - p.submittedAt) / 1000)} s: ${p.built.txHash}`);
         } catch {
           // Still refused: offered again at the next look.
         }

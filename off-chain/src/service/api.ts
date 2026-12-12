@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { gzip } from "node:zlib";
 
 import { ApiError, type Service } from "./service.js";
 
@@ -6,13 +7,26 @@ import { ApiError, type Service } from "./service.js";
 // server-sent event stream. The contract is in docs/init-prompt.md.
 
 const MAX_BODY = 2_000_000;
+/**
+ * An answer longer than this is compressed for a client that takes gzip: six
+ * hours of prices are half a megabyte as text, and a sixth of that packed.
+ */
+const GZIP_FROM = 4_096;
 
 function send(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
+  const text = JSON.stringify(body);
+  const headers = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+  const plain = () => {
+    response.writeHead(status, headers);
+    response.end(text);
+  };
+  const accepted = String(response.req.headers["accept-encoding"] ?? "");
+  if (text.length < GZIP_FROM || !/\bgzip\b/.test(accepted)) return plain();
+  gzip(text, (error, packed) => {
+    if (error) return plain();
+    response.writeHead(status, { ...headers, "content-encoding": "gzip", vary: "accept-encoding" });
+    response.end(packed);
   });
-  response.end(JSON.stringify(body));
 }
 
 async function readJson(request: IncomingMessage): Promise<Record<string, unknown>> {

@@ -16,6 +16,17 @@ import {
   type SubmitResponse,
   type Vault,
 } from "../api/types";
+import {
+  CHART_DEFAULTS,
+  MAX_DRAWINGS,
+  readChartPrefs,
+  readDrawings,
+  type ChartMode,
+  type ChartPrefs,
+  type Drawing,
+  type DrawTool,
+} from "../lib/chart";
+import { readIndicators, type IndicatorId, type IndicatorSettings } from "../lib/indicators";
 import { toBig, usd } from "../lib/money";
 import type { KeyStore } from "../lib/storage";
 import {
@@ -46,6 +57,7 @@ export type Sheet =
   | { kind: "confirm"; side: Side }
   | { kind: "receipt"; id: string }
   | { kind: "markets" }
+  | { kind: "indicators" }
   | { kind: "positions" }
   | { kind: "menu" }
   | null;
@@ -87,6 +99,12 @@ export type AppState = {
   stake: bigint;
   /** The trader's choice; one tap also needs a usable trading key. */
   oneTapOn: boolean;
+  /** How the chart is drawn: candles or a line, their size, the indicators. */
+  chart: ChartPrefs;
+  /** The lines the trader drew on the chart, per market. */
+  drawings: Record<string, Drawing[]>;
+  /** The drawing tool in hand: the next clicks on the chart place a line. */
+  tool: DrawTool;
   route: Route;
   sheet: Sheet;
   notices: Notice[];
@@ -113,10 +131,16 @@ export type StoreOptions = {
 
 const PREFS_KEY = "tick.prefs.v1";
 const CONNECTED_KEY = "tick.connected.v1";
-const HISTORY_CAP = 3700;
+const DRAWINGS_KEY = "tick.drawings.v1";
+/** A trade that never reached a block: the chain was slow, nothing was taken. */
+const NO_BLOCK = "No block came before the round closed. Your stake was not used.";
+/** The chart starts with half an hour of each market, and fetches six hours of the one in view. */
+const FIRST_SECONDS = 1800;
+const DEEP_SECONDS = 21_600;
+const HISTORY_CAP = DEEP_SECONDS + 400;
 const FINAL: ReadonlySet<Position["state"]> = new Set(["won", "lost", "tie", "refunded"]);
 
-type Prefs = { feed?: string; duration?: number; stake?: string; oneTapOn?: boolean };
+type Prefs = { feed?: string; duration?: number; stake?: string; oneTapOn?: boolean; chart?: unknown };
 
 export function isFinal(state: Position["state"]): boolean {
   return FINAL.has(state);
@@ -169,6 +193,8 @@ export class Store {
   readonly landedAt = new Map<string, number>();
   /** Counts balance events, to tell whether one arrived during a request. */
   private balanceEvents = 0;
+  /** Markets whose long price history was asked for. */
+  private readonly deep = new Set<string>();
 
   constructor(options: StoreOptions) {
     this.api = options.api;
@@ -190,6 +216,9 @@ export class Store {
       duration: 180,
       stake: 25_000_000n,
       oneTapOn: true,
+      chart: CHART_DEFAULTS,
+      drawings: {},
+      tool: null,
       route: "trade",
       sheet: null,
       notices: [],
@@ -243,12 +272,20 @@ export class Store {
       let stake = prefs.stake ? toBig(prefs.stake) : 25_000_000n;
       if (stake < min) stake = min;
       if (stake > max) stake = max;
-      this.set({ config, feed, duration, stake, oneTapOn: prefs.oneTapOn ?? true });
+      this.set({
+        config,
+        feed,
+        duration,
+        stake,
+        oneTapOn: prefs.oneTapOn ?? true,
+        chart: readChartPrefs(prefs.chart),
+        drawings: this.readDrawings(),
+      });
 
       await Promise.all(
         config.feeds.map(async (f) => {
           try {
-            const { points } = await this.api.prices(f.id, 1800);
+            const { points } = await this.api.prices(f.id, FIRST_SECONDS);
             this.live.history.set(f.id, points.slice(-HISTORY_CAP));
             const last = points[points.length - 1];
             if (last) this.live.prices.set(f.id, { price: last[1], t: last[0] });
@@ -264,6 +301,7 @@ export class Store {
       }
       this.openStream(null);
       this.set({ phase: "ready" });
+      void this.loadDeep(feed);
       await this.reconnect();
       if (this.timers) this.poll = setInterval(() => void this.refresh(), 8000);
     } catch (err) {
@@ -307,14 +345,125 @@ export class Store {
   }
 
   private savePrefs(): void {
-    const { feed, duration, stake, oneTapOn } = this.state;
-    this.storage.set(PREFS_KEY, JSON.stringify({ feed, duration, stake: stake.toString(), oneTapOn }));
+    const { feed, duration, stake, oneTapOn, chart } = this.state;
+    this.storage.set(PREFS_KEY, JSON.stringify({ feed, duration, stake: stake.toString(), oneTapOn, chart }));
   }
 
   setFeed(feed: string): void {
     if (!this.state.config?.feeds.some((f) => f.id === feed)) return;
-    this.set({ feed });
+    this.set({ feed, tool: null });
     this.savePrefs();
+    void this.loadDeep(feed);
+  }
+
+  /**
+   * Fetch the long price history of a market, once, in the background: the
+   * chart can then be dragged back through it. What is already here stays;
+   * only older prices are added in front.
+   */
+  private async loadDeep(feed: string): Promise<void> {
+    if (this.deep.has(feed)) return;
+    this.deep.add(feed);
+    try {
+      const { points } = await this.api.prices(feed, DEEP_SECONDS);
+      const have = this.live.history.get(feed) ?? [];
+      const first = have[0]?.[0] ?? Infinity;
+      const older = points.filter(([t]) => t < first);
+      if (older.length === 0) return;
+      this.live.history.set(feed, older.concat(have).slice(-HISTORY_CAP));
+      for (const listener of this.liveListeners) listener();
+    } catch {
+      // Asked again the next time the market is chosen.
+      this.deep.delete(feed);
+    }
+  }
+
+  /**
+   * The prices of the last half hour of a market: what the small charts and
+   * the "last 30 min" figures read, however much history the chart holds.
+   */
+  recent(feed: string, seconds = FIRST_SECONDS): PricePoint[] {
+    const points = this.live.history.get(feed) ?? [];
+    const from = this.now() - seconds * 1000;
+    let lo = 0;
+    let hi = points.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (points[mid]![0] < from) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo === 0 ? points : points.slice(lo);
+  }
+
+  // --------------------------------------------------------------- chart
+
+  setChartMode(mode: ChartMode): void {
+    this.set({ chart: { ...this.state.chart, mode } });
+    this.savePrefs();
+  }
+
+  /** The candle size in seconds, or null to follow the length of the option. */
+  setChartInterval(interval: number | null): void {
+    this.set({ chart: readChartPrefs({ ...this.state.chart, interval }) });
+    this.savePrefs();
+  }
+
+  /** Switch an indicator on or off, or change its numbers (kept within their limits). */
+  setIndicator<K extends IndicatorId>(id: K, change: Partial<IndicatorSettings[K]>): void {
+    const current = this.state.chart.indicators;
+    const indicators = readIndicators({ ...current, [id]: { ...current[id], ...change } });
+    this.set({ chart: { ...this.state.chart, indicators } });
+    this.savePrefs();
+  }
+
+  setTool(tool: DrawTool): void {
+    if (tool !== this.state.tool) this.set({ tool });
+  }
+
+  private readDrawings(): Record<string, Drawing[]> {
+    try {
+      return readDrawings(JSON.parse(this.storage.get(DRAWINGS_KEY) ?? "{}"));
+    } catch {
+      return {};
+    }
+  }
+
+  private saveDrawings(feed: string, list: Drawing[]): void {
+    const drawings = { ...this.state.drawings };
+    if (list.length > 0) drawings[feed] = list;
+    else delete drawings[feed];
+    this.set({ drawings });
+    this.storage.set(DRAWINGS_KEY, JSON.stringify(drawings));
+  }
+
+  /** Add a line to the market in view. Returns its place in the list. */
+  addDrawing(drawing: Drawing): number {
+    const feed = this.state.feed;
+    const list = [...(this.state.drawings[feed] ?? []), drawing].slice(-MAX_DRAWINGS);
+    this.saveDrawings(feed, list);
+    return list.length - 1;
+  }
+
+  moveDrawing(index: number, drawing: Drawing): void {
+    const feed = this.state.feed;
+    const list = this.state.drawings[feed] ?? [];
+    if (index < 0 || index >= list.length) return;
+    this.saveDrawings(
+      feed,
+      list.map((d, i) => (i === index ? drawing : d)),
+    );
+  }
+
+  removeDrawing(index: number): void {
+    const feed = this.state.feed;
+    this.saveDrawings(
+      feed,
+      (this.state.drawings[feed] ?? []).filter((_, i) => i !== index),
+    );
+  }
+
+  clearDrawings(): void {
+    this.saveDrawings(this.state.feed, []);
   }
 
   setDuration(seconds: number): void {
@@ -500,7 +649,7 @@ export class Store {
     if (position.state === "failed") {
       this.dropped.add(position.id);
       this.set({ positions: others });
-      if (wasOpen || announce) this.notify("error", "Not placed", "Your stake was not used.");
+      if (wasOpen || announce) this.notify("error", "Not placed", NO_BLOCK);
       return;
     }
     if (isFinal(position.state)) {
@@ -556,7 +705,7 @@ export class Store {
     for (const p of gone) {
       if (p.state === "sending") {
         this.dropped.add(p.id);
-        this.notify("error", "Not placed", "Your stake was not used.");
+        this.notify("error", "Not placed", NO_BLOCK);
       }
     }
   }

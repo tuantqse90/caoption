@@ -26,7 +26,7 @@ function sparkPath(points: [number, number][], width: number, height: number): s
 
 export function Spark({ feed, width = 44, height = 22 }: { feed: string; width?: number; height?: number }) {
   const store = useStore();
-  const points = store.live.history.get(feed) ?? [];
+  const points = store.recent(feed);
   const first = points[0]?.[1] ?? 0;
   const last = points[points.length - 1]?.[1] ?? 0;
   return (

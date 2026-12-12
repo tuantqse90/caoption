@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { Buckets, Window } from "./limits.js";
 import { DEFAULT_DURATIONS, parseDurations } from "./run.js";
-import { ApiError, expiryFor, normalizeAddress } from "./service.js";
+import { ApiError, expiryFor, normalizeAddress, tradeUntil } from "./service.js";
 
 const BASE =
   "addr_test1qrz7qx6ax4pglvegzwxsau9whzle30emnra3x9xehwq36k9d309zjg6xv5c23dp4jzc2rvqemc49pyf2zrxgrj64lkys765avg";
@@ -41,11 +41,38 @@ describe("the expiry grid", () => {
   });
 });
 
+describe("how long a trade may take to reach a block", () => {
+  const start = Date.UTC(2026, 11, 12, 12, 0, 0);
+
+  it("lives as long as its quote may, short of the protocol's limit", () => {
+    // Five minutes for other transactions, 150 s for a quote: 145 s.
+    expect(tradeUntil(start, start + 600_000, 300_000, 150_000)).toBe(start + 145_000);
+    // A devnet's short lifetime is the smaller one.
+    expect(tradeUntil(start, start + 600_000, 20_000, 150_000)).toBe(start + 20_000);
+  });
+
+  it("never outlives its round", () => {
+    expect(tradeUntil(start, start + 90_000, 300_000, 150_000)).toBe(start + 89_000);
+  });
+
+  it("has at least 89 s on every default duration", () => {
+    for (const duration of DEFAULT_DURATIONS) {
+      for (let i = 0; i < 400; i++) {
+        const now = start + i * 2_473;
+        const expiry = expiryFor(now, duration);
+        const left = tradeUntil(now, expiry, 300_000, 150_000) - now;
+        expect(left).toBeGreaterThanOrEqual(89_000);
+        expect(left).toBeLessThanOrEqual(145_000);
+      }
+    }
+  });
+});
+
 describe("durations from the environment", () => {
   it("defaults to three, five and fifteen minutes", () => {
     expect(parseDurations(undefined)).toBe(DEFAULT_DURATIONS);
     expect(parseDurations("  ")).toBe(DEFAULT_DURATIONS);
-    expect(DEFAULT_DURATIONS[0]).toEqual({ seconds: 180, cutoff: 45 });
+    expect(DEFAULT_DURATIONS[0]).toEqual({ seconds: 180, cutoff: 90 });
   });
 
   it("reads seconds:cutoff pairs", () => {

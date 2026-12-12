@@ -100,7 +100,8 @@ type PendingTrade = { position: SimPosition; rebuilds: number };
 type Subscriber = { owner: string | null; handlers: StreamHandlers };
 
 const QUANTUM_MS = 250;
-const HISTORY_SECONDS = 3600;
+const HISTORY_SECONDS = 21_600;
+const CATCH_UP_MS = 3_600_000;
 const FEE_LOVELACE = 350_000n;
 const ACCOUNT_DEPOSIT_LOVELACE = 2_000_000n;
 const UNSIGNED_TRADE_TTL_MS = 30_000;
@@ -166,6 +167,22 @@ export class SimService implements ApiClient {
       this.walk(t);
     }
     this.lastQuantum = now;
+    // Older prices, for dragging the chart back: a walk backwards from where
+    // that half hour began, on its own generator so the trading above does
+    // not change with how much history there is.
+    const random = rng((options.seed ?? 20261212) ^ 0x51ed);
+    const gaussian = () => Math.sqrt(-2 * Math.log(Math.max(random(), 1e-12))) * Math.cos(2 * Math.PI * random());
+    for (const feed of this.feeds) {
+      const first = feed.history[0];
+      if (!first) continue;
+      let price = first[1];
+      const older: PricePoint[] = [];
+      for (let at = first[0] - 1000; at > now - HISTORY_SECONDS * 1000; at -= 1000) {
+        price = Math.max(feed.base * 0.2, price * (1 + feed.vol * gaussian()) + (feed.base - price) * 0.00008);
+        older.push([at, price]);
+      }
+      feed.history = older.reverse().concat(feed.history);
+    }
   }
 
   // ---------------------------------------------------------------- clock
@@ -184,7 +201,8 @@ export class SimService implements ApiClient {
   step(): void {
     const now = this.now();
     let q = this.lastQuantum;
-    const oldest = now - HISTORY_SECONDS * 1000;
+    // A tab that slept for long does not replay more than an hour of it.
+    const oldest = now - CATCH_UP_MS;
     if (q < oldest) q = Math.floor(oldest / QUANTUM_MS) * QUANTUM_MS;
     while (q + QUANTUM_MS <= now) {
       q += QUANTUM_MS;
@@ -489,8 +507,8 @@ export class SimService implements ApiClient {
       },
       feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, payoutBps: f.payoutBps })),
       durations: [
-        { seconds: 180, cutoff: 45 },
-        { seconds: 300, cutoff: 60 },
+        { seconds: 180, cutoff: 90 },
+        { seconds: 300, cutoff: 90 },
         { seconds: 900, cutoff: 120 },
       ],
       priceSource: "Simulated",

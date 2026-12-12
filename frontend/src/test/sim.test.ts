@@ -124,7 +124,7 @@ describe("simulation: a one-tap trade", () => {
     // Locked at the tap: price, time and the round's expiry.
     expect(quoted.position.state).toBe("sending");
     expect(quoted.position.openedAt).toBe(w.now());
-    expect(quoted.position.expiry).toBe(expiryFor(w.now(), 180, 45));
+    expect(quoted.position.expiry).toBe(expiryFor(w.now(), 180, 90));
     expect(quoted.position.stake).toBe(tusd(25).toString());
     expect(quoted.position.reserve).toBe(tusd(21).toString());
     expect(quoted.position.payout).toBe(tusd(46).toString());

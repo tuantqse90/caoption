@@ -154,6 +154,45 @@ export const IconLine = (p: IconProps) => (
     <path d="M4 15l4-4 3 3 4-6 5 5" />
   </Icon>
 );
+/** Back to now: an arrow up against a bar. */
+export const IconToEnd = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 12h10M11 7l5 5-5 5M19 6v12" />
+  </Icon>
+);
+/** Indicators: a line weaving through a baseline. */
+export const IconIndicators = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 12h18" strokeDasharray="2 3" />
+    <path d="M3 15c3 0 3-8 6-8s3 10 6 10 3-7 6-7" />
+  </Icon>
+);
+/** Drawing tools: a pencil. */
+export const IconPencil = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 19l1-4L16 5l3 3L9 18l-4 1zM14 7l3 3" />
+  </Icon>
+);
+/** A trend line between two points. */
+export const IconTrend = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M6.5 16.5l11-9" />
+    <circle cx="5" cy="18" r="2" />
+    <circle cx="19" cy="6" r="2" />
+  </Icon>
+);
+/** A price level: a line straight across. */
+export const IconLevel = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M3 12h4M10 12h4M17 12h4" />
+    <circle cx="12" cy="12" r="2" />
+  </Icon>
+);
+export const IconTrash = (p: IconProps) => (
+  <Icon {...p}>
+    <path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12M10 11v5M14 11v5" />
+  </Icon>
+);
 export const IconCandles = (p: IconProps) => (
   <Icon {...p}>
     <path d="M8 4v3M8 15v5M16 4v6M16 17v3" />

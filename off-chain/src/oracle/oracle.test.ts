@@ -11,7 +11,7 @@ import {
   toChainPrice,
   verifyPrice,
 } from "./sign.js";
-import { FEEDS, Oracle, type PriceSource, roundTo, SimSource } from "./source.js";
+import { BinanceSource, FEEDS, KEEP_MS, Oracle, type PriceSource, roundTo, SimSource } from "./source.js";
 
 const hex = (bytes: Uint8Array) => Buffer.from(bytes).toString("hex");
 
@@ -114,6 +114,61 @@ describe("the simulated price source", () => {
   });
 });
 
+describe("the exchange's price history", () => {
+  const ADA = FEEDS.find((f) => f.id === "ADA/USD")!;
+  /** One-second candles as the exchange lists them: open time first, close fifth. */
+  const rows = (from: number, to: number) => {
+    const out: unknown[][] = [];
+    for (let t = from; t <= to; t += 1000) out.push([t, "0", "0", "0", String(0.4 + t / 1e9), "0"]);
+    return out;
+  };
+  const withFetch = async <T>(answer: (url: URL) => Response | Promise<Response>, run: () => Promise<T>): Promise<T> => {
+    const real = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL) => answer(new URL(String(input)))) as typeof fetch;
+    try {
+      return await run();
+    } finally {
+      globalThis.fetch = real;
+    }
+  };
+
+  it("reads a stretch a thousand candles at a time, from the newest back, and returns it oldest first", async () => {
+    const asked: number[] = [];
+    const points = await withFetch(
+      (url) => {
+        const end = Number(url.searchParams.get("endTime"));
+        asked.push(end);
+        expect(url.searchParams.get("symbol")).toBe("ADAUSDT");
+        expect(url.searchParams.get("interval")).toBe("1s");
+        const last = Math.floor(end / 1000) * 1000;
+        return Response.json(rows(last - 999_000, last));
+      },
+      () => new BinanceSource().series(ADA, 7_500_000, 10_000_000),
+    );
+    expect(asked).toEqual([10_000_000, 9_000_999, 8_000_999]);
+    expect(points).toHaveLength(2_501);
+    expect(points[0]).toEqual({ t: 7_500_000, price: roundTo(0.4 + 0.0075, ADA.decimals) });
+    expect(points.at(-1)!.t).toBe(10_000_000);
+    expect(points.every((p, i) => i === 0 || p.t === points[i - 1]!.t + 1000)).toBe(true);
+  });
+
+  it("keeps the unbroken newest part when a page fails", async () => {
+    let calls = 0;
+    const points = await withFetch(
+      (url) => {
+        calls += 1;
+        if (calls > 1) return new Response("busy", { status: 429 });
+        const last = Math.floor(Number(url.searchParams.get("endTime")) / 1000) * 1000;
+        return Response.json(rows(last - 999_000, last));
+      },
+      () => new BinanceSource().series(ADA, 0, 10_000_000),
+    );
+    expect(calls).toBe(2);
+    expect(points).toHaveLength(1_000);
+    expect(points.at(-1)!.t).toBe(10_000_000);
+  });
+});
+
 describe("the oracle's memory of prices", () => {
   const source: PriceSource = { label: "none", poll: async () => new Map() };
   const make = (history?: PriceSource["historical"]) =>
@@ -163,6 +218,63 @@ describe("the oracle's memory of prices", () => {
     without.record("ADA/USD", { t: 1_000, price: 0.45 });
     without.record("ADA/USD", { t: 100_000, price: 0.46 });
     expect(await without.priceAt("ADA/USD", 61_000)).toBeNull();
+  });
+
+  it("puts the source's history in front of what it saw, for the chart", async () => {
+    const asked: [string, number, number][] = [];
+    const oracle = new Oracle(
+      {
+        ...source,
+        series: async (feed, from, to) => {
+          asked.push([feed.id, from, to]);
+          return feed.id === "ADA/USD"
+            ? [
+                { t: 400_000, price: 0.41 },
+                { t: 700_000, price: 0.42 },
+                { t: 990_000, price: 0.43 },
+              ]
+            : [];
+        },
+      },
+      SEED,
+      FEEDS,
+    );
+    oracle.record("ADA/USD", { t: 900_000, price: 0.45 });
+    oracle.record("ADA/USD", { t: 1_000_000, price: 0.46 });
+    expect(oracle.series("ADA/USD", 3_600, 1_000_000).map((p) => p.t)).toEqual([900_000, 1_000_000]);
+
+    expect(await oracle.backfill(3_600, 1_000_000)).toBe(3);
+    expect(asked).toHaveLength(FEEDS.length);
+    expect(asked[0]).toEqual([FEEDS[0]!.id, 1_000_000 - 3_600_000, 1_000_000]);
+    // Only what is older than the oracle's own first price is taken from the source.
+    expect(oracle.series("ADA/USD", 3_600, 1_000_000)).toEqual([
+      { t: 400_000, price: 0.41 },
+      { t: 700_000, price: 0.42 },
+      { t: 900_000, price: 0.45 },
+      { t: 1_000_000, price: 0.46 },
+    ]);
+    expect(oracle.series("ADA/USD", 500, 1_000_000).map((p) => p.t)).toEqual([700_000, 900_000, 1_000_000]);
+    // A trade is never settled on it: the oracle was not watching at 800,000.
+    expect(await oracle.priceAt("ADA/USD", 800_000)).toBeNull();
+    // Once it is older than anything kept, it is dropped, with the oracle's own prices of that age.
+    oracle.record("ADA/USD", { t: 990_000 + KEEP_MS + 1, price: 0.47 });
+    expect(oracle.series("ADA/USD", 1e9, 990_000 + KEEP_MS + 1).map((p) => p.price)).toEqual([0.46, 0.47]);
+  });
+
+  it("has no history to fetch from a source without one, and survives one that fails", async () => {
+    expect(await make().backfill(3_600, 1_000_000)).toBe(0);
+    const broken = new Oracle(
+      {
+        ...source,
+        series: async () => {
+          throw new Error("down");
+        },
+      },
+      SEED,
+      FEEDS,
+    );
+    expect(await broken.backfill(3_600, 1_000_000)).toBe(0);
+    expect(broken.series("ADA/USD", 3_600, 1_000_000)).toEqual([]);
   });
 
   it("quotes only fresh prices", () => {

@@ -9,11 +9,11 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 **Try it:** [caoption.nerfdev.com](https://caoption.nerfdev.com), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
 
 <p>
-  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD chart, the Higher and Lower buttons, and the notices of two trades that have just settled, one lost and one won" width="72%">
-  <img src="docs/screens/phone.png" alt="The same screen at phone width, with a Higher trade on the chart that is still being sent" width="22%">
+  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, the Higher and Lower buttons, and the notices of two trades that have just settled, one won and one lost" width="72%">
+  <img src="docs/screens/phone.png" alt="The same screen at phone width, with the same indicators and a Higher trade on the chart that is waiting for its block" width="22%">
 </p>
 
-*The hosted app on preprod: two BTC/USD trades have just settled, one lost and one won (left), and the phone layout with a trade on its way to the chain (right).*
+*The hosted app on preprod: two BTC/USD trades have just settled, one won and one lost, under a moving average, Bollinger Bands and RSI (left), and the phone layout with a trade waiting for its block (right).*
 
 ## Team
 
@@ -141,7 +141,11 @@ Components talk only through three seams: `blueprint/plutus.json` (validators), 
 5. *At expiry:* the keeper asks the oracle for the signed price at that instant and settles every expired position in one transaction. Wins go to a new UTxO of the trading account, losses to the vault. Settlement is permissionless: anyone holding the signed price can submit it.
 6. If the oracle never prices a round, anyone can **refund** its positions after a delay: stakes back to traders, reserves back to the vault.
 
+**Waiting for a block.** Cardano makes a block about every 20 seconds, but not evenly: measured over 18 hours of preprod, one wait in eight was longer than 45 seconds and one in a hundred longer than 100. A trade is on screen from the tap, at the price it locked, and reads *Confirming* until its block comes. Two settings keep a slow block from costing the trade: its transaction stays valid for as long as the protocol lets a quote live (`max_quote_age_ms`, 150 seconds on this instance), and buying into a round closes 90 seconds before the round ends. A trade that still gets no block in time is reported as *Not placed*, and the stake never left the account.
+
 A trade can also be paid from the wallet directly; then the wallet signs it, with its popup.
+
+**The chart** is drawn by the app itself on a canvas ([`frontend/src/ui/chart-draw.ts`](frontend/src/ui/chart-draw.ts)), with no charting library. Drag it to look back through the last six hours, scroll or pinch to zoom, drag the price axis to stretch it, double-click to come back to now. Candles come in six sizes from 5 seconds to 5 minutes, or as a line. Indicators: a moving average, an exponential one and Bollinger Bands on the prices; RSI, MACD and the stochastic oscillator in panes below ([`frontend/src/lib/indicators.ts`](frontend/src/lib/indicators.ts)). A trader can also draw trend lines and price levels; these and the settings stay in the browser. The service keeps six hours of prices for it and, when it has just started, reads them from the exchange's one-second candles. That history is for the chart only: a trade is settled on a price the oracle recorded, or looked up for that very moment.
 
 **Protocol rules** are specified in [`spec/tick.md`](spec/tick.md): actors, assets, each validator's parameters, datums, redeemers and rules, the transactions, the invariants, and the known limits.
 
@@ -178,8 +182,8 @@ The operator wallet pays for the faucet and for the fee of every one-tap trade, 
 | Where | What | Run |
 |-------|------|-----|
 | `on-chain/` | 110 Aiken tests of our validators: every action's happy path and the attacks on it (forged prices, a payout counted for two positions, stealing through a trading key, minting without the vault, wrong timing, exposure and stake limits, pausing). | `just test-on-chain` |
-| `off-chain/` | 43 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the expiry grid, the rationing of the faucet and of one-tap trades. | `just test-off-chain` |
-| `frontend/` | 70 unit tests: money and expiry maths, keys and addresses, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
+| `off-chain/` | 52 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers. | `just test-off-chain` |
+| `frontend/` | 88 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
 | devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, withdrawals. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in and out. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.

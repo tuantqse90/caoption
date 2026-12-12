@@ -2,15 +2,16 @@
 # operator service behind /v1 on the same origin (so the build needs no
 # VITE_API_URL). Add it to the server's Caddyfile.
 caoption.nerfdev.com {
-	encode zstd gzip
 	@api path /v1/*
 	handle @api {
+		# The service compresses its own long answers; nothing is added here.
 		reverse_proxy 127.0.0.1:7710 {
 			# /v1/stream is server-sent events: pass each one on at once.
 			flush_interval -1
 		}
 	}
 	handle {
+		encode zstd gzip
 		root * /opt/caoption/web
 		try_files {path} /index.html
 		file_server
