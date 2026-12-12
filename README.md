@@ -6,7 +6,7 @@ The app is called **Tick**. A trade is **one tap, with no wallet popup**: a key 
 
 Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13 December 2026).
 
-**Try it:** [caoption.189-31-40-205.sslip.io](https://caoption.189-31-40-205.sslip.io), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
+**Try it:** [caoption.nerfdev.com](https://caoption.nerfdev.com), the app on preprod against the instance deployed below. Choose "Wallet in this browser", take test funds from the faucet in the Deposit sheet, turn on one tap and trade. Nothing to install, no real funds.
 
 <p>
   <img src="docs/screens/trade.png" alt="The Tick trading screen: a BTC/USD chart with a trade that has just won, the Higher and Lower buttons, and the result notices" width="72%">
@@ -64,7 +64,7 @@ The pause switch, exercised on the same instance through the contracts-library S
 | Propose `pause_protocol = false` | [`d0390ce4…b7d38b`](https://preprod.cardanoscan.io/transaction/d0390ce4beae40470bed7548e14bd0ba325dcef0aa669173c1de26b81fb7d38b) |
 | Apply it: trading is open again | [`8eed8370…b54de4`](https://preprod.cardanoscan.io/transaction/8eed83704f0440bfbbeb8736cc3d45812933b34383f27ae3d2adc90a60b54de4) |
 
-The operator service of this instance is hosted, with the built app next to it, at [caoption.189-31-40-205.sslip.io](https://caoption.189-31-40-205.sslip.io). [`deploy/`](deploy/README.md) has the container, the reverse-proxy block and the steps. A hosted service is what strangers reach, so it rations what the operator pays for: the faucet and one-tap trades.
+The operator service of this instance is hosted, with the built app next to it, at [caoption.nerfdev.com](https://caoption.nerfdev.com). [`deploy/`](deploy/README.md) has the container, the reverse-proxy block and the steps. A hosted service is what strangers reach, so it rations what the operator pays for: the faucet and one-tap trades.
 
 ## Quick start
 
