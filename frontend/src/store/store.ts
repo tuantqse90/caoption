@@ -859,6 +859,17 @@ export class Store {
   /** Take the service's full lists, keeping what it has not heard of yet. */
   private applyPositions(open: Position[], closed: Position[]): void {
     const now = this.now();
+    // The lists can be older than an event: a read is applied when the
+    // slowest of its requests has answered, and a trade can end meanwhile.
+    // The service never opens a finished trade again, so one this page has
+    // seen end stays ended, with the result it was told.
+    const over = this.state.closed.filter(
+      (p) => open.some((q) => q.id === p.id) && !closed.some((q) => q.id === p.id),
+    );
+    if (over.length > 0) {
+      open = open.filter((p) => !over.some((q) => q.id === p.id));
+      closed = [...closed, ...over];
+    }
     const known = new Set(open.map((p) => p.id));
     const finished = new Set(closed.map((p) => p.id));
     // A trade just sent may be missing from a list read a moment earlier.

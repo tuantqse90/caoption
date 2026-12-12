@@ -208,6 +208,53 @@ describe("store: optimistic trade states", () => {
     expect(store.getState().notices).toHaveLength(1);
   });
 
+  it("keeps a trade's result when lists read before it arrive after it", async () => {
+    // Seen in the hosted app: the result showed, the trade came back as
+    // settling a moment later, and the result was announced a second time.
+    // A read of balance, positions and vault is applied when the slowest of
+    // the three has answered, and the positions in it can be older than the
+    // event that ended the trade meanwhile.
+    const a = await ready();
+    const { store, sim } = a;
+    store.tap("higher");
+    await a.settle();
+    const sent = store.getState().positions[0]!;
+    a.advance(6000);
+    a.advance(sent.expiry - a.now());
+    expect(store.getState().positions[0]?.state).toBe("settling");
+
+    // The read starts while the trade is settling; its vault part is slow.
+    const vault = sim.vault.bind(sim);
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    sim.vault = async (address?: string) => {
+      const answer = await vault(address);
+      await held;
+      return answer;
+    };
+    const reading = store.refresh();
+    await a.settle();
+
+    // The settlement lands: the event ends the trade and says so, once.
+    a.advance(4000);
+    expect(store.getState().positions).toHaveLength(0);
+    expect(store.getState().closed.map((p) => p.id)).toEqual([sent.id]);
+    expect(store.getState().notices).toHaveLength(1);
+
+    // The older lists arrive. The trade stays ended.
+    release();
+    await reading;
+    expect(store.getState().positions).toHaveLength(0);
+    expect(store.getState().closed.map((p) => p.id)).toEqual([sent.id]);
+
+    // And the next read has nothing to announce again.
+    sim.vault = vault;
+    await store.refresh();
+    expect(store.getState().positions).toHaveLength(0);
+    expect(store.getState().closed).toHaveLength(1);
+    expect(store.getState().notices).toHaveLength(1);
+  });
+
   it("follows a trade to a win", async () => {
     // Opposite sides of one price: unless it closes exactly there, one of them wins.
     const a = await ready();
