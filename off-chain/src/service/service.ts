@@ -16,6 +16,7 @@ import {
 } from "@meshsdk/core";
 
 import { type NetworkName, type NodeProvider, topupOnDevnet } from "../node.js";
+import { Buckets, type Limits, NO_LIMITS, Window } from "./limits.js";
 import { fromChainPrice, type KeyPair, toChainPrice } from "../oracle/sign.js";
 import type { Oracle } from "../oracle/source.js";
 import type { Params } from "../protocol/codec.js";
@@ -115,6 +116,8 @@ export type ServiceOptions = {
   /** How often the chain is scanned for positions the service did not open. */
   scanMs: number;
   faucet: { tusd: bigint; ada: bigint[]; everyMs: number };
+  /** Rationing of what the operator pays for. Left out: no limits. */
+  limits?: Limits;
   explorer: string | null;
   /** Where closed positions are kept between runs. */
   statePath: string;
@@ -224,6 +227,10 @@ export class Service {
   private readonly watching = new Map<string, Watch>();
   private readonly listeners = new Set<Listener>();
   private readonly faucetAt = new Map<string, number>();
+  private readonly limits: Limits;
+  private readonly faucetGrants: Window;
+  private readonly faucetClients: Window;
+  private readonly taps: Buckets;
   /** The wallet address last seen for an owner: balance events report it. */
   private readonly addressOf = new Map<string, string>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -243,6 +250,20 @@ export class Service {
       options.cacheMs,
     );
     this.log = options.log ?? (() => {});
+    this.limits = options.limits ?? NO_LIMITS;
+    this.faucetGrants = new Window(this.limits.faucetPerHour, 3_600_000);
+    this.faucetClients = new Window(this.limits.faucetPerClient, 3_600_000);
+    this.taps = new Buckets(this.limits.tapBurst, this.limits.tapRefillMs);
+  }
+
+  /**
+   * Has the operator's ADA run down to what it keeps for settlements and
+   * refunds? Then it stops paying for anything a stranger can ask for.
+   */
+  private async operatorLow(): Promise<boolean> {
+    if (this.limits.reserve <= 0n) return false;
+    const held = (await this.chain.utxosAt(this.walletAddress)).reduce((sum, u) => sum + u.value.lovelace, 0n);
+    return held < this.limits.reserve;
   }
 
   static async create(options: ServiceOptions): Promise<Service> {
@@ -790,6 +811,17 @@ export class Service {
         if (!/^[0-9a-f]{56}$/.test(owner)) throw new ApiError(400, "BAD_OWNER", "owner is a 28-byte key hash");
         const pending = [...this.drafts.values()].filter((d) => d.owner === owner).length;
         if (pending > 20) throw new ApiError(429, "TOO_MANY", "Too many trades waiting for a signature");
+        // The operator pays the fee of a one-tap trade: ration them per owner.
+        if (await this.operatorLow()) {
+          throw new ApiError(
+            503,
+            "OPERATOR_LOW",
+            "One tap is paused: the operator is low on ADA for fees. Turn one tap off to trade from your wallet.",
+          );
+        }
+        if (!this.taps.take(owner)) {
+          throw new ApiError(429, "SLOW_DOWN", "That is a lot of trades at once. Wait a few seconds and tap again.");
+        }
         const quote = await this.quote(body as never);
         const draft = await this.build({
           id: randomUUID(),
@@ -924,7 +956,7 @@ export class Service {
   // ----------------------------------------------------------------- faucet
 
   /** Operator-paid: test tUSD, and test ADA where there is some to give. */
-  faucet(body: { address?: unknown }) {
+  faucet(body: { address?: unknown }, client = "local") {
     return this.locked(() =>
       this.wrap(async () => {
         const { address, keyHash } = normalizeAddress(String(body.address ?? ""), this.tick.networkId);
@@ -932,6 +964,16 @@ export class Service {
         if (Date.now() - last < this.options.faucet.everyMs) {
           throw new ApiError(429, "FAUCET_WAIT", "This address was funded a moment ago. Try again later.");
         }
+        // New addresses cost nothing to make, so the address alone is no limit:
+        // ration by who is asking, and overall.
+        if (!this.faucetClients.allows(client) || !this.faucetGrants.allows("all")) {
+          throw new ApiError(429, "FAUCET_BUSY", "The faucet has given out its share for this hour. Try again later.");
+        }
+        if (await this.operatorLow()) {
+          throw new ApiError(503, "OPERATOR_LOW", "The faucet is paused: the operator is low on ADA.");
+        }
+        this.faucetClients.record(client);
+        this.faucetGrants.record("all");
         this.faucetAt.set(address, Date.now());
         let ada: string | null = null;
         const sendAda: bigint[] = [];

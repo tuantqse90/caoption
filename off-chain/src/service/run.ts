@@ -24,6 +24,7 @@ import { keyPairFrom } from "../oracle/sign.js";
 import { BinanceSource, FEEDS, Oracle, type PriceSource, SimSource } from "../oracle/source.js";
 import { Tick } from "../protocol/tick.js";
 import { createApi } from "./api.js";
+import { NO_LIMITS, PUBLIC_LIMITS } from "./limits.js";
 import { type Duration, Service } from "./service.js";
 
 // Starting the operator service: connect, make sure an instance is deployed
@@ -269,6 +270,7 @@ export async function startService(
       ada: devnet ? [] : [10_000_000n, 5_000_000n],
       everyMs: devnet ? 5_000 : 600_000,
     },
+    limits: devnet ? NO_LIMITS : PUBLIC_LIMITS,
     explorer: EXPLORERS[env.networkName] ?? null,
     statePath: resolve(
       PACKAGE_DIR,
@@ -292,7 +294,9 @@ export async function startService(
     devnet ? 1_000 : 5_000,
   );
 
-  const server = createApi(service, log);
+  // TRUST_PROXY=1: the service sits behind a reverse proxy or a tunnel, and the
+  // caller's address is the one the proxy reports.
+  const server = createApi(service, log, { trustProxy: (process.env.TRUST_PROXY ?? "").trim() === "1" });
   const port = options.port ?? Number(process.env.API_PORT || 8787);
   // This machine only, unless told otherwise: the faucet spends the operator's
   // funds. A hosted service sets API_HOST=0.0.0.0.

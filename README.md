@@ -167,12 +167,14 @@ A pause stops new trades only. Open positions still settle, refunds still work, 
 
 The price oracle is a single key that signs what it reads from Binance spot's public ticker (or a simulated feed on a devnet). That is the main trust assumption, and the first thing to replace for real value: the price proof is confined to [`on-chain/lib/tick/oracle.ak`](on-chain/lib/tick/oracle.ak). The other known limits (liquidity timing around a settlement, the single vault UTxO, the valueless test stablecoin) are listed in the spec.
 
+The operator wallet pays for the faucet and for the fee of every one-tap trade, so on a public network the service rations both: faucet grants per caller and per hour, one-tap trades per owner, and a reserve of ADA it keeps for settlements and refunds ([`off-chain/src/service/limits.ts`](off-chain/src/service/limits.ts)).
+
 ## Tests
 
 | Where | What | Run |
 |-------|------|-----|
 | `on-chain/` | 110 Aiken tests of our validators: every action's happy path and the attacks on it (forged prices, a payout counted for two positions, stealing through a trading key, minting without the vault, wrong timing, exposure and stake limits, pausing). | `just test-on-chain` |
-| `off-chain/` | 40 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the expiry grid. | `just test-off-chain` |
+| `off-chain/` | 43 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the expiry grid, the rationing of the faucet and of one-tap trades. | `just test-off-chain` |
 | `frontend/` | 70 unit tests: money and expiry maths, keys and addresses, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
 | devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, withdrawals. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in and out. | `just test-integration` |
 

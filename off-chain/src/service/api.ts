@@ -40,7 +40,26 @@ const keyHash = (value: string | null): string => {
   return value;
 };
 
-export function createApi(service: Service, log: (line: string) => void = () => {}): Server {
+/**
+ * Who is asking, for the faucet's ration. Behind a reverse proxy or a tunnel
+ * every request comes from the proxy, so with `trustProxy` the address the
+ * proxy reports is used. Without a proxy those headers are the caller's own
+ * words and are ignored.
+ */
+function clientOf(request: IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const header = request.headers["cf-connecting-ip"] ?? request.headers["x-forwarded-for"];
+    const first = (Array.isArray(header) ? header[0] : header)?.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  return request.socket.remoteAddress ?? "unknown";
+}
+
+export function createApi(
+  service: Service,
+  log: (line: string) => void = () => {},
+  options: { trustProxy?: boolean } = {},
+): Server {
   return createServer((request, response) => {
     // The UI is served from another origin (the frontend's dev server).
     response.setHeader("access-control-allow-origin", "*");
@@ -70,7 +89,7 @@ export function createApi(service: Service, log: (line: string) => void = () => 
         case "GET /v1/vault":
           return service.vault(query.get("address") ?? undefined);
         case "POST /v1/faucet":
-          return service.faucet(await readJson(request));
+          return service.faucet(await readJson(request), clientOf(request, options.trustProxy === true));
         case "POST /v1/tx/build":
           return service.buildWalletTx(await readJson(request));
         case "POST /v1/tx/submit":

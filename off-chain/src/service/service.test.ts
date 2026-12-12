@@ -1,6 +1,7 @@
 import { deserializeAddress } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
+import { Buckets, Window } from "./limits.js";
 import { DEFAULT_DURATIONS, parseDurations } from "./run.js";
 import { ApiError, expiryFor, normalizeAddress } from "./service.js";
 
@@ -85,5 +86,52 @@ describe("addresses from a wallet", () => {
     expect(() => normalizeAddress(script, 0)).toThrow(ApiError);
     expect(() => normalizeAddress("hello", 0)).toThrow(ApiError);
     expect(() => normalizeAddress("", 0)).toThrow(ApiError);
+  });
+});
+
+describe("rationing what the operator pays for", () => {
+  it("lets a number of events through per hour, then waits for the oldest to age out", () => {
+    const perHour = new Window(3, 3_600_000);
+    const t0 = 1_000_000;
+    for (let i = 0; i < 3; i++) {
+      expect(perHour.allows("a", t0 + i)).toBe(true);
+      perHour.record("a", t0 + i);
+    }
+    expect(perHour.allows("a", t0 + 10)).toBe(false);
+    // Another key has its own count.
+    expect(perHour.allows("b", t0 + 10)).toBe(true);
+    // An hour after the first event, one slot is free again.
+    expect(perHour.allows("a", t0 + 3_600_000)).toBe(true);
+    perHour.record("a", t0 + 3_600_000);
+    expect(perHour.allows("a", t0 + 3_600_000)).toBe(false);
+  });
+
+  it("gives a burst of taps, then one more per refill", () => {
+    const taps = new Buckets(3, 20_000);
+    const t0 = 5_000_000;
+    expect([taps.take("o", t0), taps.take("o", t0), taps.take("o", t0)]).toEqual([true, true, true]);
+    expect(taps.take("o", t0)).toBe(false);
+    expect(taps.take("o", t0 + 19_000)).toBe(false);
+    expect(taps.take("o", t0 + 20_000)).toBe(true);
+    expect(taps.take("o", t0 + 20_001)).toBe(false);
+    // A long rest refills the burst, never more.
+    const later = t0 + 10 * 60_000;
+    expect([taps.take("o", later), taps.take("o", later), taps.take("o", later), taps.take("o", later)]).toEqual([
+      true,
+      true,
+      true,
+      false,
+    ]);
+    expect(taps.take("other", t0)).toBe(true);
+  });
+
+  it("limits nothing when the limit is zero", () => {
+    const open = new Window(0, 3_600_000);
+    const free = new Buckets(0, 1_000);
+    for (let i = 0; i < 50; i++) {
+      open.record("a", i);
+      expect(open.allows("a", i)).toBe(true);
+      expect(free.take("a", i)).toBe(true);
+    }
   });
 });
