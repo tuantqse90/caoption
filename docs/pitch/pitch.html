@@ -175,6 +175,11 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
 .notes li { font-size: 18.5px; color: var(--soft); padding: 15px 0; border-top: 1px solid var(--line-2); }
 .notes li:first-child { border-top: 0; padding-top: 0; }
 .notes li:last-child { padding-bottom: 0; }
+.odds { width: 100%; border-collapse: collapse; font-size: 18.5px; margin-top: 12px; font-variant-numeric: tabular-nums; }
+.odds th { font-weight: 400; color: var(--muted); font-size: 14px; text-align: right; padding: 0 0 6px 16px; }
+.odds td { text-align: right; padding: 8px 0 8px 16px; border-top: 1px solid var(--line-2); }
+.odds td:first-child, .odds th:first-child { text-align: left; color: var(--soft); padding-left: 0; }
+.odds-note { font-size: 15px; color: var(--muted); margin-top: 10px; }
 
 /* ------------------------------------------------------------ 8 tools and status */
 .tools { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 34px; }
@@ -308,9 +313,9 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
   <div class="strip" style="grid-template-columns: repeat(5, 1fr)">
     <div><b>3</b>validators</div>
     <div><b>4</b>tokens, one policy</div>
-    <div><b>13</b>parameters</div>
-    <div><b>15</b>transactions specified</div>
-    <div><b>11</b>invariants</div>
+    <div><b>15</b>parameters</div>
+    <div><b>17</b>transactions specified</div>
+    <div><b>13</b>invariants</div>
   </div>
   <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>4 / 8</span></div>
 </section>
@@ -363,51 +368,50 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
       <tr><td>Oracle key</td><td>Sign prices</td><td>Move funds</td></tr>
       <tr><td>Operator wallet</td><td>Pay network fees</td><td>Touch user or vault funds</td></tr>
       <tr><td>Settings key</td><td>Change parameters, pause new trades</td><td>Take funds, or trap them</td></tr>
+      <tr><td>Treasury key</td><td>Collect the protocol's 0.5%</td><td>Touch the providers' money</td></tr>
     </table>
     <div>
       <div class="tnums">
-        <div><b>151</b>Aiken tests</div>
-        <div><b>108</b>off chain</div>
-        <div><b>123</b>web app</div>
-        <div><b>2</b>devnet runs</div>
+        <div><b>266</b>Aiken tests</div>
+        <div><b>135</b>off chain</div>
+        <div><b>145</b>web app</div>
+        <div><b>3</b>devnet runs</div>
       </div>
-      <p class="atk-h">22 attacks, each refused by a test named after it:</p>
+      <p class="atk-h">33 attacks, each refused by a test named after it:</p>
       <div class="atks">
-        <span class="atk">forged price</span><span class="atk">stale quote</span><span class="atk">double payout</span><span class="atk">unfunded position</span><span class="atk">oversized trade</span><span class="atk">side mint</span><span class="atk">stolen trading key</span><span class="atk">pause trap</span>
+        <span class="atk">forged price</span><span class="atk">stale quote</span><span class="atk">double payout</span><span class="atk">unfunded position</span><span class="atk">oversized trade</span><span class="atk">side mint</span><span class="atk">stolen trading key</span><span class="atk">pause trap</span><span class="atk">held-up result</span><span class="atk">fee grab</span>
       </div>
     </div>
   </div>
-  <div class="finding"><b class="amber">One finding open, medium.</b> A lost trade can be refunded if its settlement is kept off chain for ten minutes. It is in the README, with the fix. Reviewed line by line, not audited.</div>
+  <div class="finding" style="border-color: var(--green-deep); background: rgba(46,189,133,0.06)"><b class="green">The review's finding is closed.</b> A trade with a signed price now closes in a transaction that needs no vault, so nobody can hold a result up until it is refunded. A second review, of the fix, found two low-severity gaps in the payout rule; both are closed too. Reviewed line by line, not audited.</div>
   <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>6 / 8</span></div>
 </section>
 
 <!-- ================================================================ 7 -->
 <section class="page">
   <div class="kicker">Profitability</div>
-  <h2>The vault keeps $8 to $10 of every $100 staked</h2>
+  <h2>A win pays 90 to 95%. The protocol takes 0.5%.</h2>
   <div class="money">
-    <div class="card"><div class="big green">$8–10</div><p>per $100 staked, at even odds. A win pays 80 to 84%, a loss costs 100%.</p></div>
-    <div class="card"><div class="big">7–12¢</div><p>of network fees per trade: 0.60 to 0.98 ADA, measured on preprod.</p></div>
-    <div class="card"><div class="big">3–6%</div><p>of the margin on a $25 trade goes to those fees.</p></div>
+    <div class="card"><div class="big green">90–95%</div><p>of the stake is what a win pays: 90% on a quiet market, up to 95% as its hour's volume grows.</p></div>
+    <div class="card"><div class="big">0.5%</div><p>of every stake is the protocol's. The vault pays it on chain; the contract caps it at 2%.</p></div>
+    <div class="card"><div class="big">$2–4.50</div><p>per $100 staked is left for liquidity providers, at even odds. They carry the risk.</p></div>
   </div>
   <div class="row2">
     <div class="card">
-      <h3>The risk is variance</h3>
-      <p class="muted" style="font-size:15px">Chance the vault is behind, by number of trades</p>
-      <div class="bars">
-        <div>38%<i style="height:104px"></i></div>
-        <div>18%<i style="height:50px"></i></div>
-        <div>4.7%<i style="height:13px"></i></div>
-        <div>0.09%<i style="height:2px"></i></div>
-      </div>
-      <div class="barx"><span>10</span><span>100</span><span>300</span><span>1,000</span></div>
+      <h3>Why the rate follows volume</h3>
+      <table class="odds">
+        <tr><th>Providers behind after</th><th>100 trades</th><th>1,000</th><th>3,000</th><th>10,000</th></tr>
+        <tr><td>A win pays 90%</td><td>31%</td><td>6.9%</td><td>0.5%</td><td>&lt;0.1%</td></tr>
+        <tr><td>A win pays 95%</td><td>38%</td><td>25%</td><td>13%</td><td>2.0%</td></tr>
+      </table>
+      <p class="odds-note">Equal stakes, even odds, fee included.</p>
     </div>
     <div class="card">
       <ul class="notes">
-        <li><b>No protocol fee.</b> The result goes to liquidity providers.</li>
+        <li><b>The fee</b> covers a trade's network fees (7–12¢) from a $15–25 stake.</li>
         <li><b>It needs</b> traders right about half the time, and settlements on time.</li>
         <li><b>The law.</b> Binary options are restricted for retail in the EU and UK.</li>
-        <li><b>Preprod so far:</b> 20 trades, $1,309 staked, vault +$40.76. Test funds.</li>
+        <li><b>Preprod, at 80–84%:</b> 20 trades, $1,309 staked, vault +$40.76.</li>
       </ul>
     </div>
   </div>
@@ -426,7 +430,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
     </div>
     <div class="card" style="border-color: var(--green-deep)">
       <h3>contracts-library</h3>
-      <p>13 parameters and the pause are a Settings instance, read on chain as a reference input.</p>
+      <p>15 parameters and the pause are a Settings instance, read on chain as a reference input.</p>
       <p class="cmds"><code>just deploy</code><code>just pause</code><code>just unpause</code></p>
     </div>
     <div class="card">
@@ -435,7 +439,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
         <li>Deployed and hosted on preprod</li>
         <li><span class="mono">just test</span> passes, devnet included</li>
         <li>29 preprod transactions linked</li>
-        <li class="no">One security finding open</li>
+        <li>The review's finding is closed</li>
         <li class="no">Not audited</li>
       </ul>
     </div>
@@ -447,7 +451,6 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
   </div>
   <div class="next">
     <span class="label">Next</span>
-    <span class="step">Close the finding</span><span class="arr">→</span>
     <span class="step">A real stablecoin</span><span class="arr">→</span>
     <span class="step">An oracle of several signers</span><span class="arr">→</span>
     <span class="step">An audit</span>
