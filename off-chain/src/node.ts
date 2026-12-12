@@ -403,10 +403,17 @@ export function defaultParams(oracle: string, name: NetworkName): Params {
     maxStake: 1_000_000_000n,
     maxExposureBps: 2_500,
     minLeadMs: 20_000,
-    maxDurationMs: 3_600_000,
+    // The longest option. On a public network it is shorter than the notice
+    // a withdrawal gives, so every position that was open when a liquidity
+    // provider asked to leave has ended before they are paid.
+    maxDurationMs: name === "devnet" ? 3_600_000 : 1_200_000,
     maxQuoteAgeMs: 150_000,
     // A stale position waits ten minutes for the oracle on a public network;
     // on a devnet one minute is enough to try the refund path.
     refundDelayMs: name === "devnet" ? 60_000 : 600_000,
+    // Leaving the vault takes half an hour's notice; on a devnet, long enough
+    // to try paying early.
+    withdrawDelayMs: name === "devnet" ? 20_000 : 1_800_000,
+    autoPayMaxBps: 100,
   };
 }

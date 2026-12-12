@@ -17,12 +17,16 @@ import {
 
 import { type NetworkName, type NodeProvider, topupOnDevnet } from "../node.js";
 import { Buckets, type Limits, NO_LIMITS, Window } from "./limits.js";
+import { addSample, dayOf, performanceOf, readSamples, type Sample, SAMPLE_EVERY_MS } from "./performance.js";
 import { fromChainPrice, type KeyPair, toChainPrice } from "../oracle/sign.js";
 import type { Oracle } from "../oracle/source.js";
 import type { Params } from "../protocol/codec.js";
 import {
-  amountForShares,
+  claimAmount,
+  entryNav,
   exposureOk,
+  MIN_SHARES,
+  quiet,
   reserveFor,
   type Result,
   sharePrice,
@@ -33,6 +37,7 @@ import {
   type AccountView,
   outRefId,
   type PositionView,
+  type RequestView,
   type Tick,
 } from "../protocol/tick.js";
 import { Chain } from "./chain.js";
@@ -122,7 +127,12 @@ export type ServiceOptions = {
   /** Rationing of what the operator pays for. Left out: no limits. */
   limits?: Limits;
   explorer: string | null;
-  /** Where closed positions are kept between runs. */
+  /**
+   * When the instance was launched (POSIX ms). The first shares are minted one
+   * for one, so the share price there is 1: the start of the vault's record.
+   */
+  launchedAt?: number;
+  /** Where closed positions and the share price's record are kept between runs. */
   statePath: string;
   log?: (line: string) => void;
 };
@@ -145,7 +155,12 @@ type Action =
   | { action: "account.withdraw"; amount: bigint | "all" }
   /** `fromAccount` of `amount` comes out of the trading account, the rest from the wallet. */
   | { action: "vault.deposit"; amount: bigint; fromAccount: bigint }
+  /** Lock shares in a withdrawal request, paid after the delay. */
   | { action: "vault.withdraw"; shares: bigint }
+  /** Take a request back; `request` is its id. */
+  | { action: "vault.cancel"; request: string }
+  /** Take a due request's payment now, at the exit price, signed by its owner. */
+  | { action: "vault.claim"; request: string }
   | { action: "trade"; quote: Quote }
   | { action: "onetap"; quote: Quote };
 
@@ -161,12 +176,25 @@ type Draft = {
   vaultId: string | null;
   accountIds: string[];
   positionId: string | null;
+  /** For a withdrawal request: from when it can be paid. */
+  claimableAt?: number;
 };
 
 type Watch =
   | { kind: "open"; positionId: string }
   | { kind: "settle"; positionIds: string[] }
+  | { kind: "pay"; owners: string[] }
   | { kind: "other"; owner: string | null };
+
+/** A withdrawal request as the API reports it. */
+export type ApiRequest = {
+  id: string;
+  shares: string;
+  /** What it would be paid now: its part of the vault's free funds. */
+  value: string;
+  claimableAt: number;
+  state: "waiting" | "due";
+};
 
 export type Listener = {
   owner: string | null;
@@ -175,6 +203,13 @@ export type Listener = {
 };
 
 const MAX_BATCH = 6;
+/** Withdrawal requests paid in one transaction. */
+const MAX_PAYMENTS = 4;
+/** A request is paid in a transaction valid from this long after it is due. */
+const DUE_MARGIN_MS = 1_000;
+/** After this many failed payments the keeper leaves a request to its owner. */
+const MAX_PAY_FAILURES = 3;
+const REQUEST_ID = /^[0-9a-f]{64}#[0-9]{1,4}$/;
 /** A trade's validity ends this long before its quote would be too old. */
 const QUOTE_MARGIN_MS = 5_000;
 /** How long a wallet has to sign a transaction that is not a trade. */
@@ -259,6 +294,10 @@ export class Service {
   private batch = MAX_BATCH;
   private walletAddress = "";
   private readonly log: (line: string) => void;
+  /** The share price over time, oldest first. */
+  private sharePrices: Sample[] = [];
+  /** How often the keeper failed to pay a withdrawal request, by its id. */
+  private readonly payFailures = new Map<string, number>();
 
   private constructor(private readonly options: ServiceOptions) {
     this.chain = new Chain(
@@ -292,6 +331,7 @@ export class Service {
     await options.tick.loadReferenceScripts();
     await service.refreshParams(true);
     service.loadState();
+    service.anchorSharePrices();
     await service.scan();
     options.oracle.onPrice((feed, point) => {
       service.broadcast("price", { feed, price: point.price, t: point.t });
@@ -323,11 +363,30 @@ export class Service {
     try {
       const saved = JSON.parse(readFileSync(this.options.statePath, "utf-8")) as {
         closed?: ApiPosition[];
+        sharePrices?: unknown;
       };
       for (const position of saved.closed ?? []) this.positions.set(position.id, position);
+      this.sharePrices = readSamples(saved.sharePrices);
     } catch {
       // A broken state file only loses history.
     }
+  }
+
+  /** Start the share price's record at the launch, where the price was 1. */
+  private anchorSharePrices(): void {
+    const launchedAt = this.options.launchedAt;
+    if (launchedAt === undefined || !Number.isFinite(launchedAt)) return;
+    const first = this.sharePrices[0];
+    if (first === undefined || first[0] > launchedAt) this.sharePrices.unshift([launchedAt, 1]);
+  }
+
+  /** Note the share price now and then, for the vault's APY. */
+  private async sampleSharePrice(now: number): Promise<void> {
+    const last = this.sharePrices[this.sharePrices.length - 1];
+    if (last !== undefined && now - last[0] < SAMPLE_EVERY_MS) return;
+    const vault = await this.chain.vault();
+    const price = sharePrice(vault.liquid + vault.state.reserved, vault.state.shares);
+    if (addSample(this.sharePrices, now, price)) this.saveState();
   }
 
   private saveState(): void {
@@ -337,7 +396,7 @@ export class Service {
       .map((p) => this.publicPosition(p));
     try {
       mkdirSync(dirname(this.options.statePath), { recursive: true });
-      writeFileSync(this.options.statePath, JSON.stringify({ closed }));
+      writeFileSync(this.options.statePath, JSON.stringify({ closed, sharePrices: this.sharePrices }));
     } catch (error) {
       this.log(`Could not save history: ${describe(error)}`);
     }
@@ -394,8 +453,14 @@ export class Service {
             listener.send("balance", await this.balance(owner, address));
           }
         }
-        const vault = await this.vault();
-        this.broadcast("vault", vault);
+        // The owner's listeners get the vault with their share and their
+        // requests; everyone else the vault alone.
+        const shared = await this.vault();
+        for (const listener of this.listeners) {
+          const address =
+            owner !== null && listener.owner === owner ? (listener.address ?? this.addressOf.get(owner)) : undefined;
+          listener.send("vault", address ? await this.vault(address) : shared);
+        }
       } while (state.again);
     } catch (error) {
       this.log(`Could not report funds: ${describe(error)}`);
@@ -443,6 +508,8 @@ export class Service {
         maxDurationMs: p.maxDurationMs,
         maxQuoteAgeMs: p.maxQuoteAgeMs,
         refundDelayMs: p.refundDelayMs,
+        withdrawDelayMs: p.withdrawDelayMs,
+        autoPayMaxBps: p.autoPayMaxBps,
       },
       feeds: oracle.feeds.map((f) => ({
         id: f.id,
@@ -463,6 +530,9 @@ export class Service {
               : null,
       },
       blockTimeMs: this.options.blockTimeMs,
+      // From signing a withdrawal request to its payment being due, at most:
+      // the time the request has to land, then the notice.
+      withdrawWaitMs: this.options.ttlMs + 2_000 + p.withdrawDelayMs,
     };
   }
 
@@ -554,29 +624,73 @@ export class Service {
     };
   }
 
+  /**
+   * The vault, and with an address that wallet's share of it. Three prices:
+   * what the vault reports (`sharePrice`), what a deposit pays (`entryPrice`,
+   * open positions counted as won) and what a withdrawal is paid (`exitPrice`,
+   * open positions counted as lost).
+   */
   async vault(address?: string) {
     const { tick } = this.options;
     const vault = await this.chain.vault();
-    const nav = vault.liquid + vault.state.reserved;
+    const { liquid } = vault;
+    const { shares, reserved } = vault.state;
+    const nav = liquid + reserved;
+    const now = Date.now();
+    let bech32: string | null = null;
     let yourShares = 0n;
+    let requests: ApiRequest[] = [];
     if (address) {
-      const { address: bech32 } = normalizeAddress(address, tick.networkId);
+      const normal = normalizeAddress(address, tick.networkId);
+      bech32 = normal.address;
       const utxos = await this.chain.utxosAt(bech32, tick.scripts.market.shareUnit);
       yourShares = utxos.reduce((sum, u) => sum + (u.value[tick.scripts.market.shareUnit] ?? 0n), 0n);
+      requests = (await this.chain.requests())
+        .filter((r) => r.withdrawal.owner === normal.keyHash)
+        .sort((a, b) => a.withdrawal.claimableAt - b.withdrawal.claimableAt)
+        .map((r) => ({
+          id: outRefId(r.utxo),
+          shares: r.withdrawal.shares.toString(),
+          value: claimAmount(liquid, shares, r.withdrawal.shares).toString(),
+          claimableAt: r.withdrawal.claimableAt,
+          state: now >= r.withdrawal.claimableAt + DUE_MARGIN_MS ? "due" : "waiting",
+        }));
     }
+    const price = sharePrice(nav, shares);
     return {
-      liquid: vault.liquid.toString(),
-      reserved: vault.state.reserved.toString(),
+      /** Whose share `yourShares`, `yourValue` and `requests` are; null: nobody's. */
+      address: bech32,
+      liquid: liquid.toString(),
+      reserved: reserved.toString(),
       nav: nav.toString(),
-      shares: vault.state.shares.toString(),
-      sharePrice: sharePrice(nav, vault.state.shares),
+      shares: shares.toString(),
+      sharePrice: price,
+      entryPrice: sharePrice(entryNav(liquid, reserved, this.params.payoutMinBps), shares),
+      exitPrice: sharePrice(liquid, shares),
+      /** Whether a due request is paid without its owner right now. */
+      autoPay: quiet(liquid, reserved, this.params.autoPayMaxBps),
+      performance: performanceOf(this.sharePrices, now, price),
+      day: dayOf(this.positions.values(), now),
       openPositions: [...this.positions.values()].filter(
         (p) => p.state === "open" || p.state === "sending" || p.state === "settling",
       ).length,
-      exposureBps: nav === 0n ? 0 : Number((vault.state.reserved * 10_000n) / nav),
+      exposureBps: nav === 0n ? 0 : Number((reserved * 10_000n) / nav),
       yourShares: yourShares.toString(),
-      yourValue: amountForShares(nav, vault.state.shares, yourShares).toString(),
+      yourValue: claimAmount(liquid, shares, yourShares).toString(),
+      requests,
     };
+  }
+
+  /** A withdrawal request of `owner`'s, by its id. */
+  private async requestOf(owner: string, id: string): Promise<RequestView> {
+    const found = (await this.chain.requests()).find((r) => outRefId(r.utxo) === id);
+    if (found === undefined) {
+      throw new ApiError(404, "NO_REQUEST", "This withdrawal is not waiting any more: it was paid or cancelled.");
+    }
+    if (found.withdrawal.owner !== owner) {
+      throw new ApiError(403, "NOT_YOURS", "This withdrawal belongs to another wallet");
+    }
+    return found;
   }
 
   // ----------------------------------------------------------------- quotes
@@ -661,6 +775,7 @@ export class Service {
     let vaultId: string | null = null;
     let accountIds: string[] = [];
     let txUntil = until;
+    let claimableAt: number | undefined;
 
     if (spec.action === "onetap") {
       const groups = await this.accountGroups(draft.owner);
@@ -709,13 +824,46 @@ export class Service {
           ...common,
           amount: spec.amount,
           vault,
+          settings: await this.chain.settings(),
           ...(utxos.length > 0 ? { account: { utxos, amount: spec.fromAccount } } : {}),
         });
         vaultId = outRefId(vault.utxo);
         accountIds = utxos.map((u) => outRefId(u.utxo));
       } else if (spec.action === "vault.withdraw") {
+        // Not paid now: the shares are locked in a request, and its wait
+        // starts when this transaction can last land.
         const vault = await this.chain.vault();
-        built = await tick.vaultWithdraw({ ...common, shares: spec.shares, vault });
+        const requested = await tick.vaultRequest({
+          ...common,
+          owner: draft.owner,
+          to: wallet.address,
+          shares: spec.shares,
+          vault,
+          settings: await this.chain.settings(),
+        });
+        built = requested.built;
+        claimableAt = requested.withdrawal.claimableAt;
+        vaultId = outRefId(vault.utxo);
+      } else if (spec.action === "vault.cancel") {
+        const vault = await this.chain.vault();
+        const request = await this.requestOf(draft.owner, spec.request);
+        built = await tick.vaultCancel({ ...common, requests: [request], vault });
+        vaultId = outRefId(vault.utxo);
+      } else if (spec.action === "vault.claim") {
+        const vault = await this.chain.vault();
+        const request = await this.requestOf(draft.owner, spec.request);
+        const from = request.withdrawal.claimableAt + DUE_MARGIN_MS;
+        if ((await chainTime(this.options.provider)) < from) {
+          throw new ApiError(409, "NOT_DUE", "This withdrawal is not due yet");
+        }
+        const claimed = await tick.vaultClaim({
+          ...common,
+          requests: [request],
+          from,
+          vault,
+          settings: await this.chain.settings(),
+        });
+        built = claimed.built;
         vaultId = outRefId(vault.utxo);
       } else {
         const vault = await this.chain.vault();
@@ -733,7 +881,7 @@ export class Service {
         txUntil = spec.quote.until;
       }
     }
-    return { ...(draft as Draft), built, until: txUntil, vaultId, accountIds };
+    return { ...(draft as Draft), built, until: txUntil, vaultId, accountIds, claimableAt };
   }
 
   private async wrap<T>(run: () => Promise<T>): Promise<T> {
@@ -822,9 +970,21 @@ export class Service {
             spec = { action: "vault.deposit", amount: total, fromAccount };
             break;
           }
-          case "vault.withdraw":
-            spec = { action: "vault.withdraw", shares: amount(params.shares, "shares") };
+          case "vault.withdraw": {
+            const shares = amount(params.shares, "shares");
+            if (shares < MIN_SHARES) {
+              throw new ApiError(400, "BAD_AMOUNT", "A withdrawal is at least 1 share");
+            }
+            spec = { action: "vault.withdraw", shares };
             break;
+          }
+          case "vault.cancel":
+          case "vault.claim": {
+            const request = String(params.request ?? "");
+            if (!REQUEST_ID.test(request)) throw new ApiError(400, "BAD_REQUEST", "request is a withdrawal's id");
+            spec = { action: body.action, request };
+            break;
+          }
           case "trade": {
             const quote = await this.quote(params as never);
             spec = { action: "trade", quote };
@@ -845,6 +1005,7 @@ export class Service {
         this.drafts.set(draft.id, draft);
         this.addressOf.set(keyHash, address);
         const summary: Record<string, unknown> = { action: spec.action, fee: draft.built.fee.toString() };
+        if (draft.claimableAt !== undefined) summary.claimableAt = draft.claimableAt;
         if (spec.action !== "trade") return { ...this.draftInfo(draft), summary };
         // The position as it will open, at the price held for this draft. It
         // is tracked once the wallet has signed.
@@ -965,6 +1126,7 @@ export class Service {
         draft.until = rebuilt.until;
         draft.vaultId = rebuilt.vaultId;
         draft.accountIds = rebuilt.accountIds;
+        draft.claimableAt = rebuilt.claimableAt;
       } catch (error) {
         this.dropDraft(draft);
         throw error instanceof ApiError ? error : new ApiError(409, "BUILD_FAILED", describe(error));
@@ -1118,6 +1280,8 @@ export class Service {
             owners.add(position.owner);
           }
           this.saveState();
+        } else if (watch.kind === "pay") {
+          for (const owner of watch.owners) owners.add(owner);
         } else {
           owners.add(watch.owner);
         }
@@ -1150,6 +1314,9 @@ export class Service {
               this.changed(position);
             }
           }
+        } else if (watch.kind === "pay") {
+          // The payment did not land: the requests are still there, and due.
+          for (const owner of watch.owners) owners.add(owner);
         } else {
           owners.add(watch.owner);
         }
@@ -1160,13 +1327,85 @@ export class Service {
       }
 
       if (now - this.lastScan > this.options.scanMs) await this.scan();
+      await this.sampleSharePrice(now).catch(() => {});
       await this.refreshParams().catch(() => {});
       await this.closeDue(now).catch((error) => {
         this.log(`Settlement failed: ${describe(error)}`);
         this.batch = 1;
       });
+      await this.payDue(now).catch((error) => {
+        this.log(`Paying withdrawals failed: ${describe(error)}`);
+      });
       for (const owner of owners) void this.fundsChanged(owner);
     });
+  }
+
+  /**
+   * Pay the withdrawal requests that are due, oldest first, a few per
+   * transaction. Only while little of the vault is at stake: above that the
+   * validator wants each owner's signature, so that nobody is paid out at a
+   * price somebody else pushed down. The operator pays the fee.
+   */
+  private async payDue(now: number): Promise<void> {
+    const waiting = (await this.chain.requests())
+      .filter((r) => r.withdrawal.claimableAt + DUE_MARGIN_MS <= now)
+      .filter((r) => (this.payFailures.get(outRefId(r.utxo)) ?? 0) < MAX_PAY_FAILURES)
+      .sort((a, b) => a.withdrawal.claimableAt - b.withdrawal.claimableAt);
+    if (waiting.length === 0) return;
+    const vault = await this.chain.vault();
+    const { shares, reserved } = vault.state;
+    if (!quiet(vault.liquid, reserved, this.params.autoPayMaxBps)) return;
+    // The chain's clock decides, not ours: the transaction is valid from the
+    // moment the last of its requests is due.
+    const tip = await chainTime(this.options.provider);
+    const picked: RequestView[] = [];
+    let left = shares;
+    for (const request of waiting) {
+      if (picked.length >= MAX_PAYMENTS) break;
+      if (request.withdrawal.claimableAt + DUE_MARGIN_MS > tip) continue;
+      const after = left - request.withdrawal.shares;
+      // A payment leaves at least one share, or none with nothing at stake.
+      const allowed = after >= MIN_SHARES || (after === 0n && reserved === 0n);
+      if (!allowed || claimAmount(vault.liquid, shares, request.withdrawal.shares) <= 0n) continue;
+      picked.push(request);
+      left = after;
+    }
+    if (picked.length === 0) return;
+
+    const until = now + this.options.ttlMs;
+    const ids = picked.map((r) => outRefId(r.utxo));
+    try {
+      const { built, paid } = await this.tick.vaultClaim({
+        payer: this.walletAddress,
+        after: this.chain.after(),
+        until,
+        requests: picked,
+        from: Math.max(...picked.map((r) => r.withdrawal.claimableAt)) + DUE_MARGIN_MS,
+        vault,
+        settings: await this.chain.settings(),
+      });
+      await built.sign({ signers: [this.options.wallet] });
+      await this.chain.submit(built, until);
+      const owners = [...new Set(picked.map((r) => r.withdrawal.owner))];
+      this.watching.set(built.txHash, { kind: "pay", owners });
+      this.log(`Paying ${picked.length} withdrawal(s) in ${built.txHash}`);
+      for (const request of picked) {
+        const amount = paid.find((p) => p.id === outRefId(request.utxo))?.amount ?? 0n;
+        const data = {
+          id: outRefId(request.utxo),
+          shares: request.withdrawal.shares.toString(),
+          amount: amount.toString(),
+          txHash: built.txHash,
+        };
+        for (const listener of this.listeners) {
+          if (listener.owner === request.withdrawal.owner) listener.send("withdrawal", data);
+        }
+      }
+      for (const owner of owners) void this.fundsChanged(owner);
+    } catch (error) {
+      for (const id of ids) this.payFailures.set(id, (this.payFailures.get(id) ?? 0) + 1);
+      throw error;
+    }
   }
 
   /** Find positions on chain the service does not know, and ones that are gone. */

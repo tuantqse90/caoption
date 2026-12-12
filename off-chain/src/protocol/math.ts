@@ -12,10 +12,36 @@ export function sharesForDeposit(nav: bigint, shares: bigint, amount: bigint): b
   return (amount * shares) / nav;
 }
 
-/** The stablecoin paid out for `burnt` shares. */
+/** What `burnt` shares are worth in a vault worth `nav`, rounded down. */
 export function amountForShares(nav: bigint, shares: bigint, burnt: bigint): bigint {
   if (shares === 0n) return 0n;
   return (burnt * nav) / shares;
+}
+
+/**
+ * The vault's worth with every open position counted as won: what is free,
+ * what is set aside, and the stakes that would come with it (at most the
+ * reserves over the lowest payout, rounded up). A deposit buys shares at this.
+ */
+export function entryNav(liquid: bigint, reserved: bigint, payoutMinBps: number): bigint {
+  const bps = BigInt(payoutMinBps);
+  return liquid + reserved + (reserved * 10_000n + bps - 1n) / bps;
+}
+
+/**
+ * What `burnt` shares redeem: their part of what is free, with every open
+ * position counted as lost. A withdrawal is paid this.
+ */
+export function claimAmount(liquid: bigint, shares: bigint, burnt: bigint): bigint {
+  return amountForShares(liquid, shares, burnt);
+}
+
+/**
+ * Is at most `maxBps` of the vault set aside for open positions? Then a due
+ * withdrawal request may be paid without its owner's signature.
+ */
+export function quiet(liquid: bigint, reserved: bigint, maxBps: number): boolean {
+  return reserved * 10_000n <= BigInt(maxBps) * (liquid + reserved);
 }
 
 /** The vault's reserve for a stake at a payout in basis points. */

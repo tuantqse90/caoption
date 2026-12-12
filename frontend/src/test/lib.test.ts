@@ -15,6 +15,7 @@ import {
   verifyTxHash,
 } from "../lib/keys";
 import { ada, exactAmount, formatPrice, formatUnits, mulBps, parseAmount, toBig, tusd, usd, usdShort } from "../lib/money";
+import { edgeRange, payoutRange, sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
 
 describe("expiry grid", () => {
   // Times in seconds since the epoch, as multiples of the round length.
@@ -199,5 +200,40 @@ describe("keys and addresses", () => {
     expect(() => fromHex("abc")).toThrow();
     expect(() => fromHex("zz")).toThrow();
     expect(shorten("c7d2aaaaaaaaaaaaaaaa51be")).toBe("c7d2…51be");
+  });
+});
+
+describe("the vault screen's arithmetic", () => {
+  it("writes a yearly figure with its sign, coarser as it grows", () => {
+    expect(signedPct(0.238)).toBe("+23.8%");
+    expect(signedPct(-0.0421)).toBe("-4.2%");
+    expect(signedPct(0.0004)).toBe("+0.04%");
+    expect(signedPct(0)).toBe("+0.00%");
+    expect(signedPct(2.5)).toBe("+250%");
+    expect(signedPct(12.5)).toBe("+1,250%");
+  });
+
+  it("locks every share for a withdrawal within a cent of the whole", () => {
+    const vault = { liquid: tusd(1_100), shares: tusd(1_000) };
+    const yours = { shares: tusd(100), value: tusd(110) };
+    expect(sharesToWithdraw(tusd(110), vault, yours)).toEqual({ shares: tusd(100), whole: true });
+    expect(sharesToWithdraw(tusd(110) - 9_999n, vault, yours)).toEqual({ shares: tusd(100), whole: true });
+    // $55 at an exit price of $1.10 is 50 shares.
+    expect(sharesToWithdraw(tusd(55), vault, yours)).toEqual({ shares: tusd(50), whole: false });
+    expect(sharesToWithdraw(tusd(55), { liquid: 0n, shares: tusd(1_000) }, yours).shares).toBe(0n);
+  });
+
+  it("buys shares at the entry price, one for one in an empty vault", () => {
+    expect(sharesForDeposit(tusd(127), 1.27, tusd(1_000))).toBe(tusd(100));
+    expect(sharesForDeposit(tusd(500), 1, 0n)).toBe(tusd(500));
+    expect(sharesForDeposit(tusd(500), 0, tusd(1_000))).toBe(0n);
+  });
+
+  it("says what a win pays and what the vault keeps on average", () => {
+    const feeds = [{ payoutBps: 8400 }, { payoutBps: 8200 }, { payoutBps: 8000 }];
+    expect(payoutRange(feeds)).toBe("80 to 84%");
+    expect(edgeRange(feeds)).toBe("$8 to $10");
+    expect(payoutRange([{ payoutBps: 8500 }])).toBe("85%");
+    expect(edgeRange([{ payoutBps: 8500 }])).toBe("$7.5");
   });
 });

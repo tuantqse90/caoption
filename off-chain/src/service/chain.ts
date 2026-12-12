@@ -6,6 +6,7 @@ import {
   type AccountView,
   outRefId,
   type PositionView,
+  type RequestView,
   type Tick,
   type VaultView,
 } from "../protocol/tick.js";
@@ -120,10 +121,15 @@ export class Chain {
   }
 
   async vault(): Promise<VaultView> {
-    const utxos = await this.utxosAt(this.tick.scripts.market.address, this.tick.scripts.market.vaultUnit);
-    const found = utxos[0];
-    if (found === undefined) throw new Error("The vault UTxO was not found");
-    return this.tick.vaultView(found);
+    // The vault always exists; an indexer between two blocks can miss it for
+    // a moment. Ask again before failing a request over it.
+    for (let attempt = 1; ; attempt++) {
+      const utxos = await this.utxosAt(this.tick.scripts.market.address, this.tick.scripts.market.vaultUnit);
+      const found = utxos[0];
+      if (found !== undefined) return this.tick.vaultView(found);
+      if (attempt >= 4) throw new Error("The vault UTxO was not found");
+      await new Promise((done) => setTimeout(done, 400));
+    }
   }
 
   async positions(): Promise<PositionView[]> {
@@ -132,6 +138,15 @@ export class Chain {
       this.tick.scripts.market.positionUnit,
     );
     return utxos.map((u) => this.tick.positionView(u)).filter((p): p is PositionView => p !== null);
+  }
+
+  /** The withdrawal requests waiting at the market. */
+  async requests(): Promise<RequestView[]> {
+    const utxos = await this.utxosAt(
+      this.tick.scripts.market.address,
+      this.tick.scripts.market.requestUnit,
+    );
+    return utxos.map((u) => this.tick.requestView(u)).filter((r): r is RequestView => r !== null);
   }
 
   async account(owner: string): Promise<AccountView[]> {

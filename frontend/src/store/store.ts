@@ -15,6 +15,7 @@ import {
   type Side,
   type SubmitResponse,
   type Vault,
+  type WithdrawalPaid,
 } from "../api/types";
 import {
   CHART_DEFAULTS,
@@ -330,6 +331,7 @@ export class Store {
       position: (position) => this.onPosition(position),
       balance: (balance) => this.onBalance(balance),
       vault: (vault) => this.onVault(vault),
+      withdrawal: (paid) => this.onWithdrawal(paid),
       status: (online) => {
         if (online !== this.state.online) this.set({ online });
       },
@@ -644,7 +646,44 @@ export class Store {
   }
 
   private onVault(vault: Vault): void {
+    const mine = this.state.vault;
+    // The vault as everyone gets it carries nobody's share: keep ours, valued
+    // at the new exit price, until the next read brings it again.
+    if (vault.address === null && this.state.wallet && mine && mine.address !== null) {
+      const total = toBig(vault.shares);
+      const worth = (shares: string) => (total === 0n ? 0n : (toBig(shares) * toBig(vault.liquid)) / total).toString();
+      this.set({
+        vault: {
+          ...vault,
+          address: mine.address,
+          yourShares: mine.yourShares,
+          yourValue: worth(mine.yourShares),
+          requests: mine.requests.map((r) => ({ ...r, value: worth(r.shares) })),
+        },
+      });
+      return;
+    }
     this.set({ vault });
+  }
+
+  /** The keeper paid one of this wallet's withdrawals. */
+  private onWithdrawal(paid: WithdrawalPaid): void {
+    if (this.state.activity.some((a) => a.id === `paid-${paid.id}`)) return;
+    this.notify("info", `${usd(paid.amount)} in your wallet`, "Your vault withdrawal was paid");
+    this.set({
+      activity: [
+        {
+          id: `paid-${paid.id}`,
+          label: "Vault withdrawal paid",
+          detail: "Vault to wallet",
+          amount: usd(paid.amount),
+          txHash: paid.txHash,
+          at: this.now(),
+        },
+        ...this.state.activity,
+      ].slice(0, 30),
+    });
+    this.refreshSoon();
   }
 
   private onPosition(position: Position): void {
@@ -949,9 +988,30 @@ export class Store {
     );
   }
 
+  /**
+   * Ask to take shares out of the vault. Nothing is paid now: the shares are
+   * locked in a request, and paid after the vault's notice period. `value` is
+   * what they are worth at the exit price today.
+   */
   async vaultWithdraw(shares: bigint, value: bigint): Promise<SubmitResponse> {
     return this.send(
       { action: "vault.withdraw", params: { shares: shares.toString() } },
+      { label: "Withdrawal requested", detail: "Shares wait in the vault", amount: usd(value) },
+    );
+  }
+
+  /** Take a withdrawal request back: the shares return to the wallet. */
+  async vaultCancel(request: string, value: bigint): Promise<SubmitResponse> {
+    return this.send(
+      { action: "vault.cancel", params: { request } },
+      { label: "Withdrawal cancelled", detail: "Shares back in your wallet", amount: usd(value) },
+    );
+  }
+
+  /** Take a due withdrawal now, at the exit price, instead of waiting for the keeper. */
+  async vaultClaim(request: string, value: bigint): Promise<SubmitResponse> {
+    return this.send(
+      { action: "vault.claim", params: { request } },
       { label: "Vault withdrawal", detail: "Vault to wallet", amount: usd(value) },
     );
   }

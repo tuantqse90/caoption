@@ -350,12 +350,126 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 90):
     await submit(win.built);
     expect(await walletTusd()).toBe(held + stake + reserve);
 
-    // The liquidity provider leaves with the vault's result: 5,002 - 8.
+    // The liquidity provider asks to leave. The shares wait in a request, and
+    // nothing is paid before the notice is over.
     vault = await tick.fetchVault();
     expect(vault.liquid).toBe(4_994n * TUSD);
     const lpBefore = await walletTusd();
-    await submit(await tick.vaultWithdraw({ payer: wallet, shares: 5_000n * TUSD }));
+    const asked = await tick.vaultRequest({
+      payer: wallet,
+      owner,
+      to: address,
+      shares: 2_000n * TUSD,
+      until: Date.now() + 20_000,
+    });
+    await submit(asked.built);
+    let requests = await poll(
+      () => tick.fetchRequests(),
+      (found) => found.length === 1,
+    );
+    expect(requests[0]!.withdrawal).toEqual(asked.withdrawal);
+    expect(asked.withdrawal.claimableAt).toBeGreaterThanOrEqual(Date.now() + params.withdrawDelayMs - 5_000);
+    expect(await walletTusd()).toBe(lpBefore);
+    expect((await tick.fetchVault()).state).toEqual({ shares: 5_000n * TUSD, reserved: 0n });
+    // Too early: the validator refuses the payment.
+    await expect(
+      tick.vaultClaim({ payer: wallet, requests, from: await chainTime(provider) }),
+    ).rejects.toThrow();
+
+    // They change their mind and take the shares back.
+    await submit(await tick.vaultCancel({ payer: wallet, requests }));
+    await poll(
+      () => tick.fetchRequests(),
+      (found) => found.length === 0,
+    );
+
+    // A request of another owner (a key of its own), due while a large trade
+    // is open: more than 1% of the vault is at stake, so the exit price is
+    // well below the share price.
+    const provider2 = generateKeyPair();
+    const theirs = await tick.vaultRequest({
+      payer: wallet,
+      owner: provider2.keyHash,
+      to: address,
+      shares: 1_000n * TUSD,
+      until: Date.now() + 20_000,
+    });
+    await submit(theirs.built);
+    requests = await poll(
+      () => tick.fetchRequests(),
+      (found) => found.length === 1,
+    );
+    const busy = Date.now();
+    const large = await tick.open({
+      payer: wallet,
+      source: { kind: "wallet", address, owner },
+      feed: "BTC/USD",
+      side: "higher",
+      strike: PRICE,
+      openedAt: busy,
+      expiry: busy + 75_000,
+      stake: 100n * TUSD,
+      reserve: 80n * TUSD,
+      oracleKeyHash: oracle.keyHash,
+      until: busy + 10_000,
+    });
+    await signWith(large.built, keySigner(oracle.secretKey));
+    await large.built.submit();
+    await waitForTx(provider, large.built.txHash, address);
+    await waitUntil(provider, theirs.withdrawal.claimableAt + 2_000);
+    const due = theirs.withdrawal.claimableAt + 1_000;
+    // Nobody else can pay them out at that price: without the owner among
+    // the signers the validator refuses.
+    await expect(
+      tick.vaultClaim({ payer: wallet, requests, from: due, signedBy: [] }),
+    ).rejects.toThrow();
+    // The owner can take it: their part of what is free, 1,000 of 5,000
+    // shares of 4,994 - 80.
+    const heldNow = await walletTusd();
+    const taken = await tick.vaultClaim({ payer: wallet, requests, from: due });
+    expect(taken.paid.map((p) => p.amount)).toEqual([(4_914n * TUSD) / 5n]);
+    await signWith(taken.built, keySigner(provider2.secretKey));
+    await taken.built.submit();
+    await waitForTx(provider, taken.built.txHash, address);
+    expect(await walletTusd()).toBe(heldNow + (4_914n * TUSD) / 5n);
+    expect((await tick.fetchVault()).state).toEqual({ shares: 4_000n * TUSD, reserved: 80n * TUSD });
+    // The trade loses: what the leaver left behind stays with the others.
+    await waitUntil(provider, busy + 75_000);
+    const lost = await tick.settle({
+      payer: wallet,
+      positions: await tick.fetchPositions(),
+      prices: [signPrice(oracle.secretKey, "BTC/USD", busy + 75_000, PRICE - 1n)],
+    });
+    expect(lost.results.map((r) => r.result)).toEqual(["lost"]);
+    await submit(lost.built);
+
+    // The first provider asks again, for everything that is left.
+    const leaving = await tick.vaultRequest({
+      payer: wallet,
+      owner,
+      to: address,
+      shares: 4_000n * TUSD,
+      until: Date.now() + 20_000,
+    });
+    await submit(leaving.built);
+    requests = await poll(
+      () => tick.fetchRequests(),
+      (found) => found.length === 1,
+    );
+
+    // When the notice is over they leave with all of it. The wallet played
+    // every part, so in the end it holds the vault's result: 5,002 - 8.
+    await waitUntil(provider, leaving.withdrawal.claimableAt + 2_000);
+    const paid = await tick.vaultClaim({
+      payer: wallet,
+      requests,
+      from: leaving.withdrawal.claimableAt + 1_000,
+    });
+    const rest = 4_994n * TUSD - (4_914n * TUSD) / 5n + 100n * TUSD;
+    expect(paid.paid.map((p) => p.amount)).toEqual([rest]);
+    await submit(paid.built);
     expect(await walletTusd()).toBe(lpBefore + 4_994n * TUSD);
+    expect(await tick.fetchRequests()).toEqual([]);
     expect((await tick.fetchVault()).state).toEqual({ shares: 0n, reserved: 0n });
   }, 900_000);
 });

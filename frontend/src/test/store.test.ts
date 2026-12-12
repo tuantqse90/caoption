@@ -342,6 +342,103 @@ describe("store: wallet-signed transactions", () => {
     expect(BigInt(a.store.getState().vault!.yourShares)).toBeGreaterThan(0n);
   });
 
+  it("asks to withdraw from the vault, waits, and says when it was paid", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    await a.store.vaultDeposit(tusd(200));
+    a.advance(4000);
+    await a.store.refresh();
+    const mine = a.store.getState().vault!;
+    expect(mine.yourValue).toBe(tusd(200).toString());
+
+    const asked = await a.store.vaultWithdraw(BigInt(mine.yourShares), BigInt(mine.yourValue));
+    expect(a.store.getState().activity[0]).toMatchObject({
+      label: "Withdrawal requested",
+      amount: "$200.00",
+      txHash: asked.txHash,
+    });
+    a.advance(4000);
+    await a.store.refresh();
+    // Nothing is paid yet: the shares wait, and the screen says until when.
+    const waiting = a.store.getState();
+    expect(waiting.balance?.wallet?.tusd).toBe(tusd(800).toString());
+    expect(waiting.vault?.yourShares).toBe("0");
+    expect(waiting.vault?.requests).toMatchObject([{ shares: mine.yourShares, value: tusd(200).toString(), state: "waiting" }]);
+    expect(waiting.vault!.requests[0]!.claimableAt).toBe(T + 8000 + waiting.config!.params.withdrawDelayMs);
+
+    // The notice passes: the keeper pays, and the app says so without being asked.
+    a.advance(waiting.config!.params.withdrawDelayMs);
+    await a.settle();
+    expect(a.store.getState().notices.map((n) => [n.title, n.text])).toEqual([
+      ["$200.00 in your wallet", "Your vault withdrawal was paid"],
+    ]);
+    expect(a.store.getState().activity[0]).toMatchObject({ label: "Vault withdrawal paid", amount: "$200.00" });
+    await a.store.refresh();
+    expect(a.store.getState().balance?.wallet?.tusd).toBe(tusd(1000).toString());
+    expect(a.store.getState().vault?.requests).toEqual([]);
+  });
+
+  it("cancels a withdrawal and has the shares back", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    await a.store.vaultDeposit(tusd(200));
+    a.advance(4000);
+    await a.store.refresh();
+    const mine = a.store.getState().vault!;
+    await a.store.vaultWithdraw(BigInt(mine.yourShares) / 2n, tusd(100));
+    a.advance(4000);
+    await a.store.refresh();
+    const request = a.store.getState().vault!.requests[0]!;
+    expect(a.store.getState().vault!.yourValue).toBe(tusd(100).toString());
+    // Too early to take it, and the service's reason is shown as it is.
+    const early = await a.store.vaultClaim(request.id, BigInt(request.value)).catch((e: unknown) => e);
+    expect(describeError(early)).toBe("This withdrawal is not due yet.");
+
+    await a.store.vaultCancel(request.id, BigInt(request.value));
+    expect(a.store.getState().activity[0]).toMatchObject({ label: "Withdrawal cancelled", amount: "$100.00" });
+    a.advance(4000);
+    await a.store.refresh();
+    expect(a.store.getState().vault).toMatchObject({ yourShares: mine.yourShares, requests: [] });
+    a.advance(600_000);
+    await a.store.refresh();
+    expect(a.store.getState().balance?.wallet?.tusd).toBe(tusd(800).toString());
+    expect(a.store.getState().notices).toHaveLength(0);
+  });
+
+  it("keeps the wallet's share when the vault is reported to everyone", async () => {
+    const a = await app();
+    await a.store.faucet();
+    a.advance(4000);
+    await a.store.refresh();
+    await a.store.vaultDeposit(tusd(200));
+    a.advance(4000);
+    await a.store.refresh();
+    const mine = a.store.getState().vault!;
+    // The vault as a listener without an address gets it: nobody's share, and
+    // a tenth of the free funds gone into open trades.
+    const liquid = (BigInt(mine.liquid) * 9n) / 10n;
+    const everyone = {
+      ...mine,
+      address: null,
+      liquid: liquid.toString(),
+      reserved: (BigInt(mine.liquid) - liquid).toString(),
+      yourShares: "0",
+      yourValue: "0",
+      requests: [],
+    };
+    (a.store as unknown as { onVault: (vault: typeof everyone) => void }).onVault(everyone);
+    const kept = a.store.getState().vault!;
+    expect(kept.address).toBe(mine.address);
+    expect(kept.yourShares).toBe(mine.yourShares);
+    expect(kept.liquid).toBe(liquid.toString());
+    // Valued at the new exit price: a tenth less.
+    expect(kept.yourValue).toBe(((BigInt(mine.yourShares) * liquid) / BigInt(mine.shares)).toString());
+  });
+
   it("deposits into the vault from the trading account when the wallet is empty", async () => {
     // Everything from the faucet is in the trading account, as after "All".
     const a = await app();

@@ -39,9 +39,21 @@ export type Config = {
     maxDurationMs: number;
     maxQuoteAgeMs: number;
     refundDelayMs: number;
+    /** The least time between asking to withdraw from the vault and being paid. */
+    withdrawDelayMs: number;
+    /**
+     * A due withdrawal is paid by itself only while at most this part of the
+     * vault is set aside for open trades.
+     */
+    autoPayMaxBps: number;
   };
   feeds: Feed[];
   durations: Duration[];
+  /**
+   * From signing a withdrawal request to its payment being due, at most: the
+   * time the request has to land, then the vault's notice period.
+   */
+  withdrawWaitMs: number;
   /** Where the prices come from, to show as it is: "Binance spot", "Simulated". */
   priceSource: string;
   /** How long the price of a wallet-signed trade is held. */
@@ -91,17 +103,66 @@ export type Balance = {
   shares: string;
 };
 
+/** How the share price moved over a window: the vault's record, not a forecast. */
+export type VaultPerformance = {
+  /** Where the window starts (POSIX ms): seven days back, or the vault's launch. */
+  since: number;
+  sharePriceThen: number;
+  /** The share price's change over the window, as a fraction. */
+  change: number;
+  /** That change compounded to a year. Null while the window is under a day. */
+  apy: number | null;
+};
+
+/** What the trades that ended in the last 24 hours left the vault. */
+export type VaultDay = {
+  trades: number;
+  staked: string;
+  /** Stakes of losing trades: the vault kept them. */
+  kept: string;
+  /** What the vault added to winning trades' stakes. */
+  paid: string;
+};
+
+/** Shares on their way out of the vault: locked until `claimableAt`, then paid. */
+export type WithdrawalRequest = {
+  id: string;
+  shares: string;
+  /** What it would be paid now, at the exit price. */
+  value: string;
+  claimableAt: number;
+  state: "waiting" | "due";
+};
+
 export type Vault = {
+  /** Whose `yourShares`, `yourValue` and `requests` these are; null: nobody's. */
+  address: string | null;
+  /** Free: not set aside for an open trade. */
   liquid: string;
+  /** Set aside to pay open trades if they win. */
   reserved: string;
   nav: string;
   shares: string;
+  /** (free + set aside) / shares: what the vault reports. Nothing is paid at it. */
   sharePrice: number;
+  /** What a deposit pays per share: every open trade counted as won by the vault. */
+  entryPrice: number;
+  /** What a withdrawal is paid per share: every open trade counted as lost. */
+  exitPrice: number;
+  /** Whether a due withdrawal is paid by itself right now. */
+  autoPay: boolean;
+  performance: VaultPerformance | null;
+  day: VaultDay;
   openPositions: number;
   exposureBps: number;
   yourShares: string;
+  /** At the exit price. */
   yourValue: string;
+  requests: WithdrawalRequest[];
 };
+
+/** A withdrawal request was paid. */
+export type WithdrawalPaid = { id: string; shares: string; amount: string; txHash: string };
 
 export type PricePoint = [t: number, price: number];
 export type PriceEvent = { feed: string; price: number; t: number };
@@ -120,7 +181,12 @@ export type BuildAction =
   | { action: "account.withdraw"; params: { amount: string } }
   /** `fromAccount` of `amount` comes out of the trading account, the rest from the wallet. */
   | { action: "vault.deposit"; params: { amount: string; fromAccount?: string } }
+  /** Not paid at once: the shares are locked in a request, paid after the delay. */
   | { action: "vault.withdraw"; params: { shares: string } }
+  /** Take a request back. `request` is its id. */
+  | { action: "vault.cancel"; params: { request: string } }
+  /** Take a due request's payment now, at the exit price. */
+  | { action: "vault.claim"; params: { request: string } }
   | { action: "trade"; params: { feed: string; side: Side; stake: string; duration: number } };
 
 export type BuildRequest = BuildAction & { wallet: WalletSnapshot };
@@ -160,6 +226,7 @@ export type StreamHandlers = {
   position?: (position: Position) => void;
   balance?: (balance: Balance) => void;
   vault?: (vault: Vault) => void;
+  withdrawal?: (paid: WithdrawalPaid) => void;
   /** The connection opened (true) or dropped (false). */
   status?: (connected: boolean) => void;
 };

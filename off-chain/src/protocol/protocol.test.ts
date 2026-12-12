@@ -15,12 +15,17 @@ import {
   positionDatum,
   textToHex,
   vaultDatum,
+  type Withdrawal,
+  withdrawalDatum,
 } from "./codec.js";
 import {
   amountForShares,
+  claimAmount,
+  entryNav,
   exposureOk,
   MIN_SHARES,
   outcome,
+  quiet,
   reserveFor,
   reserveOk,
   resultAt,
@@ -84,6 +89,17 @@ describe("datum codecs", () => {
     }
   });
 
+  it("round-trips a withdrawal request", () => {
+    const withdrawal: Withdrawal = {
+      owner: KEY,
+      payout: { address: BASE, datum: null },
+      shares: 250_000_000n,
+      claimableAt: 1_800_001_860_000,
+    };
+    const decoded = decodeMarketDatum(serializeData(withdrawalDatum(withdrawal)), 0);
+    expect(decoded).toEqual({ kind: "withdrawal", withdrawal });
+  });
+
   it("round-trips the protocol parameters", () => {
     const params: Params = {
       paused: true,
@@ -97,6 +113,8 @@ describe("datum codecs", () => {
       maxDurationMs: 3_600_000,
       maxQuoteAgeMs: 150_000,
       refundDelayMs: 600_000,
+      withdrawDelayMs: 1_800_000,
+      autoPayMaxBps: 100,
     };
     const json = deserializeDatum<PlutusJson>(serializeData(paramsData(params)));
     expect(decodeParams(json)).toEqual(params);
@@ -121,6 +139,43 @@ describe("vault arithmetic (the same as on-chain/lib/tick/math.ak)", () => {
     expect(sharesForDeposit(10n, 3n, 4n)).toBe(1n);
     expect(amountForShares(10n, 3n, 1n)).toBe(3n);
     expect(amountForShares(10n, 3n, 3n)).toBe(10n);
+  });
+
+  it("prices a deposit with every open position counted as won", () => {
+    // Nothing open: the entry price is the share price.
+    expect(entryNav(1_000n, 0n, 7_000)).toBe(1_000n);
+    // 70 set aside at a lowest payout of 70%: stakes of at most 100.
+    expect(entryNav(930n, 70n, 7_000)).toBe(1_100n);
+    // Rounded up, against the depositor.
+    expect(entryNav(900n, 100n, 7_000)).toBe(1_143n);
+  });
+
+  it("pays a withdrawal its part of what is free, rounded down", () => {
+    expect(claimAmount(300n, 200n, 67n)).toBe(100n);
+    expect(claimAmount(300n, 200n, 200n)).toBe(300n);
+    expect(claimAmount(0n, 200n, 67n)).toBe(0n);
+    expect(claimAmount(300n, 0n, 0n)).toBe(0n);
+  });
+
+  it("calls the vault quiet while a small part of it is at stake", () => {
+    expect(quiet(1_000n, 0n, 100)).toBe(true);
+    expect(quiet(990n, 10n, 100)).toBe(true);
+    expect(quiet(989n, 11n, 100)).toBe(false);
+    expect(quiet(999n, 1n, 0)).toBe(false);
+  });
+
+  it("never lets entering and leaving take value from those who stay", () => {
+    // Whatever is open, shares bought at the entry price redeem at most what
+    // was paid for them at the exit price of the same moment.
+    for (const [liquid, reserved, shares, amount] of [
+      [10_000_000n, 0n, 7_000_000n, 1_234_567n],
+      [4_900_000_000n, 102_000_000n, 5_000_000_000n, 100_000_000n],
+      [750n, 250n, 1_000n, 77n],
+    ] as const) {
+      const issued = sharesForDeposit(entryNav(liquid, reserved, 7_000), shares, amount);
+      const back = claimAmount(liquid + amount, shares + issued, issued);
+      expect(back).toBeLessThanOrEqual(amount);
+    }
   });
 
   it("never lets a deposit and a withdrawal of the same shares take value", () => {

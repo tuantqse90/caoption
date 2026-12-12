@@ -94,6 +94,9 @@ type PendingBuild = {
   rebuilds: number;
 };
 
+/** Shares on their way out of the vault. */
+type SimRequest = { id: string; owner: string; shares: bigint; claimableAt: number };
+
 /** One-tap trades waiting for the trading key's signature. */
 type PendingTrade = { position: SimPosition; rebuilds: number };
 
@@ -105,6 +108,14 @@ const CATCH_UP_MS = 3_600_000;
 const FEE_LOVELACE = 350_000n;
 const ACCOUNT_DEPOSIT_LOVELACE = 2_000_000n;
 const UNSIGNED_TRADE_TTL_MS = 30_000;
+/** The notice a withdrawal gives. Short here, so it can be watched. */
+const WITHDRAW_DELAY_MS = 120_000;
+const AUTO_PAY_MAX_BPS = 100;
+const PAYOUT_MIN_BPS = 7000;
+/** The share price a week before the simulation starts, against the price at its start. */
+const WEEK_BEFORE = 1 / 1.0041;
+const WEEK_MS = 7 * 86_400_000;
+const YEAR_MS = 365 * 86_400_000;
 
 
 /** Where a vault deposit's tUSD comes from: so much from the trading account, the rest from the wallet. */
@@ -160,6 +171,8 @@ export class SimService implements ApiClient {
   private liquid = tusd(250_000);
   private reserved = 0n;
   private shares = tusd(240_000);
+  private requests: SimRequest[] = [];
+  private readonly startedAt: number;
 
   constructor(options: SimOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -168,6 +181,7 @@ export class SimService implements ApiClient {
     this.failRate = options.failRate ?? 0;
     this.latencyMs = options.latencyMs ?? 0;
     this.rebuildRate = options.rebuildRate ?? 0;
+    this.startedAt = this.now();
     this.feeds = [
       { id: "BTC/USD", name: "Bitcoin", decimals: 2, payoutBps: 8400, base: 97_250, vol: 0.00016, price: 97_250, history: [] },
       { id: "ETH/USD", name: "Ethereum", decimals: 2, payoutBps: 8400, base: 3_642, vol: 0.0002, price: 3_642, history: [] },
@@ -282,6 +296,46 @@ export class SimService implements ApiClient {
         this.settle(p);
       }
     }
+
+    // The keeper: a request that is due is paid by itself, while little of the
+    // vault is at stake.
+    for (const request of [...this.requests]) {
+      if (request.claimableAt <= t && this.quiet()) this.pay(request);
+    }
+  }
+
+  /** Is little enough of the vault set aside for a due request to be paid by itself? */
+  private quiet(): boolean {
+    return this.reserved * 10_000n <= BigInt(AUTO_PAY_MAX_BPS) * this.nav();
+  }
+
+  /** With every open trade counted as won by the vault: what a deposit pays for. */
+  private entryNav(): bigint {
+    const bps = BigInt(PAYOUT_MIN_BPS);
+    return this.nav() + (this.reserved * 10_000n + bps - 1n) / bps;
+  }
+
+  /** What shares redeem: their part of what is free. */
+  private exitValue(shares: bigint): bigint {
+    return this.shares === 0n ? 0n : (shares * this.liquid) / this.shares;
+  }
+
+  /** Pay a withdrawal request at the exit price of this moment. */
+  private pay(request: SimRequest): void {
+    if (!this.requests.includes(request)) return;
+    const left = this.shares - request.shares;
+    // The last shares stay while trades are open.
+    if (left === 0n && this.reserved !== 0n) return;
+    const amount = this.exitValue(request.shares);
+    this.requests = this.requests.filter((r) => r !== request);
+    this.shares = left;
+    this.liquid -= amount;
+    const wallet = this.wallet(request.owner);
+    wallet.walletTusd += amount;
+    const paid = { id: request.id, shares: request.shares.toString(), amount: amount.toString(), txHash: this.hash() };
+    this.emit(request.owner, (h) => h.withdrawal?.(paid));
+    this.emitBalance(request.owner);
+    this.emitVault();
   }
 
   private fail(p: SimPosition): void {
@@ -474,24 +528,64 @@ export class SimService implements ApiClient {
 
   private vaultOf(address?: string): Vault {
     const nav = this.nav();
+    const now = this.now();
+    let owner: string | null = null;
     let yours = 0n;
     if (address) {
       try {
-        yours = this.wallets.get(paymentKeyHash(address))?.shares ?? 0n;
+        owner = paymentKeyHash(address);
+        yours = this.wallets.get(owner)?.shares ?? 0n;
       } catch {
-        yours = 0n;
+        owner = null;
       }
     }
+    const price = this.shares === 0n ? 1 : Number(nav) / Number(this.shares);
+    const per = (worth: bigint) => (this.shares === 0n ? 1 : Number(worth) / Number(this.shares));
+    // The record: a week of history before the simulation started, then
+    // whatever its own trades did to the share price.
+    const then = (250_000 / 240_000) * WEEK_BEFORE;
+    const since = this.startedAt - WEEK_MS;
+    const change = price / then - 1;
+    const day = { trades: 0, staked: 0n, kept: 0n, paid: 0n };
+    for (const p of this.done) {
+      if (p.expiry <= now - 86_400_000) continue;
+      if (p.state !== "won" && p.state !== "lost" && p.state !== "tie") continue;
+      day.trades++;
+      day.staked += toBig(p.stake);
+      if (p.state === "lost") day.kept += toBig(p.stake);
+      if (p.state === "won") day.paid += toBig(p.reserve);
+    }
     return {
+      address: owner === null ? null : (address ?? null),
       liquid: this.liquid.toString(),
       reserved: this.reserved.toString(),
       nav: nav.toString(),
       shares: this.shares.toString(),
-      sharePrice: this.shares === 0n ? 1 : Number(nav) / Number(this.shares),
+      sharePrice: price,
+      entryPrice: per(this.entryNav()),
+      exitPrice: per(this.liquid),
+      autoPay: this.quiet(),
+      performance: { since, sharePriceThen: then, change, apy: Math.pow(1 + change, YEAR_MS / (now - since)) - 1 },
+      day: {
+        trades: day.trades,
+        staked: day.staked.toString(),
+        kept: day.kept.toString(),
+        paid: day.paid.toString(),
+      },
       openPositions: this.live.filter((p) => p.state === "open" || p.state === "settling").length,
       exposureBps: nav === 0n ? 0 : Number((this.reserved * 10_000n) / nav),
       yourShares: yours.toString(),
-      yourValue: (this.shares === 0n ? 0n : (yours * nav) / this.shares).toString(),
+      yourValue: this.exitValue(yours).toString(),
+      requests: this.requests
+        .filter((r) => r.owner === owner)
+        .sort((a, b) => a.claimableAt - b.claimableAt)
+        .map((r) => ({
+          id: r.id,
+          shares: r.shares.toString(),
+          value: this.exitValue(r.shares).toString(),
+          claimableAt: r.claimableAt,
+          state: r.claimableAt <= now ? ("due" as const) : ("waiting" as const),
+        })),
     };
   }
 
@@ -510,7 +604,7 @@ export class SimService implements ApiClient {
       account: { address: "addr_test1wp…simulated", scriptHash: "7c".repeat(28) },
       settings: { address: "addr_test1wz…simulated", policyId: "e1".repeat(28), paused: false },
       params: {
-        payoutMinBps: 7000,
+        payoutMinBps: PAYOUT_MIN_BPS,
         payoutMaxBps: 9000,
         minStake: tusd(1).toString(),
         maxStake: tusd(5000).toString(),
@@ -519,6 +613,8 @@ export class SimService implements ApiClient {
         maxDurationMs: 3_600_000,
         maxQuoteAgeMs: 180_000,
         refundDelayMs: 600_000,
+        withdrawDelayMs: WITHDRAW_DELAY_MS,
+        autoPayMaxBps: AUTO_PAY_MAX_BPS,
       },
       feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, payoutBps: f.payoutBps })),
       durations: [
@@ -530,6 +626,7 @@ export class SimService implements ApiClient {
       quoteHoldMs: 20_000,
       faucet: { tusd: tusd(1000).toString(), ada: "50000000" },
       blockTimeMs: this.blockTimeMs,
+      withdrawWaitMs: WITHDRAW_DELAY_MS,
     };
   }
 
@@ -682,19 +779,27 @@ export class SimService implements ApiClient {
         const amount = toBig(request.params.amount);
         if (amount <= 0n) throw new ApiError("BAD_AMOUNT", "Enter an amount to deposit.");
         depositSources(wallet, amount, toBig(request.params.fromAccount));
-        const minted = this.shares === 0n ? amount : (amount * this.shares) / this.nav();
+        const minted = this.shares === 0n ? amount : (amount * this.shares) / this.entryNav();
         summary = { ...summary, amount: amount.toString(), shares: minted.toString() };
         break;
       }
       case "vault.withdraw": {
         const shares = toBig(request.params.shares);
         if (shares <= 0n) throw new ApiError("BAD_AMOUNT", "Enter how much to withdraw.");
+        if (shares < tusd(1)) throw new ApiError("BAD_AMOUNT", "A withdrawal is at least 1 share.");
         if (shares > wallet.shares) throw new ApiError("INSUFFICIENT_FUNDS", "You do not hold that many shares.");
-        const amount = (shares * this.nav()) / this.shares;
-        if (amount > this.liquid) {
-          throw new ApiError("VAULT_BUSY", "Part of the vault is locked in open trades. Try a smaller amount or wait a few minutes.");
+        summary = { ...summary, shares: shares.toString(), claimableAt: now + WITHDRAW_DELAY_MS };
+        break;
+      }
+      case "vault.cancel":
+      case "vault.claim": {
+        const found = this.requests.find((r) => r.id === request.params.request);
+        if (!found) throw new ApiError("NO_REQUEST", "This withdrawal is not waiting any more: it was paid or cancelled.", 404);
+        if (found.owner !== wallet.owner) throw new ApiError("NOT_YOURS", "This withdrawal belongs to another wallet.", 403);
+        if (request.action === "vault.claim" && found.claimableAt > now) {
+          throw new ApiError("NOT_DUE", "This withdrawal is not due yet.", 409);
         }
-        summary = { ...summary, shares: shares.toString(), amount: amount.toString() };
+        summary = { ...summary, shares: found.shares.toString() };
         break;
       }
       case "trade": {
@@ -797,7 +902,7 @@ export class SimService implements ApiClient {
         this.effects.push({
           at: landAt,
           run: () => {
-            const minted = this.shares === 0n ? amount : (amount * this.shares) / this.nav();
+            const minted = this.shares === 0n ? amount : (amount * this.shares) / this.entryNav();
             this.liquid += amount;
             this.shares += minted;
             wallet.shares += minted;
@@ -810,19 +915,44 @@ export class SimService implements ApiClient {
       case "vault.withdraw": {
         const shares = toBig(action.params.shares);
         if (shares > wallet.shares) throw new ApiError("INSUFFICIENT_FUNDS", "You do not hold that many shares.");
+        // Nothing is paid now: the shares wait in a request.
         wallet.shares -= shares;
+        const made: SimRequest = {
+          id: `${this.hash()}#1`,
+          owner: wallet.owner,
+          shares,
+          claimableAt: now + WITHDRAW_DELAY_MS,
+        };
         this.effects.push({
           at: landAt,
           run: () => {
-            const value = (shares * this.nav()) / this.shares;
-            const amount = value > this.liquid ? this.liquid : value;
-            this.shares -= shares;
-            this.liquid -= amount;
-            wallet.walletTusd += amount;
+            this.requests.push(made);
             this.emitBalance(wallet.owner);
             this.emitVault();
           },
         });
+        break;
+      }
+      case "vault.cancel": {
+        const found = this.requests.find((r) => r.id === action.params.request && r.owner === wallet.owner);
+        if (!found) throw new ApiError("NO_REQUEST", "This withdrawal is not waiting any more: it was paid or cancelled.", 404);
+        this.effects.push({
+          at: landAt,
+          run: () => {
+            if (!this.requests.includes(found)) return;
+            this.requests = this.requests.filter((r) => r !== found);
+            wallet.shares += found.shares;
+            this.emitBalance(wallet.owner);
+            this.emitVault();
+          },
+        });
+        break;
+      }
+      case "vault.claim": {
+        const found = this.requests.find((r) => r.id === action.params.request && r.owner === wallet.owner);
+        if (!found) throw new ApiError("NO_REQUEST", "This withdrawal is not waiting any more: it was paid or cancelled.", 404);
+        // Signed by its owner: paid at the exit price, whatever is at stake.
+        this.effects.push({ at: landAt, run: () => this.pay(found) });
         break;
       }
       case "trade": {

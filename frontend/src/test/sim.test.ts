@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { SimService } from "../api/sim";
-import { ApiError, type Balance, type Position } from "../api/types";
+import { ApiError, type Balance, type BuildAction, type Position, type WithdrawalPaid } from "../api/types";
 import { expiryFor } from "../lib/grid";
 import { enterpriseAddress, keyHash, newKey, publicKey, signTxHash } from "../lib/keys";
 import { tusd } from "../lib/money";
@@ -367,13 +367,21 @@ describe("simulation: a wallet-signed trade and the vault", () => {
     expect((await w.sim.config()).priceSource).toBe("Simulated");
   });
 
-  it("mints and redeems vault shares at the share price", async () => {
+  /** Sign and send a wallet transaction of the test wallet. */
+  const send = async (w: ReturnType<typeof world>, request: BuildAction) => {
+    const built = await w.sim.buildTx({ ...request, wallet: { changeAddress: w.address } });
+    await w.sim.submitTx({ id: built.id, signatures: [w.sign(w.walletKey, built.txHash)] });
+    return built;
+  };
+
+  it("mints vault shares at the share price while no trade is open", async () => {
     const w = world();
     await w.sim.faucet(w.address);
     w.advance(4000);
     const before = await w.sim.vault(w.address);
-    const deposit = await w.sim.buildTx({ action: "vault.deposit", params: { amount: tusd(500).toString() }, wallet: { changeAddress: w.address } });
-    await w.sim.submitTx({ id: deposit.id, signatures: [w.sign(w.walletKey, deposit.txHash)] });
+    expect(before.entryPrice).toBe(before.sharePrice);
+    expect(before.exitPrice).toBe(before.sharePrice);
+    await send(w, { action: "vault.deposit", params: { amount: tusd(500).toString() } });
     w.advance(4000);
     const mid = await w.sim.vault(w.address);
     const minted = BigInt(mid.yourShares);
@@ -381,16 +389,128 @@ describe("simulation: a wallet-signed trade and the vault", () => {
     expect(BigInt(mid.nav)).toBe(BigInt(before.nav) + tusd(500));
     // Worth what was put in, less at most one base unit of rounding.
     expect(tusd(500) - BigInt(mid.yourValue)).toBeLessThanOrEqual(1n);
+  });
 
-    const withdraw = await w.sim.buildTx({ action: "vault.withdraw", params: { shares: minted.toString() }, wallet: { changeAddress: w.address } });
-    await w.sim.submitTx({ id: withdraw.id, signatures: [w.sign(w.walletKey, withdraw.txHash)] });
+  it("pays a withdrawal by itself, and only after its notice", async () => {
+    const w = world();
+    const paid: WithdrawalPaid[] = [];
+    w.sim.stream(w.owner, { withdrawal: (p) => paid.push(p) });
+    await w.sim.faucet(w.address);
     w.advance(4000);
+    const before = await w.sim.vault(w.address);
+    await send(w, { action: "vault.deposit", params: { amount: tusd(500).toString() } });
+    w.advance(4000);
+    const minted = (await w.sim.vault(w.address)).yourShares;
+    const delay = (await w.sim.config()).params.withdrawDelayMs;
+
+    const asked = w.now();
+    const built = await send(w, { action: "vault.withdraw", params: { shares: minted } });
+    expect((built.summary as { claimableAt: number }).claimableAt).toBe(asked + delay);
+    w.advance(4000);
+    // The shares left the wallet and wait in the vault: nothing was paid.
+    const waiting = await w.sim.vault(w.address);
+    expect(waiting.yourShares).toBe("0");
+    expect(waiting.requests).toMatchObject([{ shares: minted, state: "waiting", claimableAt: asked + delay }]);
+    expect(tusd(500) - BigInt(waiting.requests[0]!.value)).toBeLessThanOrEqual(1n);
+    expect(BigInt(waiting.shares)).toBe(BigInt(before.shares) + BigInt(minted));
+    expect((await w.sim.balance(w.owner, w.address)).wallet?.tusd).toBe(tusd(500).toString());
+
+    // A second before it is due: still there.
+    w.advance(delay - 5000);
+    expect((await w.sim.vault(w.address)).requests).toHaveLength(1);
+    expect(paid).toHaveLength(0);
+
+    w.advance(1000);
     const after = await w.sim.vault(w.address);
-    expect(after.yourShares).toBe("0");
+    expect(after.requests).toEqual([]);
     expect(after.shares).toBe(before.shares);
     const wallet = BigInt((await w.sim.balance(w.owner, w.address)).wallet!.tusd);
     expect(tusd(1000) - wallet).toBeLessThanOrEqual(1n);
     expect(wallet).toBeLessThanOrEqual(tusd(1000));
+    expect(paid).toMatchObject([{ id: waiting.requests[0]!.id, shares: minted, amount: (wallet - tusd(500)).toString() }]);
+  });
+
+  it("lets only its owner cancel a withdrawal, and nobody take it early", async () => {
+    const w = world();
+    await w.sim.faucet(w.address);
+    w.advance(4000);
+    await send(w, { action: "vault.deposit", params: { amount: tusd(500).toString() } });
+    w.advance(4000);
+    const minted = (await w.sim.vault(w.address)).yourShares;
+    await send(w, { action: "vault.withdraw", params: { shares: minted } });
+    w.advance(4000);
+    const request = (await w.sim.vault(w.address)).requests[0]!.id;
+
+    const early = await send(w, { action: "vault.claim", params: { request } }).catch((e: unknown) => e);
+    expect(early).toMatchObject({ code: "NOT_DUE" });
+    // Another wallet, with test ADA of its own.
+    const other = enterpriseAddress(keyHash(publicKey(newKey())));
+    await w.sim.faucet(other);
+    w.advance(4000);
+    const stranger = await w.sim
+      .buildTx({ action: "vault.cancel", params: { request }, wallet: { changeAddress: other } })
+      .catch((e: unknown) => e);
+    expect(stranger).toMatchObject({ code: "NOT_YOURS" });
+
+    await send(w, { action: "vault.cancel", params: { request } });
+    w.advance(4000);
+    const back = await w.sim.vault(w.address);
+    expect(back.requests).toEqual([]);
+    expect(back.yourShares).toBe(minted);
+    // Cancelled for good: the notice passing pays nothing.
+    w.advance(300_000);
+    expect((await w.sim.balance(w.owner, w.address)).wallet?.tusd).toBe(tusd(500).toString());
+    const gone = await send(w, { action: "vault.cancel", params: { request } }).catch((e: unknown) => e);
+    expect(gone).toMatchObject({ code: "NO_REQUEST" });
+  });
+
+  it("charges the entry price and pays the exit price while trades are open", async () => {
+    const w = world();
+    // $4,000 of test funds: $3,400 to trade with, the rest for the vault.
+    for (let i = 0; i < 4; i++) await w.sim.faucet(w.address);
+    w.advance(4000);
+    await send(w, { action: "account.fund", params: { amount: tusd(3400).toString(), session: w.session } });
+    await send(w, { action: "vault.deposit", params: { amount: tusd(500).toString() } });
+    w.advance(4000);
+    const minted = (await w.sim.vault(w.address)).yourShares;
+    await send(w, { action: "vault.withdraw", params: { shares: minted } });
+    w.advance(4000);
+    const delay = (await w.sim.config()).params.withdrawDelayMs;
+
+    // A large trade opens shortly before the withdrawal is due: more than 1%
+    // of the vault is set aside for it.
+    w.advance(delay - 30_000);
+    await w.tap("higher", 3200);
+    w.advance(4000);
+    const busy = await w.sim.vault(w.address);
+    expect(BigInt(busy.reserved)).toBe((tusd(3200) * 8400n) / 10_000n);
+    expect(busy.autoPay).toBe(false);
+    expect(busy.entryPrice).toBeGreaterThan(busy.sharePrice);
+    expect(busy.exitPrice).toBeLessThan(busy.sharePrice);
+    // The entry price counts the stake as won: reserve / 70% on top of the vault.
+    const entryNav = BigInt(busy.nav) + (BigInt(busy.reserved) * 10_000n + 6_999n) / 7_000n;
+    expect(busy.entryPrice).toBeCloseTo(Number(entryNav) / Number(busy.shares), 12);
+    expect(busy.exitPrice).toBeCloseTo(Number(busy.liquid) / Number(busy.shares), 12);
+
+    // A deposit now buys fewer shares than the share price would give.
+    await send(w, { action: "vault.deposit", params: { amount: tusd(100).toString() } });
+    w.advance(4000);
+    const bought = BigInt((await w.sim.vault(w.address)).yourShares);
+    expect(bought).toBe((tusd(100) * BigInt(busy.shares)) / entryNav);
+    expect(bought).toBeLessThan((tusd(100) * BigInt(busy.shares)) / BigInt(busy.nav));
+
+    // The withdrawal comes due with the trade still open: nobody pays it but
+    // its owner, who gets their part of what is free.
+    w.advance(30_000);
+    const due = await w.sim.vault(w.address);
+    expect(due.requests).toMatchObject([{ shares: minted, state: "due" }]);
+    const held = BigInt((await w.sim.balance(w.owner, w.address)).wallet!.tusd);
+    await send(w, { action: "vault.claim", params: { request: due.requests[0]!.id } });
+    w.advance(4000);
+    const got = BigInt((await w.sim.balance(w.owner, w.address)).wallet!.tusd) - held;
+    expect(got).toBe((BigInt(minted) * BigInt(due.liquid)) / BigInt(due.shares));
+    expect(got).toBeLessThan(tusd(500));
+    expect((await w.sim.vault(w.address)).requests).toEqual([]);
   });
 
   it("serves prices: history, and events on every step", async () => {

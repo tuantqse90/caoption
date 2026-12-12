@@ -1,38 +1,38 @@
 {
   "settings": {
     "seedUtxo": {
-      "txHash": "52623778fe08098462b07aa2fde7fed393d1f80059b3c5cb3293efcf2dfe954e",
-      "outputIndex": 0
+      "txHash": "468ceb9be45916d8e4e0ba11b35458d6a7e3964eba6cf105d3e25de6d3f9164f",
+      "outputIndex": 4
     },
     "authKeyHash": "c5e01b5d35428fb328138d0ef0aeb8bf98bf3b98fb1314d9bb811d58",
     "applyDelay": 0
   },
   "market": {
     "seed": {
-      "txHash": "cbd01bc3eafef89fd288370ce6d5ace7b196fbbba80fc1372d8fc206839842e4",
+      "txHash": "17fa087e400a681e3573a0602a3b63e250941f3830c7826b69d4545b33d23ac1",
       "outputIndex": 1
     }
   },
   "referenceScripts": {
     "market": {
-      "txHash": "facb1705c582d44a613611265840a23b9dd996bb814ee2263e5a73823f0fc7ab",
+      "txHash": "8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87",
       "outputIndex": 0
     },
     "account": {
-      "txHash": "facb1705c582d44a613611265840a23b9dd996bb814ee2263e5a73823f0fc7ab",
+      "txHash": "8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87",
       "outputIndex": 1
     }
   },
   "network": "preprod",
   "oracle": "5c90811b4b4d58059cb7d2da836baddaa5192465461268650913fdd4680cc1e9",
-  "deployedAt": "2026-12-11T21:54:45.662Z",
+  "deployedAt": "2026-12-12T09:57:12.546Z",
   "addresses": {
-    "settings": "addr_test1wqmzfjzfdmpgq2gzs3zj4dg448urz2hqalk65n8gty6e00cacjprm",
-    "settingsPolicy": "3624c8496ec280290284452ab515a9f8312ae0efedaa4ce8593597bf",
-    "market": "addr_test1wrazv42x5lrztv8x6zcgj8wapfhtwy7tynuwpsuq0kv7jugl8ds59",
-    "marketPolicy": "fa265546a7c625b0e6d0b0891ddd0a6eb713cb24f8e0c3807d99e971",
-    "account": "addr_test1wzmjptatuypng3wy9g2ss8dfpkn7ckllzk73mapdl53dngg6w4fel",
-    "accountScriptHash": "b720afabe1033445c42a15081da90da7ec5bff15bd1df42dfd22d9a1",
+    "settings": "addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79",
+    "settingsPolicy": "a0ef0d95e1e57bfaf99a79bad28e0215c6904a23cb2c80e8ff316f93",
+    "market": "addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g",
+    "marketPolicy": "b2293a4e81e635e254bebc0801433ad431c7027940a030e58527361b",
+    "account": "addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h",
+    "accountScriptHash": "b2e51085851f5ec090a9551453411b43c9dbfbce36df82f867f3d966",
     "tusdPolicy": "e3b7948ecdc2dfb7b81c8b6749cc88c79fc786748812d04ed7efb516"
   }
 }

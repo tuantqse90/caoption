@@ -6,8 +6,11 @@ import { generateKeyPair, signTxHash } from "./oracle/sign.js";
 // HTTP API exactly as the web app does. A new key pair is the wallet (as the
 // app's in-browser wallet is), another is the trading key. Nothing here knows
 // the chain: every transaction is built by the service and only signed here.
+// It trades, then provides liquidity and leaves the vault again, which takes
+// the vault's notice: by default the script waits for the payment only when
+// the notice is short (a devnet), and with `wait` whatever it is.
 //
-//   npx tsx src/cli.ts smoke [url] [trades]
+//   npx tsx src/cli.ts smoke [url] [trades] [wait]
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const TUSD = 1_000_000n;
@@ -15,10 +18,11 @@ const show = (amount: string | bigint) => (Number(BigInt(amount)) / 1e6).toFixed
 
 export async function smoke(
   url: string,
-  options: { trades?: number; log?: (line: string) => void } = {},
+  options: { trades?: number; wait?: boolean; log?: (line: string) => void } = {},
 ): Promise<void> {
   const log = options.log ?? console.log;
   const trades = options.trades ?? 3;
+  const clock = (time: number) => new Date(time).toISOString().slice(11, 19) + " UTC";
 
   const call = async (path: string, body?: unknown): Promise<{ status: number; body: any }> => {
     const response = await fetch(`${url}${path}`, {
@@ -131,6 +135,47 @@ export async function smoke(
   log(`Withdrew everything in ${withdrawn.txHash}. Wallet: ${show(end.wallet.tusd)} tUSD.`);
   if (BigInt(end.wallet.tusd) !== BigInt(faucet.tusd) - 100n * TUSD + expected) {
     throw new Error("The wallet does not hold what the results say it should");
+  }
+
+  // Liquidity: into the vault, ask to leave, think again, ask again.
+  const vault = () => ok(`/v1/vault?address=${address}`);
+  const deposit = await walletTx("vault.deposit", { amount: (200n * TUSD).toString() });
+  const mine = await until("the vault shares", vault, (v) => BigInt(v.yourShares) > 0n, block * 30);
+  log(`Vault: 200.00 tUSD in for ${show(mine.yourShares)} shares in ${deposit.txHash}`);
+
+  const half = (BigInt(mine.yourShares) / 2n).toString();
+  const asked = await walletTx("vault.withdraw", { shares: half });
+  const waiting = await until("the withdrawal request", vault, (v) => v.requests.length === 1, block * 30);
+  const request = waiting.requests[0];
+  log(`Asked to withdraw ${show(half)} shares in ${asked.txHash}: payable from ${clock(request.claimableAt)}, nothing paid yet.`);
+  const early = await call("/v1/tx/build", {
+    action: "vault.claim",
+    params: { request: request.id },
+    wallet: { changeAddress: address },
+  });
+  if (early.body.error?.code !== "NOT_DUE") throw new Error("A request could be paid before its time");
+  const cancelled = await walletTx("vault.cancel", { request: request.id });
+  await until(
+    "the cancellation",
+    vault,
+    (v) => v.requests.length === 0 && v.yourShares === mine.yourShares,
+    block * 30,
+  );
+  log(`Thought again: the shares are back in ${cancelled.txHash}`);
+
+  const before = BigInt((await balance()).wallet.tusd);
+  const again = await walletTx("vault.withdraw", { shares: mine.yourShares });
+  const leaving = await until("the withdrawal request", vault, (v) => v.requests.length === 1, block * 30);
+  const due = leaving.requests[0].claimableAt as number;
+  log(`Asked to withdraw everything in ${again.txHash}: the keeper pays it from ${clock(due)}.`);
+  if (options.wait ?? config.withdrawWaitMs <= 120_000) {
+    const seconds = Math.max(0, (due - Date.now()) / 1000) + block * 45;
+    log(`Waiting for it (about ${Math.ceil((due - Date.now()) / 60_000)} min) ...`);
+    await until("the payment", vault, (v) => v.requests.length === 0 && v.yourShares === "0", seconds);
+    const paid = await until("the payment to reach the wallet", balance, (b) => BigInt(b.wallet.tusd) > before, block * 30);
+    log(`Paid ${show(BigInt(paid.wallet.tusd) - before)} tUSD without another signature. Wallet: ${show(paid.wallet.tusd)} tUSD.`);
+  } else {
+    log("Not waiting for it: pass `wait` to see the payment.");
   }
   log("OK");
 }

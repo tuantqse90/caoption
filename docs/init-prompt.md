@@ -109,33 +109,41 @@ Tokens under the script's policy:
 | Name | Role |
 |------|------|
 | `VAULT` | State token. Minted once (the seed is spent). Marks the one vault UTxO. |
-| `TICK-LP` | LP shares. Minted on deposit, burnt on withdrawal. |
+| `TICK-LP` | LP shares. Minted on deposit, burnt when a withdrawal is paid. |
 | `POS` | Position marker. One per open position, minted when it opens, burnt when it closes. |
+| `WDR` | Withdrawal request marker. One per request, minted when shares are locked, burnt when the request is paid or cancelled. |
 
 Datums:
 
 ```
-Vault    { shares: Int, reserved: Int }
-Position { owner, payout: { address, datum: Option<Data> }, feed, side,
-           strike, opened_at, expiry, stake, reserve }
+Vault      { shares: Int, reserved: Int }
+Position   { owner, payout: { address, datum: Option<Data> }, feed, side,
+             strike, opened_at, expiry, stake, reserve }
+Withdrawal { owner, payout: { address, datum: Option<Data> }, shares, claimable_at }
 ```
 
 `liquid` is the tUSD in the vault UTxO; `reserved` is the sum of the reserves
 the vault has locked in open positions; `NAV = liquid + reserved`.
+
+Liquidity enters at once and leaves with notice, at two prices that keep both
+fair to the providers who stay. The business reasoning, the rules and the
+limits are a brief of their own: [`vault-prompt.md`](vault-prompt.md).
 
 Vault actions (redeemer of the vault input; every action re-creates the vault
 with the state token, an exact tUSD amount and an exact mint):
 
 | Action | Rule |
 |--------|------|
-| `Deposit` | Add `a` tUSD, mint `s` shares with `s * NAV <= a * shares` (first deposit: `s = a`). |
-| `Withdraw` | Burn `s` shares, take `a` tUSD with `a * shares <= s * NAV`, never from `reserved`. |
+| `Deposit` | Add `a` tUSD, mint `s` shares at the entry price: `s * ask <= a * shares`, where `ask = NAV + ceil(reserved * 10,000 / payout_min_bps)` counts every open position as won by the vault (first deposit: `s = a`). |
+| `Request` | Lock `s` shares and one `WDR` in a UTxO at the market address, payable from `claimable_at >= end of validity + withdraw_delay_ms`. The vault does not change. |
+| `Withdraw` | Pay a batch of requests that are due: each gets `floor(s * liquid / shares)`, the exit price, never from `reserved`; their shares and markers are burnt. Without the owner's signature only while at most `auto_pay_max_bps` of the vault is reserved. |
+| `Cancel` | Signed by the request's owner: the marker is burnt, the shares go back. The vault does not change. |
 | `Open` | Create one position holding `stake + reserve` tUSD and one `POS`. Settings not paused, oracle key signed the transaction, `reserve` within the payout band of the stake, stake within limits, total exposure within the cap, quote fresh, expiry in range. |
 | `Settle` | Close a batch of positions against oracle-signed prices at their expiry. Winner gets `stake + reserve`, the vault gets it on a loss, a tie returns each side its own. |
 | `Refund` | After `expiry + refund_delay` with no price: each side gets its own back. Anyone may do it. |
 
-A position input only checks that the vault is spent in the same transaction;
-the vault validates the whole batch once. Payout outputs are matched to
+A position input, and likewise a request input, only checks that the vault is
+spent in the same transaction; the vault validates the whole batch once. Payout outputs are matched to
 position inputs one to one, in order, so one output cannot satisfy two
 positions.
 
@@ -163,8 +171,9 @@ a new UTxO with the same datum, so it never contends with the trader's taps.
 `params` holds: `pause_protocol`, `oracle` (verification key),
 `payout_min_bps`, `payout_max_bps`, `min_stake`, `max_stake`,
 `max_exposure_bps`, `min_lead_ms`, `max_duration_ms`, `max_quote_age_ms`,
-`refund_delay_ms`. Pausing blocks `Open` only: deposits, withdrawals,
-settlement and refunds always work, so funds can always leave.
+`refund_delay_ms`, `withdraw_delay_ms`, `auto_pay_max_bps`. Pausing blocks
+`Open` only: deposits, withdrawals, settlement and refunds always work, so
+funds can always leave.
 
 ### 4.5 Invariants to test
 
@@ -192,7 +201,8 @@ settlement and refunds always work, so funds can always leave.
 | `src/protocol/settings.ts` | Settings launch, propose, apply, decode. |
 | `src/oracle/` | `PriceSource` (Binance spot, simulated), price history, message signing. |
 | `src/service/chain.ts` | Pending overlay: spent and created outputs of unconfirmed transactions. |
-| `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle and refund in batches). |
+| `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle and refund in batches, pay the withdrawal requests that are due). |
+| `src/service/performance.ts` | The vault's record: share price samples, the yearly figure, the last day of trades. |
 | `src/service/api.ts` | HTTP + SSE server. |
 | `src/service/run.ts` | Start-up: connect, deploy on a devnet, publish `API_URL`. |
 | `src/node.ts`, `src/cli.ts` | Environment, deployment file, commands. |
@@ -201,7 +211,8 @@ settlement and refunds always work, so funds can always leave.
 
 ### 5.2 Transactions
 
-`initMarket`, `faucet`, `vaultDeposit`, `vaultWithdraw`, `accountFund`,
+`initMarket`, `faucet`, `vaultDeposit`, `vaultRequest`, `vaultClaim` (batch),
+`vaultCancel`, `accountFund`,
 `accountWithdraw`, `open` (from a wallet or from an account), `settle` (batch),
 `refund` (batch), `deployReferenceScripts`. Scripts are attached through
 reference scripts once deployed, inline before that.
@@ -256,7 +267,9 @@ GET  /v1/config            -> {
   account: { address, scriptHash },
   settings:{ address, policyId, paused: boolean },
   params:  { payoutMinBps, payoutMaxBps, minStake, maxStake, maxExposureBps,
-             minLeadMs, maxDurationMs, maxQuoteAgeMs, refundDelayMs },
+             minLeadMs, maxDurationMs, maxQuoteAgeMs, refundDelayMs,
+             withdrawDelayMs, autoPayMaxBps },
+  withdrawWaitMs: number,             // from asking to leave the vault to being paid, at most
   feeds:   [{ id: "ADA/USD", name, group: "Crypto", decimals, payoutBps }],
   durations: [{ seconds: 180, cutoff: 90 }, { seconds: 300, cutoff: 90 }, { seconds: 900, cutoff: 120 }],
   quoteHoldMs: number,                // how long a wallet-signed quote is held
@@ -268,7 +281,9 @@ GET  /v1/stream?owner=<keyHash>       (text/event-stream)
   event: price     data: { feed, price, t }
   event: position  data: Position      // every state change of the owner's positions
   event: balance   data: Balance       // after any change of the owner's funds
-  event: vault     data: Vault
+  event: vault     data: Vault         // the listener's own when it holds shares or
+                                       //   requests (address set), else the shared one
+  event: withdrawal data: { id, shares, amount, txHash }   // the owner's request was paid
 
 GET  /v1/prices?feed=<id>&seconds=<n> -> { feed, points: [[t, price], ...] }
   // n up to 21,600: the six hours the chart can be dragged back through
@@ -294,8 +309,17 @@ GET  /v1/positions?owner=<keyHash>    -> { open: Position[], closed: Position[] 
   }
 
 GET  /v1/vault?address=<addr>         -> Vault
-  Vault = { liquid, reserved, nav, shares, sharePrice: number, openPositions: number,
-            exposureBps: number, yourShares: string, yourValue: string }
+  Vault = { address: string | null,   // whose share this is
+            liquid, reserved, nav, shares,
+            sharePrice: number,        // nav / shares: reported, nothing is paid at it
+            entryPrice: number,        // what a deposit pays per share
+            exitPrice: number,         // what a withdrawal is paid per share
+            autoPay: boolean,          // a due request is paid without its owner right now
+            openPositions: number, exposureBps: number,
+            performance: { since, sharePriceThen, change, apy: number | null } | null,
+            day: { trades: number, staked, kept, paid },    // trades ended in the last 24 h
+            yourShares: string, yourValue: string,          // at the exit price
+            requests: [{ id, shares, value, claimableAt, state: "waiting" | "due" }] }
 
 POST /v1/faucet   { address }         -> { txHash, tusd, ada }
   Operator-paid: mints test tUSD to the address and, where configured, sends
@@ -304,7 +328,8 @@ POST /v1/faucet   { address }         -> { txHash, tusd, ada }
 Wallet-signed transactions (owner actions and trades without one tap):
 
 POST /v1/tx/build {
-  action: "account.fund" | "account.withdraw" | "vault.deposit" | "vault.withdraw" | "trade",
+  action: "account.fund" | "account.withdraw" | "vault.deposit" | "vault.withdraw"
+        | "vault.cancel" | "vault.claim" | "trade",
   params: { ... },                    // per action, below
   wallet: { changeAddress, utxos?: string[] }   // CIP-30 shapes (hex); without utxos
                                                 //   the service reads the address itself
@@ -316,7 +341,11 @@ POST /v1/tx/submit { id, witnessSet?: string, signatures?: [{ vkey, signature }]
   account.withdraw { amount }                      // "all" allowed
   vault.deposit    { amount, fromAccount? }        // fromAccount of amount comes out of the
                                                    // trading account, the rest from the wallet
-  vault.withdraw   { shares }
+  vault.withdraw   { shares }                      // a withdrawal request: paid by the keeper
+                                                   // from summary.claimableAt on
+  vault.cancel     { request }                     // a request's id: the shares come back
+  vault.claim      { request }                     // paid now, signed by its owner;
+                                                   // 409 NOT_DUE before its time
   trade            { feed, side, stake, duration } // price locked at build, held quoteHoldMs
 
 One-tap trades (signed by the trading key, no wallet):
@@ -384,7 +413,8 @@ service reachable it runs on a built-in simulation and says so on screen.
 Screens (the design canvas is the reference for layout, copy and states):
 Welcome and connect; Trade (chart, ticket, open positions, history); One tap
 setup; Wallet with deposit and withdraw between wallet and trading account;
-test faucet; Vault with deposit and withdraw; trade details with both
+test faucet; Vault with its record (APY, the last day), deposit, withdrawal
+requests and their countdown; trade details with both
 transactions; Account. Desktop and phone layouts.
 
 Wallets: CIP-30 (`window.cardano.*`) and a wallet in the browser (an Ed25519
@@ -424,7 +454,9 @@ just -f off-chain/Justfile pause | unpause
 2. SDK codecs and maths with unit tests against vectors from the Aiken tests.
 3. `Tick` transactions and the devnet end-to-end test: deploy, faucet, LP
    deposit, fund account, one-tap trades chained in one block, settle a win, a
-   loss and a tie, refund, pause, LP withdraw.
+   loss and a tie, refund, pause, and an LP leaving: request, a payment refused
+   as too early, cancel, a request only its owner can have paid while much is
+   at stake, request again, paid after the notice.
 4. Oracle, chain overlay, API, keeper.
 5. Frontend against the API contract above.
 6. Preprod deployment; README with addresses and policy IDs.

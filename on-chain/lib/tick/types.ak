@@ -38,6 +38,18 @@ pub type Position {
   reserve: Int,
 }
 
+/// A liquidity provider's notice that shares are leaving the vault.
+pub type Withdrawal {
+  /// Who may cancel it.
+  owner: VerificationKeyHash,
+  /// Where the stablecoin goes when it is paid.
+  payout: Payout,
+  /// The LP shares locked next to this datum.
+  shares: Int,
+  /// From this time on anyone may pay it.
+  claimable_at: Int,
+}
+
 /// The datum of every UTxO at the market script.
 pub type MarketDatum {
   /// The one vault UTxO, marked by the state token. `reserved` is the sum of
@@ -45,6 +57,8 @@ pub type MarketDatum {
   VaultState { shares: Int, reserved: Int }
   /// An open position, marked by a position token.
   PositionState { position: Position }
+  /// Shares waiting to be redeemed, marked by a request token.
+  WithdrawalState { withdrawal: Withdrawal }
 }
 
 /// A price the oracle signed for one feed at one time.
@@ -58,16 +72,26 @@ pub type SignedPrice {
 /// Spend redeemers of the market script. Every vault action names the index
 /// of the output that continues the vault.
 pub type MarketAction {
+  /// Buy shares at the entry price.
   Deposit { vault_out: Int }
-  Withdraw { vault_out: Int }
+  /// Pay the withdrawal requests among the inputs, each at the exit price.
+  /// Payouts are the outputs from `payouts_from` on, one per request, in
+  /// input order.
+  Withdraw { vault_out: Int, payouts_from: Int }
   Open { vault_out: Int, position_out: Int }
   /// Close positions against signed expiry prices. Payouts are the outputs
   /// from `payouts_from` on, one per paid position, in input order.
   Settle { vault_out: Int, payouts_from: Int, prices: List<SignedPrice> }
   /// Close positions the oracle never priced, once the refund delay passed.
   Refund { vault_out: Int, payouts_from: Int }
-  /// The redeemer of a position input: the vault action decides.
+  /// The redeemer of a position input or of a withdrawal request input: the
+  /// vault action decides.
   Close
+  /// Lock shares in a withdrawal request, payable after the delay.
+  Request { vault_out: Int, request_out: Int }
+  /// Take back the withdrawal requests among the inputs, each signed for by
+  /// its owner.
+  Cancel { vault_out: Int }
 }
 
 pub type MintAction {
@@ -111,4 +135,9 @@ pub type Params {
   max_quote_age_ms: Int,
   /// How long after expiry a position without a price can be refunded.
   refund_delay_ms: Int,
+  /// The least time between a withdrawal request and its payment.
+  withdraw_delay_ms: Int,
+  /// A due request is paid without its owner's signature only while at most
+  /// this part of the vault is set aside for open positions.
+  auto_pay_max_bps: Int,
 }

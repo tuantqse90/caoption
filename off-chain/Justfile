@@ -58,10 +58,12 @@ unpause: _install
 
 # Play a whole session against a running service, over its API only: a new
 # wallet takes from the faucet, funds a trading account, places <trades>
-# one-tap trades, waits for them to settle and withdraws. Uses API_URL from
-# ../.env unless a <url> is given.
-smoke url="" trades="3": _install
-    npm run --silent start -- smoke "{{url}}" "{{trades}}"
+# one-tap trades, waits for them to settle and withdraws; then it deposits
+# into the vault, asks to withdraw, cancels and asks again. With `wait` it
+# stays until the keeper has paid that request, however long the notice is.
+# Uses API_URL from ../.env unless a <url> is given.
+smoke url="" trades="3" wait="": _install
+    npm run --silent start -- smoke "{{url}}" "{{trades}}" "{{wait}}"
 
 # Remove build output, and the service's connection details from ../.env.
 clean:

@@ -15,7 +15,7 @@ import { smoke } from "./smoke.js";
 //   npx tsx src/cli.ts deploy [tUSD]     launch an instance, seed its vault
 //   npx tsx src/cli.ts pause | unpause   propose + apply the pause switch
 //   npx tsx src/cli.ts serve             run the operator service
-//   npx tsx src/cli.ts smoke [url] [n]   play a session against a running service
+//   npx tsx src/cli.ts smoke [url] [n] [wait]   play a session against a running service
 
 const TUSD = 1_000_000n;
 const log = (line: string) => console.log(line);
@@ -172,11 +172,14 @@ async function main(): Promise<void> {
     case "smoke": {
       loadEnv(); // for API_URL in the shared ../.env
       const url = (args[0] || process.env.API_URL || "").trim() || "http://127.0.0.1:8787";
-      return smoke(url.replace(/\/+$/, ""), { trades: args[1] ? Number(args[1]) : undefined });
+      return smoke(url.replace(/\/+$/, ""), {
+        trades: args[1] ? Number(args[1]) : undefined,
+        wait: args[2] === "wait" ? true : undefined,
+      });
     }
     default:
       console.error(`Unknown command: ${command}`);
-      console.error("Commands: status | keygen | deploy [tUSD] | pause | unpause | serve | smoke [url] [trades]");
+      console.error("Commands: status | keygen | deploy [tUSD] | pause | unpause | serve | smoke [url] [trades] [wait]");
       process.exit(1);
   }
 }

@@ -1,22 +1,23 @@
-//// Tests of the market rules: the vault's five actions, the position input,
-//// and the mint policy. Each attack has its own failing transaction.
+//// Tests of the market rules: the vault's seven actions, the position input,
+//// the withdrawal request input, and the mint policy. Each attack has its own
+//// failing transaction.
 
 use aiken/collection/list
 use aiken/interval
 use cardano/assets
-use cardano/transaction.{InlineDatum, Output, Transaction, placeholder}
+use cardano/transaction.{InlineDatum, Input, Output, Transaction, placeholder}
 use tick/fixtures.{
   account_address, config, expiry, higher, input, lands_by, market_address,
   market_hash, opened_at, oracle_hash, owner, params, position, position_output,
-  price_above, price_below, price_equal, ref, reserve, settings, stable_name,
-  stable_output, stable_policy, stake, to_account, to_wallet, tx_between, vault,
-  wallet,
+  price_above, price_below, price_equal, ref, request_output, reserve, settings,
+  stable_name, stable_output, stable_policy, stake, to_account, to_wallet,
+  tx_between, vault, wallet, withdrawal,
 }
-use tick/market.{position_name, share_name, vault_name}
+use tick/market.{position_name, request_name, share_name, vault_name}
 use tick/types.{
-  Close, Deposit, Follow, Higher, Init, Lower, MarketAction, MarketDatum, Open,
-  Params, Payout, Position, PositionState, Refund, Settle, SignedPrice,
-  VaultState, Withdraw,
+  Cancel, Close, Deposit, Follow, Higher, Init, Lower, MarketAction, MarketDatum,
+  Open, Params, Payout, Position, PositionState, Refund, Request, Settle,
+  SignedPrice, VaultState, Withdraw, Withdrawal, WithdrawalState,
 }
 
 fn minting(tx: Transaction, name: ByteArray, quantity: Int) -> Transaction {
@@ -97,8 +98,17 @@ test minting_follows_the_vault() {
 
 // -------------------------------------------------------------------- deposit
 
+const liquid = 1_000_000_000
+
+const shares = 1_000_000_000
+
 fn deposit_tx(before: Output, after: Output, issued: Int) -> Transaction {
-  Transaction { ..placeholder, inputs: [input(0, before)], outputs: [after] }
+  Transaction {
+    ..placeholder,
+    inputs: [input(0, before)],
+    reference_inputs: [settings(params())],
+    outputs: [after],
+  }
     |> minting(share_name, issued)
 }
 
@@ -111,29 +121,56 @@ test first_deposit() {
   )
 }
 
-test deposit_at_nav() {
-  // NAV 1,200 for 1,000 shares: 120 buys 100 shares.
-  let before = vault(1_100_000_000, 1_000_000_000, 100_000_000)
+test deposit_with_nothing_open_is_at_the_share_price() {
+  // 1,200 free for 1,000 shares and no trade open: 120 buys 100 shares.
+  let before = vault(1_200_000_000, 1_000_000_000, 0)
+  run_vault(
+    before,
+    Deposit { vault_out: 0 },
+    deposit_tx(before, vault(1_320_000_000, 1_100_000_000, 0), 100_000_000),
+  )
+}
+
+test deposit_at_the_entry_price() {
+  // 1,100 free and 70 set aside, at a lowest payout of 70%: the open stakes
+  // are at most 100, so the entry price counts 1,270 for 1,000 shares, and
+  // 127 buys 100 shares.
+  let before = vault(1_100_000_000, 1_000_000_000, 70_000_000)
   run_vault(
     before,
     Deposit { vault_out: 0 },
     deposit_tx(
       before,
-      vault(1_220_000_000, 1_100_000_000, 100_000_000),
+      vault(1_227_000_000, 1_100_000_000, 70_000_000),
       100_000_000,
     ),
   )
 }
 
-test deposit_cannot_mint_above_nav() {
-  let before = vault(1_100_000_000, 1_000_000_000, 100_000_000)
+test deposit_cannot_mint_above_the_entry_price() {
+  let before = vault(1_100_000_000, 1_000_000_000, 70_000_000)
   !run_vault(
     before,
     Deposit { vault_out: 0 },
     deposit_tx(
       before,
-      vault(1_220_000_000, 1_100_000_001, 100_000_000),
+      vault(1_227_000_000, 1_100_000_001, 70_000_000),
       100_000_001,
+    ),
+  )
+}
+
+test deposit_cannot_buy_at_the_share_price_while_positions_are_open() {
+  // At 1,170 for 1,000 shares, 127 would buy 108.5 shares: the depositor
+  // would own a part of stakes the vault is about to win.
+  let before = vault(1_100_000_000, 1_000_000_000, 70_000_000)
+  !run_vault(
+    before,
+    Deposit { vault_out: 0 },
+    deposit_tx(
+      before,
+      vault(1_227_000_000, 1_108_547_008, 70_000_000),
+      108_547_008,
     ),
   )
 }
@@ -155,6 +192,15 @@ test deposit_cannot_touch_reserved() {
     Deposit { vault_out: 0 },
     deposit_tx(before, vault(1_100_000_000, 1_090_909_090, 0), 90_909_090),
   )
+}
+
+test deposit_reads_the_settings() fail {
+  let before = vault(0, 0, 0)
+  let tx = Transaction {
+    ..deposit_tx(before, vault(500_000_000, 500_000_000, 0), 500_000_000),
+    reference_inputs: [],
+  }
+  run_vault(before, Deposit { vault_out: 0 }, tx)
 }
 
 test vault_holds_no_foreign_token() fail {
@@ -197,83 +243,632 @@ test a_vault_datum_without_the_state_token_is_not_the_vault() fail {
   )
 }
 
+// -------------------------------------------------------------------- request
+
+/// The shares of the request in these tests, and when it is due: the whole
+/// delay after the last moment the requesting transaction can land.
+const requested = 100_000_000
+
+const due = 1_800_001_860_000
+
+fn request_tx(after: Output, request: Output) -> Transaction {
+  Transaction {
+    ..tx_between(opened_at, lands_by),
+    inputs: [input(0, vault(liquid, shares, 0))],
+    reference_inputs: [settings(params())],
+    outputs: [after, request],
+  }
+    |> minting(request_name, 1)
+}
+
+fn run_request(tx: Transaction) -> Bool {
+  run_vault(
+    vault(liquid, shares, 0),
+    Request { vault_out: 0, request_out: 1 },
+    tx,
+  )
+}
+
+test request_locks_shares_for_the_delay() {
+  due == lands_by + 1_800_000 && run_request(
+    request_tx(
+      vault(liquid, shares, 0),
+      request_output(withdrawal(requested, due)),
+    ),
+  )
+}
+
+test request_cannot_be_due_sooner() {
+  !run_request(
+    request_tx(
+      vault(liquid, shares, 0),
+      request_output(withdrawal(requested, due - 1)),
+    ),
+  )
+}
+
+test request_counts_the_delay_from_the_end_of_its_validity() {
+  // The transaction may land a minute later than the request allows for.
+  let tx = Transaction {
+    ..request_tx(
+      vault(liquid, shares, 0),
+      request_output(withdrawal(requested, due)),
+    ),
+    validity_range: interval.between(opened_at, lands_by + 60_000),
+  }
+  !run_request(tx)
+}
+
+test request_needs_an_end_of_validity() fail {
+  let tx = Transaction {
+    ..request_tx(
+      vault(liquid, shares, 0),
+      request_output(withdrawal(requested, due)),
+    ),
+    validity_range: interval.after(opened_at),
+  }
+  run_request(tx)
+}
+
+test request_holds_exactly_its_shares() {
+  // The datum says 100 shares; the output holds 99, or 101.
+  let honest = request_output(withdrawal(requested, due))
+  let short = Output {
+    ..honest,
+    value: honest.value |> assets.add(market_hash, share_name, -1_000_000),
+  }
+  let long = Output {
+    ..honest,
+    value: honest.value |> assets.add(market_hash, share_name, 1_000_000),
+  }
+  and {
+    !run_request(request_tx(vault(liquid, shares, 0), short)),
+    !run_request(request_tx(vault(liquid, shares, 0), long)),
+  }
+}
+
+test request_holds_its_marker() {
+  // The marker is minted and kept by the requester instead.
+  let honest = request_output(withdrawal(requested, due))
+  let bare = Output {
+    ..honest,
+    value: honest.value |> assets.add(market_hash, request_name, -1),
+  }
+  !run_request(request_tx(vault(liquid, shares, 0), bare))
+}
+
+test request_mints_one_marker_and_nothing_else() {
+  let tx = request_tx(
+    vault(liquid, shares, 0),
+    request_output(withdrawal(requested, due)),
+  )
+  let two = tx |> minting(request_name, 2)
+  let with_shares = Transaction {
+    ..tx,
+    mint: assets.from_asset(market_hash, request_name, 1)
+      |> assets.add(market_hash, share_name, 1_000_000),
+  }
+  !run_request(two) && !run_request(with_shares)
+}
+
+test request_cannot_move_the_vault() {
+  and {
+    !run_request(
+      request_tx(
+        vault(liquid - 1, shares, 0),
+        request_output(withdrawal(requested, due)),
+      ),
+    ),
+    !run_request(
+      request_tx(
+        vault(liquid, shares - requested, 0),
+        request_output(withdrawal(requested, due)),
+      ),
+    ),
+  }
+}
+
+test request_is_at_the_script() {
+  let elsewhere = Output {
+    ..request_output(withdrawal(requested, due)),
+    address: wallet(owner),
+  }
+  !run_request(request_tx(vault(liquid, shares, 0), elsewhere))
+}
+
+test request_cannot_be_paid_out_at_the_script() {
+  let looped = Withdrawal {
+    ..withdrawal(requested, due),
+    payout: Payout { address: market_address(), datum: None },
+  }
+  !run_request(request_tx(vault(liquid, shares, 0), request_output(looped)))
+}
+
+test request_has_a_least_size() {
+  !run_request(
+    request_tx(
+      vault(liquid, shares, 0),
+      request_output(withdrawal(999_999, due)),
+    ),
+  )
+}
+
 // ------------------------------------------------------------------- withdraw
 
-fn withdraw_tx(before: Output, after: Output, burnt: Int) -> Transaction {
-  Transaction { ..placeholder, inputs: [input(0, before)], outputs: [after] }
-    |> minting(share_name, -burnt)
+fn request_inputs(requests: List<Withdrawal>) -> List<Input> {
+  list.indexed_map(
+    requests,
+    fn(index, request) { input(index + 1, request_output(request)) },
+  )
 }
 
-test withdraw_at_nav() {
-  // NAV 1,200 for 1,000 shares: 100 shares redeem 120.
-  let before = vault(1_100_000_000, 1_000_000_000, 100_000_000)
-  run_vault(
+/// Pay `requests`, from the moment the test request is due, signed by their
+/// owner.
+fn pay_tx(
+  before: Output,
+  requests: List<Withdrawal>,
+  outputs: List<Output>,
+  burnt: Int,
+) -> Transaction {
+  Transaction {
+    ..tx_between(due, due + 120_000),
+    inputs: [input(0, before), ..request_inputs(requests)],
+    reference_inputs: [settings(params())],
+    extra_signatories: [owner],
+    outputs,
+    mint: assets.from_asset(market_hash, share_name, -burnt)
+      |> assets.add(market_hash, request_name, -list.length(requests)),
+  }
+}
+
+fn pay() -> MarketAction {
+  Withdraw { vault_out: 0, payouts_from: 1 }
+}
+
+/// 1,100 free and 100 set aside for 1,000 shares: the share price is 1.20,
+/// the exit price 1.10.
+fn busy_vault() -> Output {
+  vault(1_100_000_000, 1_000_000_000, 100_000_000)
+}
+
+test pay_a_request_at_the_exit_price() {
+  // 100 shares redeem 110: their part of what is free.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+    requested,
+  )
+  run_vault(busy_vault(), pay(), tx)
+}
+
+/// 1,000 free and 10 set aside for 1,000 shares: 1% of the vault is at stake,
+/// the most at which anyone may pay a due request.
+fn quiet_vault() -> Output {
+  vault(1_000_000_000, 1_000_000_000, 10_000_000)
+}
+
+fn unsigned(tx: Transaction) -> Transaction {
+  Transaction { ..tx, extra_signatories: [fixtures.stranger] }
+}
+
+test anyone_pays_a_due_request_while_little_is_at_stake() {
+  let tx = pay_tx(
+    quiet_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(900_000_000, 900_000_000, 10_000_000),
+      stable_output(wallet(owner), 100_000_000),
+    ],
+    requested,
+  )
+  run_vault(quiet_vault(), pay(), unsigned(tx))
+}
+
+test only_the_owner_takes_the_exit_price_while_more_is_at_stake() fail {
+  // 1.1% of the vault is set aside. Someone else pays the request out at
+  // 98.9% of its share price.
+  let before = vault(989_000_000, 1_000_000_000, 11_000_000)
+  let tx = pay_tx(
     before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(
-      before,
+    [withdrawal(requested, due)],
+    [
+      vault(890_100_000, 900_000_000, 11_000_000),
+      stable_output(wallet(owner), 98_900_000),
+    ],
+    requested,
+  )
+  run_vault(before, pay(), unsigned(tx))
+}
+
+test the_owner_takes_the_exit_price_at_any_time() {
+  let before = vault(989_000_000, 1_000_000_000, 11_000_000)
+  let tx = pay_tx(
+    before,
+    [withdrawal(requested, due)],
+    [
+      vault(890_100_000, 900_000_000, 11_000_000),
+      stable_output(wallet(owner), 98_900_000),
+    ],
+    requested,
+  )
+  run_vault(before, pay(), tx)
+}
+
+test paying_reads_the_settings() fail {
+  let tx = pay_tx(
+    quiet_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(900_000_000, 900_000_000, 10_000_000),
+      stable_output(wallet(owner), 100_000_000),
+    ],
+    requested,
+  )
+  run_vault(quiet_vault(), pay(), Transaction { ..tx, reference_inputs: [] })
+}
+
+test pay_cannot_take_from_what_is_set_aside() {
+  // 120 leaves the vault, as if the open positions were already won.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
       vault(980_000_000, 900_000_000, 100_000_000),
-      100_000_000,
+      stable_output(wallet(owner), 120_000_000),
+    ],
+    requested,
+  )
+  !run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_cannot_keep_part_of_it_in_the_vault() {
+  // The vault gives up less than the request's part.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(1_000_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+    requested,
+  )
+  !run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_cannot_short_the_owner() fail {
+  // The vault pays 110, the owner's output holds one unit less.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 109_999_999),
+    ],
+    requested,
+  )
+  run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_goes_to_the_request_s_payout() fail {
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(fixtures.stranger), 110_000_000),
+    ],
+    requested,
+  )
+  run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_not_before_it_is_due() fail {
+  let tx = Transaction {
+    ..pay_tx(
+      busy_vault(),
+      [withdrawal(requested, due)],
+      [
+        vault(990_000_000, 900_000_000, 100_000_000),
+        stable_output(wallet(owner), 110_000_000),
+      ],
+      requested,
     ),
-  )
+    validity_range: interval.between(due - 1, due + 120_000),
+  }
+  run_vault(busy_vault(), pay(), tx)
 }
 
-test withdraw_cannot_take_more_than_nav() {
-  let before = vault(1_100_000_000, 1_000_000_000, 100_000_000)
-  !run_vault(
-    before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(
-      before,
-      vault(979_999_999, 900_000_000, 100_000_000),
-      100_000_000,
+test pay_needs_a_start_of_validity() fail {
+  // A transaction valid "at any time until" proves nothing about now.
+  let tx = Transaction {
+    ..pay_tx(
+      busy_vault(),
+      [withdrawal(requested, due)],
+      [
+        vault(990_000_000, 900_000_000, 100_000_000),
+        stable_output(wallet(owner), 110_000_000),
+      ],
+      requested,
     ),
+    validity_range: interval.before(due + 120_000),
+  }
+  run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_two_requests_in_one_transaction() {
+  // 100 and 50 shares redeem 110 and 55, both at the price before.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due), withdrawal(50_000_000, due - 60_000)],
+    [
+      vault(935_000_000, 850_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+      stable_output(wallet(owner), 55_000_000),
+    ],
+    150_000_000,
+  )
+  run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_two_requests_needs_two_outputs() fail {
+  // One output of 165 is offered for both.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due), withdrawal(50_000_000, due)],
+    [
+      vault(935_000_000, 850_000_000, 100_000_000),
+      stable_output(wallet(owner), 165_000_000),
+    ],
+    150_000_000,
+  )
+  run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_burns_every_share_of_the_request() {
+  // 100 shares are redeemed, 90 are burnt: 10 would stay in circulation
+  // with nothing behind them.
+  let tx = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 910_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+    90_000_000,
+  )
+  !run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_burns_the_marker() {
+  // The marker would leave the script and could dress up a forged request.
+  let honest = pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+    requested,
+  )
+  !run_vault(busy_vault(), pay(), honest |> minting(share_name, -requested))
+}
+
+test withdraw_without_a_request_is_refused() {
+  // Shares from a wallet, burnt for their part at once: the old withdrawal.
+  let tx = Transaction {
+    ..tx_between(due, due + 120_000),
+    inputs: [input(0, busy_vault())],
+    reference_inputs: [settings(params())],
+    extra_signatories: [owner],
+    outputs: [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+  }
+    |> minting(share_name, -requested)
+  !run_vault(busy_vault(), pay(), tx)
+}
+
+test pay_the_last_shares_when_nothing_is_at_risk() {
+  let before = vault(liquid, shares, 0)
+  let tx = pay_tx(
+    before,
+    [withdrawal(shares, due)],
+    [vault(0, 0, 0), stable_output(wallet(owner), liquid)],
+    shares,
+  )
+  run_vault(before, pay(), tx)
+}
+
+test pay_cannot_empty_the_shares_while_positions_are_open() {
+  // All shares leave with what is free; the reserve would later settle into
+  // a vault nobody owns.
+  let before = vault(liquid, shares, 8_000_000)
+  let tx = pay_tx(
+    before,
+    [withdrawal(shares, due)],
+    [vault(0, 0, 8_000_000), stable_output(wallet(owner), liquid)],
+    shares,
+  )
+  !run_vault(before, pay(), tx)
+}
+
+test pay_cannot_leave_a_dust_supply() {
+  let before = vault(liquid, shares, 0)
+  let tx = pay_tx(
+    before,
+    [withdrawal(999_000_001, due)],
+    [vault(999_999, 999_999, 0), stable_output(wallet(owner), 999_000_001)],
+    999_000_001,
+  )
+  !run_vault(before, pay(), tx)
+}
+
+test pay_nothing_burns_nothing() fail {
+  // Nothing is free: the shares would be burnt for an empty payout.
+  let before = vault(0, shares, 100_000_000)
+  let tx = pay_tx(
+    before,
+    [withdrawal(requested, due)],
+    [vault(0, shares - requested, 100_000_000), stable_output(wallet(owner), 0)],
+    requested,
+  )
+  run_vault(before, pay(), tx)
+}
+
+// --------------------------------------------------------------------- cancel
+
+fn cancel_tx(
+  after: Output,
+  requests: List<Withdrawal>,
+  signers: List<ByteArray>,
+) -> Transaction {
+  Transaction {
+    ..placeholder,
+    inputs: [input(0, busy_vault()), ..request_inputs(requests)],
+    outputs: [after],
+    extra_signatories: signers,
+  }
+    |> minting(request_name, -list.length(requests))
+}
+
+fn cancel() -> MarketAction {
+  Cancel { vault_out: 0 }
+}
+
+test cancel_by_the_owner() {
+  // Before it is due, or after: the shares go back to whoever the owner says.
+  let tx = cancel_tx(busy_vault(), [withdrawal(requested, due)], [owner])
+  run_vault(busy_vault(), cancel(), tx)
+}
+
+test cancel_by_a_stranger() fail {
+  let tx = cancel_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [fixtures.stranger],
+  )
+  run_vault(busy_vault(), cancel(), tx)
+}
+
+test cancel_needs_every_owner() fail {
+  let other = Withdrawal {
+    ..withdrawal(requested, due),
+    owner: fixtures.session,
+  }
+  let tx = cancel_tx(busy_vault(), [withdrawal(requested, due), other], [owner])
+  run_vault(busy_vault(), cancel(), tx)
+}
+
+test cancel_cannot_move_the_vault() {
+  let tx = cancel_tx(
+    vault(1_090_000_000, 1_000_000_000, 100_000_000),
+    [withdrawal(requested, due)],
+    [owner],
+  )
+  !run_vault(busy_vault(), cancel(), tx)
+}
+
+test cancel_burns_the_marker_and_nothing_else() {
+  let tx = cancel_tx(busy_vault(), [withdrawal(requested, due)], [owner])
+  let kept = Transaction { ..tx, mint: assets.zero }
+  let with_shares = Transaction {
+    ..tx,
+    mint: assets.from_asset(market_hash, request_name, -1)
+      |> assets.add(market_hash, share_name, 1_000_000),
+  }
+  and {
+    !run_vault(busy_vault(), cancel(), kept),
+    !run_vault(busy_vault(), cancel(), with_shares),
+  }
+}
+
+test cancel_needs_a_request() {
+  let tx = cancel_tx(busy_vault(), [], [owner])
+  !run_vault(busy_vault(), cancel(), tx)
+}
+
+// -------------------------------------------------------------- request input
+
+/// Run the request input (reference 1) of `tx` with `action`.
+fn run_request_input(action: MarketAction, tx: Transaction) -> Bool {
+  let datum: MarketDatum = WithdrawalState {
+    withdrawal: withdrawal(requested, due),
+  }
+  market.spend(config(), Some(datum), action, ref(1), tx)
+}
+
+fn honest_pay_tx() -> Transaction {
+  pay_tx(
+    busy_vault(),
+    [withdrawal(requested, due)],
+    [
+      vault(990_000_000, 900_000_000, 100_000_000),
+      stable_output(wallet(owner), 110_000_000),
+    ],
+    requested,
   )
 }
 
-test withdraw_burns_what_the_datum_says() {
-  let before = vault(1_000_000_000, 1_000_000_000, 0)
-  !run_vault(
-    before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(before, vault(900_000_000, 900_000_000, 0), 1),
+test request_input_is_spent_with_the_vault() {
+  run_request_input(Close, honest_pay_tx())
+}
+
+test request_input_cannot_be_spent_without_the_vault() {
+  // The shares and the marker are taken with no vault in the transaction.
+  let tx = Transaction {
+    ..tx_between(due, due + 120_000),
+    inputs: [input(1, request_output(withdrawal(requested, due)))],
+    outputs: [stable_output(wallet(fixtures.stranger), 0)],
+  }
+    |> minting(request_name, -1)
+  !run_request_input(Close, tx)
+}
+
+test request_input_cannot_ride_along_a_deposit() {
+  // The vault is spent with a deposit, which burns no marker: the request
+  // input refuses, so its shares cannot be taken on the side.
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [
+      input(0, busy_vault()),
+      input(1, request_output(withdrawal(requested, due))),
+    ],
+    reference_inputs: [settings(params())],
+    outputs: [vault(1_227_000_000, 1_100_000_000, 100_000_000)],
+  }
+    |> minting(share_name, 100_000_000)
+  !run_request_input(Close, tx)
+}
+
+test request_input_takes_only_the_close_redeemer() {
+  !run_request_input(cancel(), honest_pay_tx()) && !run_request_input(
+    pay(),
+    honest_pay_tx(),
   )
 }
 
-test withdraw_everything_when_nothing_is_at_risk() {
-  let before = vault(1_000_000_000, 1_000_000_000, 0)
-  run_vault(
-    before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(before, vault(0, 0, 0), 1_000_000_000),
-  )
-}
-
-test withdraw_cannot_empty_shares_while_positions_are_open() {
-  // All shares leave with the liquid part; the reserve would later settle
-  // into a vault nobody owns.
-  let before = vault(1_000_000_000, 1_000_000_000, 8_000_000)
-  !run_vault(
-    before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(before, vault(0, 0, 8_000_000), 1_000_000_000),
-  )
-}
-
-test withdraw_cannot_leave_a_dust_supply() {
-  let before = vault(1_000_000_000, 1_000_000_000, 0)
-  !run_vault(
-    before,
-    Withdraw { vault_out: 0 },
-    withdraw_tx(before, vault(999_999, 999_999, 0), 999_000_001),
-  )
+test a_deposit_cannot_burn_a_marker() {
+  // The same transaction from the vault's side: a deposit fixes its mint.
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [
+      input(0, busy_vault()),
+      input(1, request_output(withdrawal(requested, due))),
+    ],
+    reference_inputs: [settings(params())],
+    outputs: [vault(1_227_000_000, 1_100_000_000, 100_000_000)],
+    mint: assets.from_asset(market_hash, share_name, 100_000_000)
+      |> assets.add(market_hash, request_name, -1),
+  }
+  !run_vault(busy_vault(), Deposit { vault_out: 0 }, tx)
 }
 
 // ----------------------------------------------------------------------- open
-
-const liquid = 1_000_000_000
-
-const shares = 1_000_000_000
 
 fn open_tx(current: Params, opened: Position, after: Output) -> Transaction {
   Transaction {

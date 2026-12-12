@@ -1,7 +1,9 @@
 import { useState } from "react";
 
-import { dayTime, durationLabel } from "../lib/grid";
+import type { WithdrawalRequest } from "../api/types";
+import { clock, countdown, dayTime, durationLabel } from "../lib/grid";
 import { ada, exactAmount, formatPrice, formatUnits, parseAmount, toBig, usd } from "../lib/money";
+import { edgeRange, payoutRange, sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { depositSources } from "../store/store";
 import { AmountField, blockWait, CopyText, ErrorNote, FaucetButton, TxLink, useAction, Working } from "./common";
@@ -265,12 +267,66 @@ export function WalletScreen() {
 
 // -------------------------------------------------------------------- vault
 
+/** One withdrawal on its way out: what it is worth, when it is paid, and what can be done with it. */
+function RequestRow({ request, autoPay }: { request: WithdrawalRequest; autoPay: boolean }) {
+  const store = useStore();
+  const now = useNow(1000);
+  const { stage, run, reset } = useAction();
+  const value = toBig(request.value);
+  const due = request.state === "due" || request.claimableAt <= now;
+  return (
+    <div className="request">
+      <div className="request-main">
+        <b>{usd(value)}</b>
+        <span>{formatUnits(toBig(request.shares), 6, 2, 2)} shares</span>
+      </div>
+      <div className="request-when">
+        {!due ? (
+          <>
+            Paid by itself in <b>{countdown(request.claimableAt - now)}</b>, at about {clock(request.claimableAt)}
+          </>
+        ) : autoPay ? (
+          <>Due: being paid to your wallet</>
+        ) : (
+          <>Due. It is paid by itself once fewer trades are open, or you can take it now.</>
+        )}
+      </div>
+      {stage.kind === "working" ? (
+        <div className="request-when">Waiting for your signature</div>
+      ) : stage.kind === "sent" ? (
+        <div className="request-when">
+          Sent <TxLink hash={stage.txHash} />
+        </div>
+      ) : (
+        <div className="request-actions">
+          {due && !autoPay ? (
+            <button className="btn btn-primary btn-small" onClick={() => void run(() => store.vaultClaim(request.id, value))}>
+              Take {usd(value)} now
+            </button>
+          ) : null}
+          {!due || !autoPay ? (
+            <button className="btn btn-ghost btn-small" onClick={() => void run(() => store.vaultCancel(request.id, value))}>
+              Cancel
+            </button>
+          ) : null}
+        </div>
+      )}
+      {stage.kind === "error" ? (
+        <div className="note note-error" role="alert" onClick={reset}>
+          {stage.text}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function VaultScreen() {
   const store = useStore();
   const { vault, wallet, balance, config } = useAppState();
   const [tab, setTab] = useState<"deposit" | "withdraw">("deposit");
   const [amount, setAmount] = useState("");
   const { stage, run, reset } = useAction();
+  const now = useNow(30_000);
   if (!vault || !config) return <div className="page muted">Loading the vault</div>;
 
   const nav = toBig(vault.nav);
@@ -286,19 +342,27 @@ export function VaultScreen() {
   const sources = depositSources(parsed ?? 0n, balance);
   const cap = config.params.maxExposureBps;
   const lockedPct = nav === 0n ? 0 : Number((reserved * 10_000n) / nav) / 100;
+  const delayMs = config.params.withdrawDelayMs;
+  const autoPct = config.params.autoPayMaxBps / 100;
 
-  // Shares for a deposit, and shares to burn for a withdrawal, at today's price.
-  const minted = parsed !== null && nav > 0n && shares > 0n ? (parsed * shares) / nav : parsed ?? 0n;
-  // Within a cent of the whole share: burn every share, so none is left as dust.
-  const whole = parsed !== null && parsed <= yourValue && yourValue - parsed < 10_000n;
-  const burnt = parsed !== null && nav > 0n ? (whole ? yourShares : (parsed * shares) / nav) : 0n;
+  // A deposit buys shares at the entry price; a withdrawal is paid the exit price.
+  const minted = parsed === null ? 0n : sharesForDeposit(parsed, vault.entryPrice, shares);
+  const leaving = sharesToWithdraw(parsed ?? 0n, { liquid, shares }, { shares: yourShares, value: yourValue });
   const tooMuch = parsed !== null && (tab === "deposit" ? parsed > sources.available : parsed > yourValue);
-  const locked = tab === "withdraw" && parsed !== null && parsed > liquid;
+  const tooSmall = tab === "withdraw" && parsed !== null && parsed > 0n && !tooMuch && leaving.shares < 1_000_000n;
+  const gap = vault.entryPrice > vault.sharePrice * 1.00005 || vault.exitPrice < vault.sharePrice * 0.99995;
+
+  const performance = vault.performance;
+  const window = performance ? durationLabel(Math.max(60, (now - performance.since) / 1000)) : null;
+  const weekly = performance !== null && now - performance.since >= 6.5 * 86_400_000;
+  const day = vault.day;
+  const result = toBig(day.kept) - toBig(day.paid);
+  const waiting = vault.requests.reduce((sum, r) => sum + toBig(r.value), 0n);
 
   const submit = () => {
-    if (parsed === null || parsed <= 0n || tooMuch || locked) return;
+    if (parsed === null || parsed <= 0n || tooMuch || tooSmall) return;
     if (tab === "deposit") void run(() => store.vaultDeposit(parsed));
-    else void run(() => store.vaultWithdraw(burnt, whole ? yourValue : parsed));
+    else void run(() => store.vaultWithdraw(leaving.shares, leaving.whole ? yourValue : parsed));
   };
 
   return (
@@ -318,6 +382,24 @@ export function VaultScreen() {
           <b>{usd(nav, { cents: false })}</b>
           <small>tUSD, free and in open trades</small>
         </div>
+        {performance !== null && performance.apy === null ? (
+          // A young vault: what the share price did so far, not yet on a year.
+          <div className="tile">
+            <span>Return since launch</span>
+            <b className={performance.change >= 0 ? "up" : "down"}>{signedPct(performance.change)}</b>
+            <small>{window} of record. APY after a day of it</small>
+          </div>
+        ) : (
+          <div className="tile">
+            <span>APY</span>
+            {performance ? <b className={performance.apy! >= 0 ? "up" : "down"}>{signedPct(performance.apy!)}</b> : <b>–</b>}
+            <small>
+              {performance === null
+                ? "No record yet"
+                : `${signedPct(performance.change)} ${weekly ? "in the last 7 days" : `since launch, ${window} ago`}, on a year`}
+            </small>
+          </div>
+        )}
         <div className="tile">
           <span>Share price</span>
           <b>${vault.sharePrice.toFixed(4)}</b>
@@ -327,11 +409,6 @@ export function VaultScreen() {
           <span>Open trades</span>
           <b>{vault.openPositions}</b>
           <small>{usd(reserved, { cents: false })} set aside to pay them</small>
-        </div>
-        <div className="tile">
-          <span>Largest trade</span>
-          <b>{usd(config.params.maxStake, { cents: false })}</b>
-          <small>per trade</small>
         </div>
       </div>
 
@@ -357,131 +434,205 @@ export function VaultScreen() {
               <dt>Limit on open trades</dt>
               <dd>{(cap / 100).toFixed(0)}% of the vault</dd>
             </div>
+            <div>
+              <dt>Largest trade</dt>
+              <dd>{usd(config.params.maxStake, { cents: false })}</dd>
+            </div>
           </dl>
+
+          <h2 className="gap">Last 24 hours</h2>
+          {day.trades === 0 ? (
+            <p className="muted">No trade was settled in the last 24 hours.</p>
+          ) : (
+            <dl className="rows">
+              <div>
+                <dt>Trades settled</dt>
+                <dd>
+                  {day.trades}, {usd(day.staked)} staked
+                </dd>
+              </div>
+              <div>
+                <dt>Kept from losing trades</dt>
+                <dd>{usd(day.kept)}</dd>
+              </div>
+              <div>
+                <dt>Paid to winning trades</dt>
+                <dd>{usd(day.paid)}</dd>
+              </div>
+              <div>
+                <dt>Result for the vault</dt>
+                <dd className={result >= 0n ? "up" : "down"}>{usd(result, { signed: true })}</dd>
+              </div>
+            </dl>
+          )}
+
           <h2 className="gap">How it earns</h2>
           <p className="muted">
             When a trade opens, the vault sets aside what a win would pay, next to the trader's stake. A trader who is right takes both.
-            A trader who is wrong leaves the stake to the vault. A win pays {Math.round(config.params.payoutMinBps / 100)} to{" "}
-            {Math.round(config.params.payoutMaxBps / 100)}% of the stake, so over many trades the vault keeps the difference, and the
-            share price moves with it, up or down.
+            A trader who is wrong leaves the stake to the vault. A win pays {payoutRange(config.feeds)} of the stake, less than the stake
+            itself, so over many trades the vault keeps the difference: about {edgeRange(config.feeds)} of every $100 staked when up and
+            down are equally likely. Over a few trades it can lose. The APY above is what the share price did, not a promise.
+          </p>
+
+          <h2 className="gap">Leaving the vault</h2>
+          <p className="muted">
+            Traders count on the vault being there for the next round, so money does not leave at once. You ask to withdraw, your shares
+            wait {durationLabel(delayMs / 1000)}, and then they are paid to your wallet by themselves. That is longer than the longest
+            trade: every trade that was open when you asked is settled before you are paid. While they wait your shares still earn and
+            lose with the vault, and you can cancel.
           </p>
           <p className="muted">
-            Shares can be withdrawn at any time, up to what is free. Pausing the protocol stops new trades only: open trades still settle
-            and withdrawals still work.
+            Two prices keep this fair to the people who stay. A deposit pays the entry price, which counts every open trade as won by the
+            vault. A withdrawal is paid the exit price, your part of what is free, which counts them as lost. With no trade open both are
+            the share price. A withdrawal that is due is paid by itself while at most {autoPct.toFixed(autoPct % 1 === 0 ? 0 : 1)}% of the
+            vault is set aside; above that only you can take it, so nobody can pay you out at a price they pushed down.
           </p>
         </div>
 
-        <div className="card">
-          <h2>Your share</h2>
-          <div className="mine">
-            <b>{usd(yourValue)}</b>
-            <span>{formatUnits(yourShares, 6, 2, 2)} shares</span>
-          </div>
-          {!wallet ? (
-            <button className="btn btn-primary" onClick={() => store.open({ kind: "connect" })}>
-              Connect wallet
-            </button>
-          ) : stage.kind === "working" ? (
-            <Working />
-          ) : stage.kind === "sent" ? (
-            <div className="state">
-              <div className="state-icon state-ok">
-                <IconCheck size={30} stroke={2.4} />
+        <div className="vault-side">
+          {wallet && vault.requests.length > 0 ? (
+            <div className="card">
+              <h2>Your withdrawals</h2>
+              <div className="requests">
+                {vault.requests.map((request) => (
+                  <RequestRow key={request.id} request={request} autoPay={vault.autoPay} />
+                ))}
               </div>
-              <div className="state-title">{tab === "deposit" ? "Deposit sent" : "Withdrawal sent"}</div>
-              <div className="state-text">On chain in {blockWait(config.blockTimeMs)}.</div>
-              <TxLink hash={stage.txHash} />
-              <button
-                className="btn btn-ghost"
-                onClick={() => {
-                  setAmount("");
-                  reset();
-                }}
-              >
-                Done
-              </button>
             </div>
-          ) : (
-            <>
-              <div className="tabs2" role="tablist">
-                <button role="tab" aria-selected={tab === "deposit"} className={tab === "deposit" ? "on" : ""} onClick={() => (setTab("deposit"), setAmount(""), reset())}>
-                  Deposit
-                </button>
-                <button role="tab" aria-selected={tab === "withdraw"} className={tab === "withdraw" ? "on" : ""} onClick={() => (setTab("withdraw"), setAmount(""), reset())}>
-                  Withdraw
+          ) : null}
+          <div className="card">
+            <h2>Your share</h2>
+            <div className="mine">
+              <b>{usd(yourValue)}</b>
+              <span>{formatUnits(yourShares, 6, 2, 2)} shares</span>
+            </div>
+            {waiting > 0n ? <p className="muted">Plus {usd(waiting)} waiting to be paid out.</p> : null}
+            {!wallet ? (
+              <button className="btn btn-primary" onClick={() => store.open({ kind: "connect" })}>
+                Connect wallet
+              </button>
+            ) : stage.kind === "working" ? (
+              <Working />
+            ) : stage.kind === "sent" ? (
+              <div className="state">
+                <div className="state-icon state-ok">
+                  <IconCheck size={30} stroke={2.4} />
+                </div>
+                <div className="state-title">{tab === "deposit" ? "Deposit sent" : "Withdrawal requested"}</div>
+                <div className="state-text">
+                  {tab === "deposit"
+                    ? `On chain in ${blockWait(config.blockTimeMs)}.`
+                    : `Your shares wait in the vault and are paid to your wallet by themselves in about ${durationLabel(config.withdrawWaitMs / 1000)}. Nothing more to sign.`}
+                </div>
+                <TxLink hash={stage.txHash} />
+                <button
+                  className="btn btn-ghost"
+                  onClick={() => {
+                    setAmount("");
+                    reset();
+                  }}
+                >
+                  Done
                 </button>
               </div>
-              <AmountField
-                label="Amount"
-                value={amount}
-                onChange={(text) => {
-                  setAmount(text);
-                  if (stage.kind === "error") reset();
-                }}
-                hint={
-                  tab === "withdraw" ? (
-                    <>Your share: {usd(yourValue)}</>
-                  ) : accountTusd > 0n ? (
-                    <>
-                      Wallet {usd(walletTusd)}, trading account {usd(accountTusd)}
-                    </>
-                  ) : (
-                    <>In your wallet: {usd(walletTusd)}</>
-                  )
-                }
-                quick={[
-                  { label: "$100", value: "100" },
-                  { label: "$500", value: "500" },
-                  { label: "All", value: exactAmount(tab === "deposit" ? sources.available : yourValue) },
-                ]}
-              />
-              <dl className="rows">
-                <div>
-                  <dt>Shares</dt>
-                  <dd>{parsed !== null && parsed > 0n ? formatUnits(tab === "deposit" ? minted : burnt, 6, 2, 2) : "–"}</dd>
+            ) : (
+              <>
+                <div className="tabs2" role="tablist">
+                  <button role="tab" aria-selected={tab === "deposit"} className={tab === "deposit" ? "on" : ""} onClick={() => (setTab("deposit"), setAmount(""), reset())}>
+                    Deposit
+                  </button>
+                  <button role="tab" aria-selected={tab === "withdraw"} className={tab === "withdraw" ? "on" : ""} onClick={() => (setTab("withdraw"), setAmount(""), reset())}>
+                    Withdraw
+                  </button>
                 </div>
-                <div>
-                  <dt>Share price</dt>
-                  <dd>${vault.sharePrice.toFixed(4)}</dd>
-                </div>
-                {tab === "deposit" && parsed !== null && !tooMuch && sources.fromAccount > 0n ? (
-                  <>
-                    {sources.fromWallet > 0n ? (
-                      <div>
-                        <dt>From your wallet</dt>
-                        <dd>{usd(sources.fromWallet)}</dd>
-                      </div>
-                    ) : null}
-                    <div>
-                      <dt>From your trading account</dt>
-                      <dd>{usd(sources.fromAccount)}</dd>
-                    </div>
-                  </>
-                ) : null}
-                <div>
-                  <dt>Network fee</dt>
-                  <dd>about 0.4 ADA</dd>
-                </div>
-              </dl>
-              {tooMuch ? (
-                <ErrorNote
-                  text={
-                    tab === "withdraw"
-                      ? "That is more than your share."
-                      : accountTusd > 0n
-                        ? "Your wallet and trading account together do not hold that much tUSD."
-                        : "Your wallet does not hold that much tUSD."
+                <AmountField
+                  label="Amount"
+                  value={amount}
+                  onChange={(text) => {
+                    setAmount(text);
+                    if (stage.kind === "error") reset();
+                  }}
+                  hint={
+                    tab === "withdraw" ? (
+                      <>Your share: {usd(yourValue)}</>
+                    ) : accountTusd > 0n ? (
+                      <>
+                        Wallet {usd(walletTusd)}, trading account {usd(accountTusd)}
+                      </>
+                    ) : (
+                      <>In your wallet: {usd(walletTusd)}</>
+                    )
                   }
+                  quick={[
+                    { label: "$100", value: "100" },
+                    { label: "$500", value: "500" },
+                    { label: "All", value: exactAmount(tab === "deposit" ? sources.available : yourValue) },
+                  ]}
                 />
-              ) : null}
-              {tab === "deposit" && sources.available === 0n ? <FaucetButton compact /> : null}
-              {locked && !tooMuch ? <ErrorNote text="Part of the vault is set aside for open trades. Try a smaller amount or wait a few minutes." /> : null}
-              {stage.kind === "error" ? <ErrorNote text={stage.text} /> : null}
-              <button className="btn btn-primary" disabled={parsed === null || parsed <= 0n || tooMuch || locked} onClick={submit}>
-                {tab === "deposit" ? "Deposit" : "Withdraw"} {parsed !== null && parsed > 0n && !tooMuch ? usd(parsed) : ""}
-              </button>
-            </>
-          )}
+                <dl className="rows">
+                  <div>
+                    <dt>{tab === "deposit" ? "Shares you get" : "Shares that leave"}</dt>
+                    <dd>{parsed !== null && parsed > 0n ? formatUnits(tab === "deposit" ? minted : leaving.shares, 6, 2, 2) : "–"}</dd>
+                  </div>
+                  <div>
+                    <dt>{tab === "deposit" ? "Entry price" : "Exit price now"}</dt>
+                    <dd>${(tab === "deposit" ? vault.entryPrice : vault.exitPrice).toFixed(4)}</dd>
+                  </div>
+                  {tab === "withdraw" ? (
+                    <div>
+                      <dt>Paid to your wallet</dt>
+                      <dd>by itself, in about {durationLabel(config.withdrawWaitMs / 1000)}</dd>
+                    </div>
+                  ) : null}
+                  {tab === "deposit" && parsed !== null && !tooMuch && sources.fromAccount > 0n ? (
+                    <>
+                      {sources.fromWallet > 0n ? (
+                        <div>
+                          <dt>From your wallet</dt>
+                          <dd>{usd(sources.fromWallet)}</dd>
+                        </div>
+                      ) : null}
+                      <div>
+                        <dt>From your trading account</dt>
+                        <dd>{usd(sources.fromAccount)}</dd>
+                      </div>
+                    </>
+                  ) : null}
+                  <div>
+                    <dt>Network fee</dt>
+                    <dd>about 0.4 ADA</dd>
+                  </div>
+                </dl>
+                {gap ? (
+                  <div className="note">
+                    {tab === "deposit"
+                      ? `Trades are open, so the entry price is above the share price of $${vault.sharePrice.toFixed(4)}: a deposit does not buy a part of what they may bring. With no trade open the two are the same.`
+                      : `Trades are open, so the exit price is below the share price of $${vault.sharePrice.toFixed(4)}. You are paid the exit price of the moment you are paid, not today's.`}
+                  </div>
+                ) : tab === "withdraw" ? (
+                  <div className="note">You are paid the exit price of the moment you are paid, not today's. You can cancel while it waits.</div>
+                ) : null}
+                {tooMuch ? (
+                  <ErrorNote
+                    text={
+                      tab === "withdraw"
+                        ? "That is more than your share."
+                        : accountTusd > 0n
+                          ? "Your wallet and trading account together do not hold that much tUSD."
+                          : "Your wallet does not hold that much tUSD."
+                    }
+                  />
+                ) : null}
+                {tooSmall ? <ErrorNote text="A withdrawal is at least 1 share." /> : null}
+                {tab === "deposit" && sources.available === 0n ? <FaucetButton compact /> : null}
+                {stage.kind === "error" ? <ErrorNote text={stage.text} /> : null}
+                <button className="btn btn-primary" disabled={parsed === null || parsed <= 0n || tooMuch || tooSmall} onClick={submit}>
+                  {tab === "deposit" ? "Deposit" : "Request withdrawal of"} {parsed !== null && parsed > 0n && !tooMuch ? usd(parsed) : ""}
+                </button>
+              </>
+            )}
+          </div>
+
         </div>
       </div>
     </div>

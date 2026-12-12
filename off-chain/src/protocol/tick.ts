@@ -36,11 +36,15 @@ import {
   type SignedPrice,
   vaultDatum,
   type VaultState,
+  type Withdrawal,
+  withdrawalDatum,
 } from "./codec.js";
 import {
-  amountForShares,
+  claimAmount,
+  entryNav,
   MIN_SHARES,
   outcome,
+  quiet,
   type Result,
   resultAt,
   sharesForDeposit,
@@ -98,6 +102,17 @@ export type Chained = {
 
 export type VaultView = { utxo: Utxo; liquid: bigint; state: VaultState };
 export type PositionView = { utxo: Utxo; position: Position };
+export type RequestView = { utxo: Utxo; withdrawal: Withdrawal };
+
+/**
+ * The margin between the end of a request's validity and the start of its
+ * wait: the node rounds validity to whole slots.
+ */
+const SLOT_MARGIN_MS = 1_000;
+
+/** How often, and how far apart, a missing vault is looked for again. */
+const VAULT_READS = 6;
+const VAULT_READ_GAP_MS = 500;
 export type AccountView = { utxo: Utxo; account: Account; datum: string; tusd: bigint };
 
 /** Where the stake of a new position comes from, and so where it pays. */
@@ -204,17 +219,24 @@ export class Tick {
     return { utxo, liquid: quantity(utxo, this.scripts.tusd.unit), state: decoded.vault };
   }
 
-  /** The vault as the provider sees it. */
+  /**
+   * The vault as the provider sees it. Once the market is created the vault
+   * always exists, but an indexer that is between two blocks can miss it for
+   * a moment, so a miss is asked again a few times before it is believed.
+   */
   async fetchVault(): Promise<VaultView> {
-    const utxos = await this.provider.fetchAddressUTxOs(
-      this.scripts.market.address,
-      this.scripts.market.vaultUnit,
-    );
-    const found = utxos[0];
-    if (found === undefined) {
-      throw new Error(`Vault UTxO not found at ${this.scripts.market.address}`);
+    for (let attempt = 1; ; attempt++) {
+      const utxos = await this.provider.fetchAddressUTxOs(
+        this.scripts.market.address,
+        this.scripts.market.vaultUnit,
+      );
+      const found = utxos[0];
+      if (found !== undefined) return this.vaultView(found);
+      if (attempt >= VAULT_READS) {
+        throw new Error(`Vault UTxO not found at ${this.scripts.market.address}`);
+      }
+      await new Promise((done) => setTimeout(done, VAULT_READ_GAP_MS));
     }
-    return this.vaultView(found);
   }
 
   /** Read a position UTxO, or null when it is not one. */
@@ -228,6 +250,28 @@ export class Tick {
     } catch {
       return null;
     }
+  }
+
+  /** Read a withdrawal request UTxO, or null when it is not one. */
+  requestView(given: UtxoInput): RequestView | null {
+    const utxo = toUtxo(given);
+    const datum = inlineDatum(utxo);
+    if (datum === undefined || quantity(utxo, this.scripts.market.requestUnit) !== 1n) return null;
+    try {
+      const decoded = decodeMarketDatum(datum, this.networkId);
+      return decoded.kind === "withdrawal" ? { utxo, withdrawal: decoded.withdrawal } : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Every withdrawal request the provider sees. */
+  async fetchRequests(): Promise<RequestView[]> {
+    const utxos = await this.provider.fetchAddressUTxOs(
+      this.scripts.market.address,
+      this.scripts.market.requestUnit,
+    );
+    return utxos.map((u) => this.requestView(u)).filter((r): r is RequestView => r !== null);
   }
 
   /** Every open position the provider sees. */
@@ -383,20 +427,29 @@ export class Tick {
   };
 
   /**
-   * Add liquidity to the vault for LP shares at the current NAV. The tUSD comes
-   * from the payer; with `account`, that much of it comes out of the owner's
-   * trading account in the same transaction, which the owner then signs.
+   * Add liquidity to the vault for LP shares, at the entry price: every open
+   * position counts as won, so a deposit cannot buy a gain that is about to
+   * be booked. The tUSD comes from the payer; with `account`, that much of it
+   * comes out of the owner's trading account in the same transaction, which
+   * the owner then signs.
    */
   vaultDeposit = async (
     input: Chained & {
       amount: bigint;
       vault?: VaultView;
+      settings?: Utxo;
       account?: { utxos: AccountView[]; amount: bigint };
     },
   ): Promise<BuiltTx> => {
     const vault = input.vault ?? (await this.fetchVault());
+    const settings = input.settings ?? (await this.fetchSettings());
+    const params = await this.fetchParams(settings);
     const { shares, reserved } = vault.state;
-    const issued = sharesForDeposit(vault.liquid + reserved, shares, input.amount);
+    const issued = sharesForDeposit(
+      entryNav(vault.liquid, reserved, params.payoutMinBps),
+      shares,
+      input.amount,
+    );
     if (issued <= 0n) throw new Error("The deposit is too small to mint a share");
     if (shares === 0n && issued < MIN_SHARES) {
       throw new Error("The first deposit must be at least 1 tUSD");
@@ -419,6 +472,7 @@ export class Tick {
           redeemer: { data: MINT_FOLLOW },
           assets: { [NAMES.share]: issued },
         }),
+        referenceInput({ utxo: settings }),
         this.vaultOutput(vault, vault.liquid + input.amount, { shares: shares + issued, reserved }),
         ...this.ttl(input),
       ],
@@ -426,18 +480,112 @@ export class Tick {
     );
   };
 
-  /** Burn LP shares for their part of the vault, from its liquid funds. */
-  vaultWithdraw = async (
-    input: Chained & { shares: bigint; vault?: VaultView },
-  ): Promise<BuiltTx> => {
+  /**
+   * Ask to take LP shares out of the vault: the shares are locked in a
+   * request that can be paid `withdraw_delay_ms` after `until`, the last
+   * moment this transaction may land. The shares come from the payer. Returns
+   * the request as it will stand on chain.
+   */
+  vaultRequest = async (
+    input: Omit<Chained, "until"> & {
+      /** Key hash of who may cancel the request. */
+      owner: string;
+      /** Where the tUSD is paid. */
+      to: string;
+      shares: bigint;
+      until: number;
+      vault?: VaultView;
+      settings?: Utxo;
+    },
+  ): Promise<{ built: BuiltTx; withdrawal: Withdrawal }> => {
     const vault = input.vault ?? (await this.fetchVault());
+    const settings = input.settings ?? (await this.fetchSettings());
+    const params = await this.fetchParams(settings);
+    if (input.shares < MIN_SHARES) throw new Error("A withdrawal is at least 1 share");
+    if (input.shares > vault.state.shares) throw new Error("More shares than the vault has issued");
+    const until = Math.ceil(input.until / 1_000) * 1_000;
+    const withdrawal: Withdrawal = {
+      owner: input.owner,
+      payout: { address: input.to, datum: null },
+      shares: input.shares,
+      claimableAt: until + SLOT_MARGIN_MS + params.withdrawDelayMs,
+    };
+    const script = this.marketScript();
+    const built = await this.builder.build(
+      [
+        spend.plutus({
+          utxo: vault.utxo,
+          script,
+          redeemer: {
+            data: (tx) => marketAction.request(tx.output("vault"), tx.output("request")),
+          },
+        }),
+        mint.plutus({
+          script,
+          policyId: this.scripts.market.hash,
+          redeemer: { data: MINT_FOLLOW },
+          assets: { [NAMES.request]: 1n },
+        }),
+        referenceInput({ utxo: settings }),
+        this.vaultOutput(vault, vault.liquid, vault.state),
+        output({
+          address: this.scripts.market.address,
+          value: {
+            [this.scripts.market.requestUnit]: 1n,
+            [this.scripts.market.shareUnit]: input.shares,
+          },
+          datum: { type: "inline", data: withdrawalDatum(withdrawal) },
+          label: "request",
+        }),
+        validity({ until }),
+      ],
+      this.options(input),
+    );
+    return { built, withdrawal };
+  };
+
+  /**
+   * Pay withdrawal requests that are due: their shares are burnt and each is
+   * paid its part of the vault's free funds. Anyone can submit this while
+   * little of the vault is at stake (`auto_pay_max_bps`); above that, every
+   * request's owner has to sign. `from` is the start of the validity range: a
+   * time the chain has reached, at or after every request's `claimableAt`.
+   * Returns what each request is paid.
+   */
+  vaultClaim = async (
+    input: Chained & {
+      requests: RequestView[];
+      from: number;
+      /**
+       * Key hashes that sign beside the payer. By default every request's
+       * owner while the validator asks for them (more than
+       * `auto_pay_max_bps` of the vault is at stake), and nobody otherwise.
+       */
+      signedBy?: string[];
+      vault?: VaultView;
+      settings?: Utxo;
+    },
+  ): Promise<{ built: BuiltTx; paid: { id: string; amount: bigint }[] }> => {
+    if (input.requests.length === 0) throw new Error("No withdrawal request to pay");
+    const vault = input.vault ?? (await this.fetchVault());
+    const settings = input.settings ?? (await this.fetchSettings());
+    const params = await this.fetchParams(settings);
     const { shares, reserved } = vault.state;
-    const amount = amountForShares(vault.liquid + reserved, shares, input.shares);
-    if (amount <= 0n) throw new Error("These shares are worth nothing yet");
-    if (amount > vault.liquid) {
-      throw new Error("The vault's liquid funds do not cover this withdrawal while positions are open");
+    // The validator walks the inputs in ledger order and takes one payout
+    // output per request, in that order, each at the price before.
+    const requests = [...input.requests].sort((a, b) => byOutRef(a.utxo, b.utxo));
+
+    let burnt = 0n;
+    let total = 0n;
+    const paid: { id: string; amount: bigint }[] = [];
+    for (const { utxo, withdrawal } of requests) {
+      const amount = claimAmount(vault.liquid, shares, withdrawal.shares);
+      if (amount <= 0n) throw new Error("These shares redeem nothing right now");
+      burnt += withdrawal.shares;
+      total += amount;
+      paid.push({ id: outRefId(utxo), amount });
     }
-    const left = shares - input.shares;
+    const left = shares - burnt;
     if (left < 0n) throw new Error("More shares than the vault has issued");
     if (left !== 0n && left < MIN_SHARES) {
       throw new Error("A withdrawal must leave at least 1 share, or none");
@@ -445,21 +593,97 @@ export class Tick {
     if (left === 0n && reserved !== 0n) {
       throw new Error("The last shares cannot leave while positions are open");
     }
-    const script = this.marketScript();
+    const owners =
+      input.signedBy ??
+      (quiet(vault.liquid, reserved, params.autoPayMaxBps)
+        ? []
+        : [...new Set(requests.map((r) => r.withdrawal.owner))]);
+
+    const market = this.marketScript();
+    const action = (tx: { output: (label: string) => number }): Data => {
+      const first = tx.output("payout-0");
+      requests.forEach((_, index) => {
+        if (tx.output(`payout-${index}`) !== first + index) {
+          throw new Error("Payout outputs are not consecutive");
+        }
+      });
+      return marketAction.withdraw(tx.output("vault"), first);
+    };
+    const built = await this.builder.build(
+      [
+        spend.plutus({ utxo: vault.utxo, script: market, redeemer: { data: action } }),
+        ...requests.map((view) =>
+          spend.plutus({
+            utxo: view.utxo,
+            script: market,
+            redeemer: { data: marketAction.close() },
+          }),
+        ),
+        mint.plutus({
+          script: market,
+          policyId: this.scripts.market.hash,
+          redeemer: { data: MINT_FOLLOW },
+          assets: { [NAMES.share]: -burnt, [NAMES.request]: -BigInt(requests.length) },
+        }),
+        referenceInput({ utxo: settings }),
+        this.vaultOutput(vault, vault.liquid - total, { shares: left, reserved }),
+        ...requests.map((view, index) =>
+          output({
+            address: view.withdrawal.payout.address,
+            // The ADA the request held goes back with the payment; whoever
+            // submits this pays the fee.
+            value: {
+              lovelace: view.utxo.value.lovelace,
+              [this.scripts.tusd.unit]: paid[index]!.amount,
+            },
+            datum:
+              view.withdrawal.payout.datum === null
+                ? undefined
+                : cborDatum(view.withdrawal.payout.datum),
+            label: `payout-${index}`,
+          }),
+        ),
+        ...owners.map((keyHash) => guard.pubKey({ keyHash })),
+        validity({ from: input.from, until: input.until }),
+      ],
+      this.options(input),
+    );
+    return { built, paid };
+  };
+
+  /**
+   * Take back withdrawal requests, signed by their owner: the markers are
+   * burnt and the shares go to the payer's change.
+   */
+  vaultCancel = async (
+    input: Chained & { requests: RequestView[]; vault?: VaultView },
+  ): Promise<BuiltTx> => {
+    if (input.requests.length === 0) throw new Error("No withdrawal request to cancel");
+    const vault = input.vault ?? (await this.fetchVault());
+    const owners = [...new Set(input.requests.map((r) => r.withdrawal.owner))];
+    const market = this.marketScript();
     return this.builder.build(
       [
         spend.plutus({
           utxo: vault.utxo,
-          script,
-          redeemer: { data: (tx) => marketAction.withdraw(tx.output("vault")) },
+          script: market,
+          redeemer: { data: (tx) => marketAction.cancel(tx.output("vault")) },
         }),
+        ...input.requests.map((view) =>
+          spend.plutus({
+            utxo: view.utxo,
+            script: market,
+            redeemer: { data: marketAction.close() },
+          }),
+        ),
         mint.plutus({
-          script,
+          script: market,
           policyId: this.scripts.market.hash,
           redeemer: { data: MINT_FOLLOW },
-          assets: { [NAMES.share]: -input.shares },
+          assets: { [NAMES.request]: -BigInt(input.requests.length) },
         }),
-        this.vaultOutput(vault, vault.liquid - amount, { shares: left, reserved }),
+        this.vaultOutput(vault, vault.liquid, vault.state),
+        ...owners.map((keyHash) => guard.pubKey({ keyHash })),
         ...this.ttl(input),
       ],
       this.options(input),

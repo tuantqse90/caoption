@@ -1,10 +1,11 @@
-//// The market script: the liquidity vault, the open positions, the LP share
-//// policy and the position token policy. One script plays all four roles, so
-//// none of them depends on another script's hash.
+//// The market script: the liquidity vault, the open positions, the withdrawal
+//// requests, the LP share policy and the policy of the position and request
+//// tokens. One script plays all the roles, so none of them depends on another
+//// script's hash.
 ////
 //// The vault UTxO carries the state token and is the only place where rules
-//// are checked: a position input just requires the vault to be spent with it,
-//// and the vault action validates the whole transaction once.
+//// are checked: a position or request input just requires the vault to be
+//// spent with it, and the vault action validates the whole transaction once.
 
 use aiken/collection/dict
 use aiken/collection/list
@@ -20,8 +21,9 @@ use protocol_settings
 use tick/math
 use tick/oracle
 use tick/types.{
-  Close, Deposit, Follow, Init, MarketAction, MarketDatum, MintAction, Open,
-  Payout, Position, PositionState, Refund, Settle, VaultState, Withdraw,
+  Cancel, Close, Deposit, Follow, Init, MarketAction, MarketDatum, MintAction,
+  Open, Payout, Position, PositionState, Refund, Request, Settle, VaultState,
+  Withdraw, WithdrawalState,
 }
 
 /// The state token of the vault.
@@ -32,6 +34,9 @@ pub const share_name = "TICK-LP"
 
 /// The marker of an open position.
 pub const position_name = "POS"
+
+/// The marker of a withdrawal request.
+pub const request_name = "WDR"
 
 /// The longest feed name a position may carry.
 pub const max_feed_length = 32
@@ -93,8 +98,8 @@ pub fn mint(
         vault_created?,
       }
     }
-    // Shares and position tokens move only with the vault, whose action
-    // fixes the exact mint.
+    // Shares, position tokens and request tokens move only with the vault,
+    // whose action fixes the exact mint.
     Follow -> has_vault(tx.inputs, policy_id)?
   }
 }
@@ -141,6 +146,15 @@ pub fn spend(
         (action == Close)?,
         has_vault(tx.inputs, own_hash)?,
         (assets.quantity_of(tx.mint, own_hash, position_name) < 0)?,
+      }
+    Some(WithdrawalState { .. }) ->
+      // The same for a withdrawal request: `Withdraw` and `Cancel` are the
+      // only vault actions that burn a request token, and they account for
+      // every request input.
+      and {
+        (action == Close)?,
+        has_vault(tx.inputs, own_hash)?,
+        (assets.quantity_of(tx.mint, own_hash, request_name) < 0)?,
       }
     None -> False
   }
@@ -196,6 +210,11 @@ fn vault(
   let minted = assets.tokens(tx.mint, own_hash) |> dict.to_pairs
   when action is {
     Deposit { vault_out } -> {
+      let params = protocol_settings.read(
+        tx,
+        config.settings_policy,
+        config.settings_token_name,
+      )
       let (next_liquid, next_shares, next_reserved) = next_vault(
         config,
         own_hash,
@@ -205,14 +224,22 @@ fn vault(
       )
       let amount = next_liquid - liquid
       let issued = next_shares - shares
+      // Shares are bought at the entry price: every open position counts as
+      // won, so a deposit cannot buy a gain that is about to be booked.
+      let ask = math.entry_nav(liquid, reserved, params.payout_min_bps)
       and {
         (next_reserved == reserved)?,
         (minted == [Pair(share_name, issued)])?,
-        math.deposit_ok(nav, shares, amount, issued)?,
+        math.deposit_ok(ask, shares, amount, issued)?,
       }
     }
 
-    Withdraw { vault_out } -> {
+    Request { vault_out, request_out } -> {
+      let params = protocol_settings.read(
+        tx,
+        config.settings_policy,
+        config.settings_token_name,
+      )
       let (next_liquid, next_shares, next_reserved) = next_vault(
         config,
         own_hash,
@@ -220,15 +247,91 @@ fn vault(
         tx.outputs,
         vault_out,
       )
-      let amount = liquid - next_liquid
-      let burnt = shares - next_shares
+      expect Some(output) = list.at(tx.outputs, request_out)
+      expect InlineDatum(data) = output.datum
+      expect datum: MarketDatum = data
+      expect WithdrawalState { withdrawal } = datum
+      let holds = assets.from_asset(own_hash, request_name, 1)
+        |> assets.add(own_hash, share_name, withdrawal.shares)
+      let latest = upper_bound(tx.validity_range)
       and {
+        // The vault itself does not move.
+        (next_liquid == liquid)?,
+        (next_shares == shares)?,
         (next_reserved == reserved)?,
-        (minted == [Pair(share_name, -burnt)])?,
-        math.withdraw_ok(nav, shares, amount, burnt)?,
+        (minted == [Pair(request_name, 1)])?,
+        // The request: at this script, the marker and exactly its shares.
+        (output.address == own_output.address)?,
+        (output.reference_script == None)?,
+        (assets.without_lovelace(output.value) == holds)?,
+        (withdrawal.shares >= math.min_shares)?,
+        (withdrawal.payout.address.payment_credential != Script(own_hash))?,
+        // It waits the whole delay, counted from the last moment this
+        // transaction can land.
+        (withdrawal.claimable_at >= latest + params.withdraw_delay_ms)?,
+      }
+    }
+
+    Withdraw { vault_out, payouts_from } -> {
+      let params = protocol_settings.read(
+        tx,
+        config.settings_policy,
+        config.settings_token_name,
+      )
+      let (next_liquid, next_shares, next_reserved) = next_vault(
+        config,
+        own_hash,
+        own_output,
+        tx.outputs,
+        vault_out,
+      )
+      let earliest = lower_bound(tx.validity_range)
+      // With little at stake the exit price is close to the share price and
+      // anyone may pay a due request. With more, its owner decides: nobody
+      // can open positions to push the price down and then pay them out.
+      let unsigned = math.quiet(liquid, reserved, params.auto_pay_max_bps)
+      let (paid, burnt, count) = pay_requests(
+        config,
+        own_hash,
+        tx.inputs,
+        list.drop(tx.outputs, payouts_from),
+        Due { earliest, unsigned, signatories: tx.extra_signatories },
+        liquid,
+        shares,
+        (0, 0, 0),
+      )
+      and {
+        (count > 0)?,
+        // Exactly the requests' shares and markers are burnt. The ledger
+        // orders asset names; either order is the same mint.
+        or {
+          minted == [Pair(share_name, -burnt), Pair(request_name, -count)],
+          minted == [Pair(request_name, -count), Pair(share_name, -burnt)],
+        }?,
+        (next_reserved == reserved)?,
+        (next_shares == shares - burnt)?,
+        (next_liquid == liquid - paid)?,
         // Either enough shares stay, or the vault empties with nothing at
         // risk, so open positions never settle into a vault without owners.
         (next_shares >= math.min_shares || next_shares == 0 && reserved == 0)?,
+      }
+    }
+
+    Cancel { vault_out } -> {
+      let (next_liquid, next_shares, next_reserved) = next_vault(
+        config,
+        own_hash,
+        own_output,
+        tx.outputs,
+        vault_out,
+      )
+      let count = cancel_requests(own_hash, tx.inputs, tx.extra_signatories, 0)
+      and {
+        (count > 0)?,
+        (minted == [Pair(request_name, -count)])?,
+        (next_liquid == liquid)?,
+        (next_shares == shares)?,
+        (next_reserved == reserved)?,
       }
     }
 
@@ -437,6 +540,93 @@ fn close_positions(
         }
       } else {
         close_positions(config, own_hash, rest, payouts, resolve, totals)
+      }
+  }
+}
+
+/// What decides whether a request may be paid in this transaction.
+type Due {
+  /// The start of the validity range.
+  earliest: Int,
+  /// Whether requests may be paid without their owner's signature.
+  unsigned: Bool,
+  signatories: List<ByteArray>,
+}
+
+/// Walk the inputs. Each withdrawal request (an input holding a request
+/// token) must be due and takes the next payout output, which pays it its
+/// part of what is free. Returns (paid, shares to burn, requests).
+fn pay_requests(
+  config: Config,
+  own_hash: PolicyId,
+  inputs: List<Input>,
+  payouts: List<Output>,
+  due: Due,
+  liquid: Int,
+  shares: Int,
+  totals: (Int, Int, Int),
+) -> (Int, Int, Int) {
+  when inputs is {
+    [] -> totals
+    [input, ..rest] ->
+      if assets.quantity_of(input.output.value, own_hash, request_name) == 1 {
+        expect InlineDatum(data) = input.output.datum
+        expect datum: MarketDatum = data
+        expect WithdrawalState { withdrawal } = datum
+        let amount = math.claim_amount(liquid, shares, withdrawal.shares)
+        expect [output, ..others] = payouts
+        expect and {
+            (withdrawal.claimable_at <= due.earliest)?,
+            (due.unsigned || list.has(due.signatories, withdrawal.owner))?,
+            // Shares are never burnt for nothing.
+            (amount > 0)?,
+            pays(config, output, withdrawal.payout, amount)?,
+          }
+        let (paid, burnt, count) = totals
+        pay_requests(
+          config,
+          own_hash,
+          rest,
+          others,
+          due,
+          liquid,
+          shares,
+          (paid + amount, burnt + withdrawal.shares, count + 1),
+        )
+      } else {
+        pay_requests(
+          config,
+          own_hash,
+          rest,
+          payouts,
+          due,
+          liquid,
+          shares,
+          totals,
+        )
+      }
+  }
+}
+
+/// Walk the inputs. Each withdrawal request must be signed for by its owner.
+/// Returns how many there are.
+fn cancel_requests(
+  own_hash: PolicyId,
+  inputs: List<Input>,
+  signatories: List<ByteArray>,
+  count: Int,
+) -> Int {
+  when inputs is {
+    [] -> count
+    [input, ..rest] ->
+      if assets.quantity_of(input.output.value, own_hash, request_name) == 1 {
+        expect InlineDatum(data) = input.output.datum
+        expect datum: MarketDatum = data
+        expect WithdrawalState { withdrawal } = datum
+        expect list.has(signatories, withdrawal.owner)
+        cancel_requests(own_hash, rest, signatories, count + 1)
+      } else {
+        cancel_requests(own_hash, rest, signatories, count)
       }
   }
 }

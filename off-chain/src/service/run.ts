@@ -117,6 +117,35 @@ export async function fundOperatorOnDevnet(connection: Connection): Promise<void
   }
 }
 
+/** How long a devnet that has just been started may take to answer. */
+const DEVNET_START_MS = 180_000;
+
+/**
+ * Connect to a local devnet and fund the operator. A devnet publishes its
+ * address before its node, indexer and faucet answer, so a service started
+ * right after it waits instead of failing on the first refused request.
+ */
+async function connectToDevnet(env: TickEnv, log: (line: string) => void): Promise<Connection> {
+  const deadline = Date.now() + DEVNET_START_MS;
+  for (let told = false; ; ) {
+    try {
+      const connection = await connect(env);
+      await fundOperatorOnDevnet(connection);
+      return connection;
+    } catch (error) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `The devnet does not answer (${error instanceof Error ? error.message : String(error)}). ` +
+            "Is it running?  just -f devnet/Justfile dev",
+        );
+      }
+      if (!told) log("Waiting for the devnet to come up ...");
+      told = true;
+      await new Promise((r) => setTimeout(r, 3_000));
+    }
+  }
+}
+
 /** Is the recorded deployment on this chain? A devnet forgets it on restart. */
 async function isLive(connection: Connection, file: DeploymentFile): Promise<boolean> {
   try {
@@ -281,6 +310,7 @@ export async function startService(
     },
     limits: devnet ? NO_LIMITS : PUBLIC_LIMITS,
     explorer: EXPLORERS[env.networkName] ?? null,
+    launchedAt: Date.parse(file.deployedAt),
     statePath: resolve(
       PACKAGE_DIR,
       ".tick",
@@ -353,9 +383,8 @@ export async function startService(
  */
 export async function serve(env: TickEnv, options: ServeOptions = {}): Promise<Running> {
   const log = options.log ?? (() => {});
-  const connection = await connect(env);
   const devnet = env.networkName === "devnet";
-  if (devnet) await fundOperatorOnDevnet(connection);
+  const connection = devnet ? await connectToDevnet(env, log) : await connect(env);
 
   const oracle = keyPairFrom(env.oracleKey).publicKey;
   let file = loadDeployment(env.networkName);

@@ -9,7 +9,10 @@ trader's possible winnings next to the stake. At expiry the position pays the
 trader stake plus winnings, or pays both to the vault.
 
 **Liquidity providers** own the vault through shares. They earn what traders
-lose and pay what traders win.
+lose and pay what traders win. Money does not leave the vault at once: a
+provider asks to withdraw, the shares wait for a notice period, and then they
+are paid. Entering and leaving are priced so that neither can take part of a
+result from the providers who stay (see *Two prices*).
 
 Prices come from an **oracle** key. It co-signs every trade when it opens, which
 fixes the entry price, and signs the price at expiry, which decides the trade.
@@ -18,7 +21,7 @@ An **operator** owns a Settings instance of the
 [contracts-library](https://github.com/input-output-hk/contracts-library)
 (beta). It holds the protocol's parameters, among them the oracle key and
 `pause_protocol`. While that flag is `True` no trade can open; closing trades,
-refunds and withdrawals are unaffected, so a pause never traps funds.
+refunds, deposits and withdrawals are unaffected, so a pause never traps funds.
 
 A trader may keep funds in a **trading account**: a script that lets a key in
 their browser open trades with those funds, and do nothing else with them. That
@@ -30,9 +33,9 @@ is what makes a trade one tap, with no wallet popup.
 |-------|------|
 | Trader | Opens positions from a wallet or from a trading account. Owns the account. |
 | Trading key | A key the trader names in their account. It can open positions that pay back into that account, until the account's `session_expiry`. |
-| Liquidity provider | Deposits the stablecoin into the vault for shares, and burns shares to withdraw. |
+| Liquidity provider | Deposits the stablecoin into the vault for shares. To withdraw, locks shares in a request, which is paid after the notice period or cancelled. |
 | Oracle | An Ed25519 key in the Settings. Signs each opening transaction and signs expiry prices. |
-| Keeper | Anyone. Submits the transactions that settle or refund expired positions. |
+| Keeper | Anyone. Submits the transactions that settle or refund expired positions, and that pay withdrawal requests that are due. |
 | Operator | Owns the Settings: proposes and applies parameter changes, including the pause. |
 
 ## Units
@@ -52,6 +55,7 @@ script, which is also the payment credential of the market address.
 | State token | `VAULT` | Exactly one exists. The UTxO holding it is the vault. |
 | Share | `TICK-LP` | A claim on the vault: `shares` in the vault datum is the supply. |
 | Position token | `POS` | One per open position, held in the position's UTxO, burnt when it closes. |
+| Request token | `WDR` | One per withdrawal request, held in the request's UTxO, burnt when it is paid or cancelled. It never leaves the market address. |
 | Stablecoin | `tUSD` | Under the `tusd` policy. A test token with a public faucet. |
 
 ## Settings
@@ -70,6 +74,13 @@ it as a reference input, identified by the settings NFT, and use only its
 | `min_lead_ms`, `max_duration_ms` | The shortest and longest time from the quote to the expiry. |
 | `max_quote_age_ms` | How old the quote may be at the end of the transaction's validity. |
 | `refund_delay_ms` | How long after expiry a position without a price may be refunded. |
+| `withdraw_delay_ms` | The notice a withdrawal gives: the least time between a request and its payment. |
+| `auto_pay_max_bps` | A request that is due is paid without its owner's signature only while at most this part of the vault is reserved. |
+
+`max_duration_ms` is meant to be shorter than `withdraw_delay_ms`, so that
+every position that was open when a provider asked to leave has expired before
+they are paid. The validators do not relate the two; the deployed instance sets
+20 minutes and 30 minutes.
 
 ## Validators
 
@@ -96,17 +107,41 @@ Datum, on every UTxO at the market address:
 ```
 MarketDatum = VaultState { shares: Int, reserved: Int }      -- constructor 0
             | PositionState { position: Position }           -- constructor 1
+            | WithdrawalState { withdrawal: Withdrawal }     -- constructor 2
 
 Position { owner: VerificationKeyHash,
            payout: Payout { address: Address, datum: Option<Data> },
            feed: ByteArray, side: Higher | Lower,
            strike: Int, opened_at: Int, expiry: Int,
            stake: Int, reserve: Int }
+
+Withdrawal { owner: VerificationKeyHash,
+             payout: Payout { address: Address, datum: Option<Data> },
+             shares: Int, claimable_at: Int }
 ```
 
 `reserved` is the sum of the reserves of the open positions. The vault's **net
 asset value** is `NAV = liquid + reserved`, where `liquid` is the stablecoin in
 the vault UTxO.
+
+**Two prices.** `NAV` counts an open position as if it were a draw. Each one
+really ends one of two ways: the vault gets its reserve back with the trader's
+stake, or it loses the reserve. Shares are therefore never bought or redeemed
+at `NAV`:
+
+- A deposit buys shares against the **entry value**
+  `ask = liquid + reserved + ceil(reserved * 10,000 / payout_min_bps)`: every
+  open position counted as won by the vault. The stakes are not in the vault's
+  datum; `reserved * 10,000 / payout_min_bps` is the most they can be, since
+  every reserve is at least `payout_min_bps` of its stake.
+- A withdrawal is paid from the **exit value** `liquid`: every open position
+  counted as lost. A request for `n` shares is paid `floor(n * liquid / shares)`.
+
+With nothing open both equal `NAV`. Otherwise `liquid <= true value <= ask`, so
+whoever enters or leaves around a result they can already see gets no part of
+it: the difference stays with the providers who remain. `NAV / shares` is the
+share price the vault reports and its return is measured on; nothing is paid
+at it.
 
 Mint redeemer `MintAction`:
 
@@ -116,9 +151,9 @@ Mint redeemer `MintAction`:
 | `Follow` | The vault is among the inputs. The vault's spend action then fixes the exact mint. |
 
 Spend redeemer `MarketAction`. A UTxO with a `VaultState` datum must hold the
-state token and is spent with one of the first five actions. A UTxO with a
-`PositionState` datum is spent with `Close`. A UTxO without a datum cannot be
-spent (reference scripts are stored that way).
+state token and is spent with any action but `Close`. A UTxO with a
+`PositionState` or a `WithdrawalState` datum is spent with `Close`. A UTxO
+without a datum cannot be spent (reference scripts are stored that way).
 
 Every vault action names the output that continues the vault (`vault_out`).
 That output must keep the vault's address, hold the state token, the stablecoin
@@ -127,12 +162,14 @@ script. Below, `liquid'`, `shares'` and `reserved'` are its values.
 
 | Action | Must hold |
 |--------|-----------|
-| `Deposit { vault_out }` | `reserved' = reserved`. With `amount = liquid' - liquid` and `issued = shares' - shares`: exactly `issued` shares are minted and nothing else. If `shares = 0`: `issued = amount` and `amount >= 1,000,000`. Otherwise `amount > 0`, `issued > 0`, `NAV > 0` and `issued * NAV <= amount * shares`. |
-| `Withdraw { vault_out }` | `reserved' = reserved`. With `amount = liquid - liquid'` and `burnt = shares - shares'`: exactly `burnt` shares are burnt and nothing else. `amount > 0`, `0 < burnt <= shares` and `amount * shares <= burnt * NAV`. Either `shares' >= 1,000,000`, or `shares' = 0` and `reserved = 0`. |
+| `Deposit { vault_out }` | `reserved' = reserved`. With `amount = liquid' - liquid` and `issued = shares' - shares`: exactly `issued` shares are minted and nothing else. If `shares = 0`: `issued = amount` and `amount >= 1,000,000`. Otherwise `amount > 0`, `issued > 0`, `ask > 0` and `issued * ask <= amount * shares`, with `ask` the entry value above. Reads the Settings. |
+| `Request { vault_out, request_out }` | See below. |
+| `Withdraw { vault_out, payouts_from }` | See below. |
+| `Cancel { vault_out }` | See below. |
 | `Open { vault_out, position_out }` | See below. |
 | `Settle { vault_out, payouts_from, prices }` | Every price in `prices` is signed by the oracle key. Positions close as described below, each at the price for its `feed` whose `time` is its `expiry`; a position without such a price fails the transaction. A position pays the trader `stake + reserve` if it won, nothing if it lost, and `stake` if the price equals the strike; the rest of `stake + reserve` goes to the vault. |
 | `Refund { vault_out, payouts_from }` | The validity range starts at or after `expiry + refund_delay_ms` of every position closed. Each pays the trader `stake` and the vault `reserve`. |
-| `Close` | Only for a position input: the vault is among the inputs and position tokens are burnt in the transaction. |
+| `Close` | Only for a position input or a request input: the vault is among the inputs and tokens of that kind (`POS`, or `WDR`) are burnt in the transaction. Every vault action fixes its mint exactly, so a position can only ride with `Settle` or `Refund`, and a request only with `Withdraw` or `Cancel`. |
 
 **`Open`** must hold all of:
 
@@ -168,6 +205,56 @@ positions. Then:
 - `reserved' = reserved - (the sum of the closed positions' reserves)`.
 
 Neither action checks who submits it or whether the protocol is paused.
+
+**`Request`** locks shares for the notice period. It must hold all of:
+
+- The vault does not change: `liquid' = liquid`, `shares' = shares`,
+  `reserved' = reserved`.
+- Exactly one request token is minted and nothing else under the policy.
+- The output `request_out` is at the vault's address, has no reference script,
+  carries the withdrawal as a `WithdrawalState` datum, and holds the request
+  token, exactly `withdrawal.shares` shares, and ADA.
+- `withdrawal.shares >= 1,000,000`.
+- The payout address is not the market script.
+- With `latest` the end of the validity range (which must be finite):
+  `claimable_at >= latest + withdraw_delay_ms`. The wait is counted from the
+  last moment the request can land, so it cannot be backdated.
+
+Nobody has to sign a request in particular: whoever locks the shares names the
+owner.
+
+**`Withdraw`** pays requests. Walk the inputs in order. Every input that holds
+a request token is a request being paid. It takes the next output from
+`payouts_from` on, which must be at its payout address, hold at least
+`floor(withdrawal.shares * liquid / shares)` of the stablecoin, and carry the
+payout datum inline when there is one. For each request:
+
+- `claimable_at <= earliest`, the start of the validity range (which must be
+  finite).
+- The amount is more than zero.
+- Either `reserved * 10,000 <= auto_pay_max_bps * NAV`, or the request's owner
+  signed the transaction. While little is at stake the exit value is close to
+  `NAV` and anyone may pay a due request; above that only its owner can take
+  the exit price, so nobody can open positions to push it down and then pay
+  them out.
+
+Then:
+
+- At least one request is paid. Exactly the sum of their shares and one request
+  token each are burnt, and nothing else under the policy.
+- `reserved' = reserved`, `shares' = shares - (shares burnt)`,
+  `liquid' = liquid - (the sum of the amounts)`. Every request in one
+  transaction is paid at the price before it.
+- Either `shares' >= 1,000,000`, or `shares' = 0` and `reserved = 0`: the last
+  shares only leave when nothing is at stake.
+
+A payment takes nothing from `reserved` and needs no price, so a request that
+is due can be paid whatever is open.
+
+**`Cancel`** gives requests back. Every input that holds a request token is
+signed for by its owner. The vault does not change. At least one request is
+cancelled, exactly one request token each is burnt, and nothing else under the
+policy. Where the shares go is up to the owner.
 
 ### `account` (spending validator)
 
@@ -227,9 +314,11 @@ scripts for `market` and `account` are stored at the market address.
 | Launch Settings | operator funds | settings NFT | Settings UTxO with the parameters | operator |
 | Create market | `seed` | `VAULT` +1 (`Init`) | empty vault | payer |
 | Faucet | payer funds | tUSD | tUSD to an address or an account | payer |
-| Deposit | vault (`Deposit`), LP's tUSD | `TICK-LP` +issued (`Follow`) | vault, shares to the LP | LP |
-| Deposit from an account | vault (`Deposit`), account UTxOs (`Manage`), optionally more of the LP's tUSD | `TICK-LP` +issued (`Follow`) | vault, shares to the LP, optionally a new account UTxO | owner |
-| Withdraw | vault (`Withdraw`), LP's shares | `TICK-LP` −burnt (`Follow`) | vault, tUSD to the LP | LP |
+| Deposit | vault (`Deposit`), LP's tUSD; Settings as reference | `TICK-LP` +issued (`Follow`) | vault, shares to the LP | LP |
+| Deposit from an account | vault (`Deposit`), account UTxOs (`Manage`), optionally more of the LP's tUSD; Settings as reference | `TICK-LP` +issued (`Follow`) | vault, shares to the LP, optionally a new account UTxO | owner |
+| Request a withdrawal | vault (`Request`), LP's shares; Settings as reference | `WDR` +1 (`Follow`) | vault, request holding the shares | LP |
+| Pay withdrawals | vault (`Withdraw`), requests (`Close`); Settings as reference | `TICK-LP` −burnt, `WDR` −n (`Follow`) | vault, one payout per request | keeper while little is at stake, else each owner |
+| Cancel a withdrawal | vault (`Cancel`), requests (`Close`) | `WDR` −n (`Follow`) | vault, shares back to the LP | owner |
 | Fund account | trader's tUSD | none | account UTxO with the trader's datum | trader |
 | Withdraw from account | account UTxOs (`Manage`) | none | tUSD to the trader, optionally a new account UTxO | owner |
 | Open from a wallet | vault (`Open`), trader's tUSD; Settings as reference | `POS` +1 (`Follow`) | vault, position | trader, oracle |
@@ -249,15 +338,29 @@ scripts for `market` and `account` are stored at the market address.
    over the UTxOs holding a position token.
 4. **Exposure is capped** when a position opens: reserves are at most
    `max_exposure_bps` of the net asset value.
-5. **Shares never gain from rounding.** A deposit never mints more shares, and
-   a withdrawal never pays more, than the net asset value per share allows.
-6. **A position ends one of three ways**: at the oracle's price for its feed at
+5. **Entering and leaving never take from those who stay.** A deposit never
+   mints more shares than the entry value per share allows, and a withdrawal
+   never pays more than the exit value per share. Since
+   `exit <= true value <= entry` whatever the open positions turn out to be,
+   neither can lower what a remaining share is worth. Rounding goes the same
+   way.
+6. **Liquidity gives notice.** Shares are redeemed only through a request, and
+   a request is paid no sooner than `withdraw_delay_ms` after the last moment
+   it could have been made.
+7. **A due withdrawal can always be paid.** It takes its part of what is free
+   and never touches the reserves, so no open position can block it and it can
+   never leave a position unpaid. Only the last shares wait for the positions
+   to close.
+8. **A request is its owner's.** Only the owner can cancel it, and it pays only
+   the address it names. Paid or cancelled, its token is burnt.
+9. **A position ends one of three ways**: at the oracle's price for its feed at
    its expiry, by refund after the delay, or not at all. Nobody, the operator
    included, can take its funds another way.
-7. **A trading key cannot withdraw.** Funds leave an account without the
+10. **A trading key cannot withdraw.** Funds leave an account without the
    owner's signature only into positions that pay back into the account.
-8. **A pause stops new risk only.** Settling, refunding, withdrawing liquidity
-   and withdrawing from accounts work while paused.
+11. **A pause stops new risk only.** Settling, refunding, depositing, asking
+    for and paying withdrawals, and withdrawing from accounts work while
+    paused.
 
 ## Trust and known limits
 
@@ -271,19 +374,29 @@ scripts for `market` and `account` are stored at the market address.
   applying a change.
 - **If the oracle disappears**, positions are refunded after
   `refund_delay_ms`: traders get their stake, the vault its reserve.
-- **Liquidity timing.** Shares are priced at `liquid + reserved`, as if every
-  open position were a draw. Someone who knows a round's result before it is
-  settled can deposit or withdraw around the settlement and take part of the
-  result from the other liquidity providers. The exposure cap bounds the
-  amount. A withdrawal delay or pricing shares at the expected value of open
-  positions would close this; neither is implemented.
+- **The gap between the two prices grows with what is open.** With the vault
+  at its exposure cap, leaving gives up the reserved part (up to
+  `max_exposure_bps`) and entering pays a similar premium; both go to the
+  providers who stay. A provider can wait for a quieter moment: a request stays
+  valid after it is due, and above `auto_pay_max_bps` nobody else can pay it. A
+  vault that valued open positions at the oracle's price would have a narrower
+  gap; this one needs no price to enter or leave.
+- **The entry value uses the current `payout_min_bps`.** Positions opened under
+  a lower one, before a change of the Settings, would be undercounted until
+  they close.
+- **Notice is not a lock.** A provider can ask to leave the moment they
+  deposit and be out one notice period later. A minimum stay would need a
+  record per deposit.
+- **A request names its shares.** One that would leave fewer than 1,000,000
+  shares in the vault, or the last shares while positions are open, cannot be
+  paid as it is: its owner cancels it and asks again for another amount.
 - **The quote is held for a moment.** Between the quote and the signature the
   trader can still walk away, which is a free option on the price for as long
   as the oracle is willing to co-sign that quote. The validator bounds it by
   `max_quote_age_ms`; the operator service holds a quote for a few seconds for
   the trading key and about twenty for a wallet.
-- **Contention.** Every deposit, withdrawal, open and close spends the one vault
-  UTxO, so they are sequential. The operator service orders them and chains
+- **Contention.** Every deposit, withdrawal request, payment, cancellation,
+  open and close spends the one vault UTxO, so they are sequential. The operator service orders them and chains
   transactions on unconfirmed outputs; independent builders must retry.
 - **tUSD is a test token** anyone can mint. The market is parameterised over
   the stablecoin; a deployment with real value needs a real one.

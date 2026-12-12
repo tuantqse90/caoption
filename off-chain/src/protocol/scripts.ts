@@ -67,6 +67,7 @@ export const NAMES = {
   vault: stringToHex("VAULT"),
   share: stringToHex("TICK-LP"),
   position: stringToHex("POS"),
+  request: stringToHex("WDR"),
 } as const;
 
 /** Decimals of the stablecoin and of an LP share. */
@@ -94,6 +95,8 @@ export type ProtocolScripts = {
     vaultUnit: string;
     shareUnit: string;
     positionUnit: string;
+    /** The marker of a withdrawal request. */
+    requestUnit: string;
   };
   account: { script: Script; hash: string; address: string };
 };
@@ -148,6 +151,7 @@ export function protocolScripts(params: MarketParams, network: NetworkInput): Pr
       vaultUnit: marketHash + NAMES.vault,
       shareUnit: marketHash + NAMES.share,
       positionUnit: marketHash + NAMES.position,
+      requestUnit: marketHash + NAMES.request,
     },
     account: {
       script: { code: accountCode, version: LANGUAGE_VERSION },

@@ -23,46 +23,60 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 
 ## Deployed on preprod
 
-Deployed on 11 December 2026 (UTC). The record is [`off-chain/deployments/preprod.json`](off-chain/deployments/preprod.json).
+Deployed on 12 December 2026 (UTC). The record is [`off-chain/deployments/preprod.json`](off-chain/deployments/preprod.json).
 
 | Script | Address | Policy ID / script hash |
 |--------|---------|-------------------------|
-| `market` (vault, positions, LP shares) | [`addr_test1wrazv42x5lrztv8x6zcgj8wapfhtwy7tynuwpsuq0kv7jugl8ds59`](https://preprod.cardanoscan.io/address/addr_test1wrazv42x5lrztv8x6zcgj8wapfhtwy7tynuwpsuq0kv7jugl8ds59) | `fa265546a7c625b0e6d0b0891ddd0a6eb713cb24f8e0c3807d99e971` (tokens `VAULT`, `TICK-LP`, `POS`) |
-| `account` (trading accounts) | [`addr_test1wzmjptatuypng3wy9g2ss8dfpkn7ckllzk73mapdl53dngg6w4fel`](https://preprod.cardanoscan.io/address/addr_test1wzmjptatuypng3wy9g2ss8dfpkn7ckllzk73mapdl53dngg6w4fel) | `b720afabe1033445c42a15081da90da7ec5bff15bd1df42dfd22d9a1` |
+| `market` (vault, positions, withdrawal requests, LP shares) | [`addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g`](https://preprod.cardanoscan.io/address/addr_test1wzezjwjws8nrtcj5h67qsq2r8t2rr3cz09q2qv89s5nnvxcrmzc8g) | `b2293a4e81e635e254bebc0801433ad431c7027940a030e58527361b` (tokens `VAULT`, `TICK-LP`, `POS`, `WDR`) |
+| `account` (trading accounts) | [`addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h`](https://preprod.cardanoscan.io/address/addr_test1wzew2yy9s504asys4923g56prdpunklmecmdlqhcvleajes75wh4h) | `b2e51085851f5ec090a9551453411b43c9dbfbce36df82f867f3d966` |
 | `tusd` (test stablecoin, minting policy) | none: a minting policy | `e3b7948ecdc2dfb7b81c8b6749cc88c79fc786748812d04ed7efb516` (token `tUSD`, 6 decimals) |
-| Settings (contracts-library, precompiled) | [`addr_test1wqmzfjzfdmpgq2gzs3zj4dg448urz2hqalk65n8gty6e00cacjprm`](https://preprod.cardanoscan.io/address/addr_test1wqmzfjzfdmpgq2gzs3zj4dg448urz2hqalk65n8gty6e00cacjprm) | `3624c8496ec280290284452ab515a9f8312ae0efedaa4ce8593597bf` (settings NFT) |
+| Settings (contracts-library, precompiled) | [`addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79`](https://preprod.cardanoscan.io/address/addr_test1wzsw7rv4u8jhh7henfum455wqg2udyz2y09jeq8glucklyc3ldr79) | `a0ef0d95e1e57bfaf99a79bad28e0215c6904a23cb2c80e8ff316f93` (settings NFT) |
 
 | Deployment transaction | Hash |
 |------------------------|------|
-| Settings launched | [`cbd01bc3…9842e4`](https://preprod.cardanoscan.io/transaction/cbd01bc3eafef89fd288370ce6d5ace7b196fbbba80fc1372d8fc206839842e4) |
-| Market created (vault state token minted) | [`cc3e7a5c…260e62`](https://preprod.cardanoscan.io/transaction/cc3e7a5cb938e0af08ff6217470e58d1e2f660fa051ae7fb9cb45111ea260e62) |
-| Reference scripts stored | [`facb1705…0fc7ab`](https://preprod.cardanoscan.io/transaction/facb1705c582d44a613611265840a23b9dd996bb814ee2263e5a73823f0fc7ab) |
-| Vault seeded with 50,000 tUSD | [`0ef30b66…06f1d4`](https://preprod.cardanoscan.io/transaction/0ef30b660fc07f76477b10d51313c5a1277d44d544f9bd80a1a0e2108606f1d4) |
+| Settings launched | [`f7ac3dcc…dda9f0`](https://preprod.cardanoscan.io/transaction/f7ac3dcc9185158354c9c4a50d01d82333e3234a70085e1336c3a0ed43dda9f0) |
+| Market created (vault state token minted) | [`8dab4421…3a1a31`](https://preprod.cardanoscan.io/transaction/8dab4421dacf3cee2a6469183dbdb3a0a756df3acd517034efcb421c4b3a1a31) |
+| Reference scripts stored | [`8e512c92…c58e87`](https://preprod.cardanoscan.io/transaction/8e512c92cb94fd36ef297fb1e6bb9e92d11bc9d2a2dcbe248c6db92bcfc58e87) |
+| Vault seeded with 50,000 tUSD | [`a7f7c917…236da6`](https://preprod.cardanoscan.io/transaction/a7f7c9173a2def3d8445b091cda4ebc65edc00190a57d3284ab0a026cf236da6) |
 
 The oracle's public key in the Settings is `5c90811b4b4d58059cb7d2da836baddaa5192465461268650913fdd4680cc1e9`.
 
-A session on this instance, played through the operator service's API (`just -f off-chain/Justfile smoke`), with live prices:
+A session on this instance, played through the hosted service's API by a script that only signs (`just -f off-chain/Justfile smoke https://caoption.nerfdev.com 3 wait`), with live prices:
 
 | Step | Transaction |
 |------|-------------|
-| Faucet: 1,000 tUSD and test ADA to a new wallet | [`60e713cf…436480`](https://preprod.cardanoscan.io/transaction/60e713cfa4ef8f221a77de37c7de4729ae659620fc43b129a8ce18cc4f436480) |
-| Trading account opened with 100 tUSD and a trading key | [`0b9b003f…9ac72c`](https://preprod.cardanoscan.io/transaction/0b9b003f497acdc185cd2bfa3218fa3640bcf690f5eddccfe6dc7de38b9ac72c) |
-| One tap: ADA/USD Higher, 5 tUSD at 0.12515 | [`2cd23012…67b9c3`](https://preprod.cardanoscan.io/transaction/2cd230129d4986bd08607faa68903f2777e3f78e1ab2cbecc00ec044b067b9c3) |
-| One tap: BTC/USD Lower, 5 tUSD at 46,695.085 | [`55b5a3fa…8be0ed`](https://preprod.cardanoscan.io/transaction/55b5a3faf1e23a3f004d872fe8f11a86e18e4f5478bfbede0ea002ddf58be0ed) |
-| One tap: ETH/USD Higher, 5 tUSD at 1,443.235 | [`88db685e…df4c7f`](https://preprod.cardanoscan.io/transaction/88db685edd0f368b7e836cd9e4db3a42a63d36b28826a56f023c4bbcf9df4c7f) |
-| Settlement of all three at 22:03:00 UTC: a tie (stake back), two wins (9.20 and 9.10 tUSD) | [`468ceb9b…f9164f`](https://preprod.cardanoscan.io/transaction/468ceb9be45916d8e4e0ba11b35458d6a7e3964eba6cf105d3e25de6d3f9164f) |
-| Account withdrawn to the wallet: 108.30 tUSD | [`06a3791a…9d0081`](https://preprod.cardanoscan.io/transaction/06a3791ababfefc9c07ca2c0fa8cdc65f536845f77edc04592121ae4589d0081) |
+| Faucet: 1,000 tUSD and test ADA to a new wallet | [`498e5453…52a6e6`](https://preprod.cardanoscan.io/transaction/498e5453c697d89226ac09df6c0a2c0c7e1d728ffdc2c059f17f045f5b52a6e6) |
+| Trading account opened with 100 tUSD and a trading key | [`bba6a6c1…a428a4`](https://preprod.cardanoscan.io/transaction/bba6a6c165a03d10dd9c4a2654d54e4a493036b8e4f4f18c02e02969b6a428a4) |
+| One tap: ADA/USD Higher, 5 tUSD at 0.12505 | [`57fdcd89…7e7ac1`](https://preprod.cardanoscan.io/transaction/57fdcd8967994110232d9d37f116b999066b2594bf8ff79dca3429602d7e7ac1) |
+| One tap: BTC/USD Lower, 5 tUSD at 47,644.61 | [`ddfd5bb9…583505`](https://preprod.cardanoscan.io/transaction/ddfd5bb9827e70acde5ebe311c4d2b918af7bcc033ff67ab603589af00583505) |
+| One tap: ETH/USD Higher, 5 tUSD at 1,462.24 | [`5948c83f…4684f0`](https://preprod.cardanoscan.io/transaction/5948c83fd2099292d59c6e6ab6b2db6a8c95d95d6d4b5ad30f995974064684f0) |
+| Settlement of all three at 10:12:00 UTC: a tie (stake back), a loss (5 tUSD to the vault), a win (9.10 tUSD) | [`b86b1d99…3292ba`](https://preprod.cardanoscan.io/transaction/b86b1d99c7bf565d12d22a3c33e49d46a70f95a535ef0b9172ba7ffa763292ba) |
+| Account withdrawn to the wallet: 99.10 tUSD | [`05c98e53…31a0a0`](https://preprod.cardanoscan.io/transaction/05c98e53c592d2ea3327e2add0f1440d17ce641934e940f49649a1c33b31a0a0) |
+| Liquidity: 200 tUSD into the vault for shares | [`7765d64d…114a39`](https://preprod.cardanoscan.io/transaction/7765d64da4d409e349865426438ef556c065bd851b6e4037072c438741114a39) |
+| Withdrawal requested for half of the shares, payable from 10:47:41 UTC | [`ecf7c76b…02fe58`](https://preprod.cardanoscan.io/transaction/ecf7c76b0b2b5a6bdd2d9abdafd59196e8b7461ab28516193d33a5c74f02fe58) |
+| Request cancelled by its owner: the shares are back | [`d3af3ec1…cc2dc2`](https://preprod.cardanoscan.io/transaction/d3af3ec17185edc3deb3535c7ae4a5524032c79c3e3a09647ba8e87761cc2dc2) |
+| Withdrawal requested for all of the shares, payable from 10:47:44 UTC | [`6de1a19f…76185d`](https://preprod.cardanoscan.io/transaction/6de1a19f5fe3a459399f2c62da25f63fbdd26da4600d3b2abeaf3a68a276185d) |
+| Paid by the keeper at 10:50 UTC: 200.32 tUSD to the wallet, which signed nothing | [`49d1fa3f…2b645b`](https://preprod.cardanoscan.io/transaction/49d1fa3f858ff567023be4fee29659a52f02ce7de43f00698f46d408b92b645b) |
 
-The account funding and the three trades were sent within eight seconds, each built on the unconfirmed outputs of the one before.
+The three trades were sent within six seconds, each built on the unconfirmed outputs of the one before, the first on those of the account funding. Between the two requests the script asked to be paid at once; the service refused (`NOT_DUE`), as the validator would have.
+
+The last request was due at 10:47:44 and paid at 10:50, and that gap is the owner rule at work. Two opposite trades of 500 tUSD, placed through the hosted app, were open from 10:44 to 10:50: 840 tUSD set aside, more than 1% of the vault, and an exit price of 0.9835 against a share price of 1.0000. The keeper is not allowed to pay anyone out at that price, so it waited, and paid in the transaction after their settlement. A request made in the app that came due in the same minutes shows the other half of the rule: its owner could, and did, take it at once.
+
+| In the app, while those trades were open | Transaction |
+|------------------------------------------|-------------|
+| Higher, 500 tUSD on BTC/USD, signed by the wallet | [`522a0dab…30ceda`](https://preprod.cardanoscan.io/transaction/522a0dab67cc009fe3b3b89240133a0c51e123836ecf3f319995bb622d30ceda) |
+| Lower, 500 tUSD on BTC/USD | [`9d031e96…7ba179`](https://preprod.cardanoscan.io/transaction/9d031e96a81b86f92f50205a3e2ef538b3257b46cf9a00d6c63defe1c97ba179) |
+| A due request taken by its owner at the exit price: 98.36 tUSD for 100.02 shares | [`c4fd082c…a0e589`](https://preprod.cardanoscan.io/transaction/c4fd082c49ea2074705a2faa7e3caf288a7861177fb182ccd94683cfa6a0e589) |
+| Settlement of the two trades at 10:50:00 UTC | [`e644bfae…591c41`](https://preprod.cardanoscan.io/transaction/e644bfaef374f64ffead98c49cf0658b9ecf135349151244b5002ce21b591c41) |
 
 The pause switch, exercised on the same instance through the contracts-library Settings (`just -f off-chain/Justfile pause`, then `unpause`). The instance is unpaused.
 
 | Settings update | Transaction |
 |-----------------|-------------|
-| Propose `pause_protocol = true` | [`18c87ec1…1a5170`](https://preprod.cardanoscan.io/transaction/18c87ec156bc2e0f7f0bc768a198cbff8084dd37982389120d5aca6e811a5170) |
-| Apply it: the protocol is paused | [`6bf30218…e2fba5`](https://preprod.cardanoscan.io/transaction/6bf30218c76a07a401ef3925f97562ae965dda09c1a243a403ec0034b3e2fba5) |
-| Propose `pause_protocol = false` | [`d0390ce4…b7d38b`](https://preprod.cardanoscan.io/transaction/d0390ce4beae40470bed7548e14bd0ba325dcef0aa669173c1de26b81fb7d38b) |
-| Apply it: trading is open again | [`8eed8370…b54de4`](https://preprod.cardanoscan.io/transaction/8eed83704f0440bfbbeb8736cc3d45812933b34383f27ae3d2adc90a60b54de4) |
+| Propose `pause_protocol = true` | [`22ee0873…427348`](https://preprod.cardanoscan.io/transaction/22ee0873e1fc9e38d62a3a9900b3d24b69ae65c20e45343eab4e0285d8427348) |
+| Apply it: the protocol is paused | [`3800a500…cc7b76`](https://preprod.cardanoscan.io/transaction/3800a5003411546aad8bc9e707f21b9fb605c152bd7b51a56a49f59109cc7b76) |
+| Propose `pause_protocol = false` | [`ec4b8dc5…04dc88`](https://preprod.cardanoscan.io/transaction/ec4b8dc552a4be80f39607218227b81656aec8faa17aa82404b1d974d604dc88) |
+| Apply it: trading is open again | [`dba0b218…1a8074`](https://preprod.cardanoscan.io/transaction/dba0b2188e18ff6c1603ea5bb81083566b1ba814d53048aed8da2102f71a8074) |
 
 The operator service of this instance is hosted, with the built app next to it, at [caoption.nerfdev.com](https://caoption.nerfdev.com). [`deploy/`](deploy/README.md) has the container, the reverse-proxy block and the steps. A hosted service is what strangers reach, so it rations what the operator pays for: the faucet and one-tap trades.
 
@@ -145,7 +159,17 @@ Components talk only through three seams: `blueprint/plutus.json` (validators), 
 
 A trade can also be paid from the wallet directly; then the wallet signs it, with its popup.
 
-**Liquidity.** Anyone can deposit tUSD into the vault for shares and take them out again at the share price. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature: the owner's key may move the account's funds anywhere (`Manage`), and the vault only checks its own arithmetic (`Deposit`).
+**Liquidity.** Anyone can deposit tUSD into the vault for shares. The vault keeps the stakes of losing trades and pays the winnings of winning ones; a win pays 80 to 84% of the stake, so at even odds the vault keeps about $8 to $10 of every $100 staked, and the share price moves with it, up or down. The Vault page shows the record: the share price's change on a yearly scale (APY) once there is a day of it, and what the last 24 hours of trades left behind. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature.
+
+<p>
+  <img src="docs/screens/vault.png" alt="The Vault page of the hosted app: the vault's size, its return since launch, the share price and open trades; where the money is; the last 24 hours of trades; and, on the right, a withdrawal of $100.02 that is paid by itself in 33 minutes, above the wallet's share and the Withdraw form with the exit price" width="80%">
+</p>
+
+*The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature. The instance is minutes old here, so it shows the return since launch; the APY takes its place after a day of record.*
+
+**Leaving takes notice.** Traders count on the vault being there for the next round, so shares are not redeemed at once. A liquidity provider asks to withdraw (`Request`): the shares are locked in a UTxO of their own, and can be paid 30 minutes after the request could last land (`withdraw_delay_ms` in the Settings). That is longer than the longest trade the instance allows (20 minutes), so every trade that was open when they asked has ended before they are paid. When the time comes the keeper pays the request (`Withdraw`) and the provider signs nothing more; until then they can take the shares back (`Cancel`).
+
+**Two prices** keep entering and leaving fair to those who stay. The share price counts an open trade as if nothing would happen, but seconds before a round ends its result is all but known. So a deposit buys at the *entry price*, which counts every open trade as won by the vault, and a withdrawal is paid the *exit price*, the shares' part of what is free, which counts them as lost. Whatever the trades turn out to be, neither can take part of the result from the remaining shares, and neither needs a price from the oracle. With nothing open both are the share price. Because the exit price falls when trades open, a due request is paid without its owner's signature only while at most 1% of the vault is set aside (`auto_pay_max_bps`); above that only the owner can take it, so nobody can open trades to pay someone else out cheaply. The reasoning, the rules and the limits are in [`docs/vault-prompt.md`](docs/vault-prompt.md) and the [spec](spec/tick.md).
 
 **The chart** is drawn by the app itself on a canvas ([`frontend/src/ui/chart-draw.ts`](frontend/src/ui/chart-draw.ts)), with no charting library. Drag it to look back through the last six hours, scroll or pinch to zoom, drag the price axis to stretch it, double-click to come back to now. Candles come in six sizes from 5 seconds to 5 minutes, or as a line. Indicators: a moving average, an exponential one and Bollinger Bands on the prices; RSI, MACD and the stochastic oscillator in panes below ([`frontend/src/lib/indicators.ts`](frontend/src/lib/indicators.ts)). A trader can also draw trend lines and price levels; these and the settings stay in the browser. The service keeps six hours of prices for it and, when it has just started, reads them from the exchange's one-second candles. That history is for the chart only: a trade is settled on a price the oracle recorded, or looked up for that very moment.
 
@@ -153,7 +177,7 @@ A trade can also be paid from the wallet directly; then the wallet signs it, wit
 
 ## contracts-library (beta)
 
-The protocol's parameters live in a **Settings** instance of IOG's [contracts-library](https://github.com/input-output-hk/contracts-library), read by the `market` validator as a reference input: the oracle key, the payout band, stake limits, the vault's exposure cap, timing limits, and `pause_protocol`.
+The protocol's parameters live in a **Settings** instance of IOG's [contracts-library](https://github.com/input-output-hk/contracts-library), read by the `market` validator as a reference input: the oracle key, the payout band, stake limits, the vault's exposure cap, timing limits, the notice a withdrawal gives, and `pause_protocol`.
 
 - On-chain: `input-output-hk/contracts-library-aiken` v0.1.0 (`get_settings_datum`) in [`on-chain/lib/protocol_settings.ak`](on-chain/lib/protocol_settings.ak).
 - Off-chain: `@contracts-library/meshjs` 0.2.0 launches Settings and builds the propose and apply transactions, in [`off-chain/src/protocol/settings.ts`](off-chain/src/protocol/settings.ts). The Settings validator ships precompiled in that package, so it is not in `blueprint/plutus.json`.
@@ -175,7 +199,7 @@ A pause stops new trades only. Open positions still settle, refunds still work, 
 | Operator wallet | Operator service | Pay fees for one-tap trades and settlements. | Touch user or vault funds: it holds none. |
 | Settings key | Operator | Change parameters, including the oracle key and the pause. | Take funds directly. |
 
-The price oracle is a single key that signs what it reads from Binance spot's public ticker (or a simulated feed on a devnet). That is the main trust assumption, and the first thing to replace for real value: the price proof is confined to [`on-chain/lib/tick/oracle.ak`](on-chain/lib/tick/oracle.ak). The other known limits (liquidity timing around a settlement, the single vault UTxO, the valueless test stablecoin) are listed in the spec.
+The price oracle is a single key that signs what it reads from Binance spot's public ticker (or a simulated feed on a devnet). That is the main trust assumption, and the first thing to replace for real value: the price proof is confined to [`on-chain/lib/tick/oracle.ak`](on-chain/lib/tick/oracle.ak). The other known limits (the gap between the entry and exit price while much is at stake, the single vault UTxO, the valueless test stablecoin) are listed in the spec.
 
 The operator wallet pays for the faucet and for the fee of every one-tap trade, so on a public network the service rations both: faucet grants per caller and per hour, one-tap trades per owner, and a reserve of ADA it keeps for settlements and refunds ([`off-chain/src/service/limits.ts`](off-chain/src/service/limits.ts)).
 
@@ -183,10 +207,10 @@ The operator wallet pays for the faucet and for the fee of every one-tap trade, 
 
 | Where | What | Run |
 |-------|------|-----|
-| `on-chain/` | 110 Aiken tests of our validators: every action's happy path and the attacks on it (forged prices, a payout counted for two positions, stealing through a trading key, minting without the vault, wrong timing, exposure and stake limits, pausing). | `just test-on-chain` |
-| `off-chain/` | 52 unit tests: codecs against the on-chain data shapes, the vault arithmetic, the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers. | `just test-off-chain` |
-| `frontend/` | 90 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade flow, the HTTP client. | `just test-frontend` |
-| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, withdrawals. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, and out. | `just test-integration` |
+| `on-chain/` | 151 Aiken tests of our validators: every action's happy path and the attacks on it (forged prices, a payout counted for two positions, stealing through a trading key, minting without the vault, wrong timing, exposure and stake limits, pausing; a deposit below the entry price, a withdrawal paid early, paid too much, paid to someone else or paid out by a stranger while much is at stake, a request cancelled by someone else). | `just test-on-chain` |
+| `off-chain/` | 66 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers. | `just test-off-chain` |
+| `frontend/` | 100 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, the HTTP client. | `just test-frontend` |
+| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
 
@@ -201,7 +225,7 @@ caoption/
 ├── devnet/         Yaci DevKit: local chain and the end-to-end test runner
 ├── blueprint/      plutus.json, written by the on-chain build
 ├── spec/           tick.md: the protocol specification
-├── docs/           init-prompt.md: the build brief (architecture, HTTP API contract)
+├── docs/           init-prompt.md: the build brief (architecture, HTTP API contract); vault-prompt.md: the vault as a business
 ├── deploy/         how the hosted instance runs: container, reverse-proxy block
 └── AGENTS.md       guidance for AI coding agents (CLAUDE.md imports it)
 ```
@@ -221,9 +245,11 @@ Everything else (the validators and their tests, the off-chain library and opera
 
 ## Status
 
-Working end to end on a local devnet and on preprod. On preprod it was run through the service's API (the session above) and through the web app, from a fresh copy of this repository holding nothing but a provider key: the first-run deployment, the faucet, one tap, trades and their settlement, a vault deposit and withdrawal, and the withdrawal of the trading account.
+Working end to end on a local devnet and on preprod. On the instance above it was run through the service's API (the session above) and through the hosted app: the faucet, one tap, trades and their settlement, the withdrawal of the trading account, and the vault as it is now: a deposit at the entry price, a withdrawal request, a cancellation, a request the keeper paid by itself after the notice, and one its owner took while large trades were open.
+
+The first-run path (a fresh copy of this repository holding nothing but a provider key, which deploys an instance of its own) was run end to end on preprod before the vault's withdrawal rules changed. Since then the same deployment code has launched the instance above; the fresh-copy run itself was not repeated.
 
 Not done or not verified:
 
 - The **CIP-30** path (connect, `getUtxos`, `signTx`) was run in the app on preprod with a headless wallet standing in for the extension. It has not been tried with a real Lace, Eternl or Vespr extension.
-- Not audited, and not meant for real value: the stablecoin is a faucet token, the oracle is one key, and the operator service is a single process that keeps only its trade history between runs.
+- Not audited, and not meant for real value: the stablecoin is a faucet token, the oracle is one key, and the operator service is a single process that keeps only its trade history and the vault's share price record between runs.

@@ -46,9 +46,21 @@ export type Position = {
 
 export type VaultState = { shares: bigint; reserved: bigint };
 
+/** A liquidity provider's notice that shares are leaving the vault. */
+export type Withdrawal = {
+  /** Key hash of who may cancel it, and take the exit price at any time. */
+  owner: string;
+  payout: Payout;
+  /** The LP shares locked next to the datum. */
+  shares: bigint;
+  /** From this time on (POSIX ms) it can be paid. */
+  claimableAt: number;
+};
+
 export type MarketDatum =
   | { kind: "vault"; vault: VaultState }
-  | { kind: "position"; position: Position };
+  | { kind: "position"; position: Position }
+  | { kind: "withdrawal"; withdrawal: Withdrawal };
 
 export type SignedPrice = {
   feed: string;
@@ -72,6 +84,13 @@ export type Params = {
   maxDurationMs: number;
   maxQuoteAgeMs: number;
   refundDelayMs: number;
+  /** The least time between a withdrawal request and its payment. */
+  withdrawDelayMs: number;
+  /**
+   * A due request is paid without its owner's signature only while at most
+   * this part of the vault is set aside for open positions.
+   */
+  autoPayMaxBps: number;
 };
 
 // ------------------------------------------------------------------ helpers
@@ -202,14 +221,24 @@ function dataFromCbor(cbor: string): Data {
   return convert(deserializeDatum<Json>(cbor));
 }
 
+function payoutData(payout: Payout): Data {
+  const datum: Data =
+    payout.datum === null ? mConStr(1, []) : mConStr(0, [dataFromCbor(payout.datum)]);
+  return mConStr(0, [addressData(payout.address), datum]);
+}
+
+function decodePayout(json: Json, networkId: number): Payout {
+  const datum = field(json, 1);
+  return {
+    address: decodeAddress(field(json, 0), networkId),
+    datum: tag(datum) === 0 ? serializeData(field(datum, 0) as object, "JSON") : null,
+  };
+}
+
 function positionData(position: Position): Data {
-  const payoutDatum: Data =
-    position.payout.datum === null
-      ? mConStr(1, [])
-      : mConStr(0, [dataFromCbor(position.payout.datum)]);
   return mConStr(0, [
     position.owner,
-    mConStr(0, [addressData(position.payout.address), payoutDatum]),
+    payoutData(position.payout),
     textToHex(position.feed),
     mConStr(position.side === "higher" ? 0 : 1, []),
     position.strike,
@@ -228,15 +257,30 @@ export function positionDatum(position: Position): Data {
   return mConStr(1, [positionData(position)]);
 }
 
-function decodePosition(json: Json, networkId: number): Position {
-  const payout = field(json, 1);
-  const payoutDatum = field(payout, 1);
+export function withdrawalDatum(withdrawal: Withdrawal): Data {
+  return mConStr(2, [
+    mConStr(0, [
+      withdrawal.owner,
+      payoutData(withdrawal.payout),
+      withdrawal.shares,
+      withdrawal.claimableAt,
+    ]),
+  ]);
+}
+
+function decodeWithdrawal(json: Json, networkId: number): Withdrawal {
   return {
     owner: bytes(field(json, 0)),
-    payout: {
-      address: decodeAddress(field(payout, 0), networkId),
-      datum: tag(payoutDatum) === 0 ? serializeData(field(payoutDatum, 0) as object, "JSON") : null,
-    },
+    payout: decodePayout(field(json, 1), networkId),
+    shares: int(field(json, 2)),
+    claimableAt: Number(int(field(json, 3))),
+  };
+}
+
+function decodePosition(json: Json, networkId: number): Position {
+  return {
+    owner: bytes(field(json, 0)),
+    payout: decodePayout(field(json, 1), networkId),
     feed: hexToText(bytes(field(json, 2))),
     side: tag(field(json, 3)) === 0 ? "higher" : "lower",
     strike: int(field(json, 4)),
@@ -249,10 +293,17 @@ function decodePosition(json: Json, networkId: number): Position {
 
 export function decodeMarketDatum(datumCbor: string, networkId: number): MarketDatum {
   const json = deserializeDatum<Json>(datumCbor);
-  if (tag(json) === 0) {
+  const kind = tag(json);
+  if (kind === 0) {
     return { kind: "vault", vault: { shares: int(field(json, 0)), reserved: int(field(json, 1)) } };
   }
-  return { kind: "position", position: decodePosition(field(json, 0), networkId) };
+  if (kind === 1) {
+    return { kind: "position", position: decodePosition(field(json, 0), networkId) };
+  }
+  if (kind === 2) {
+    return { kind: "withdrawal", withdrawal: decodeWithdrawal(field(json, 0), networkId) };
+  }
+  throw new Error("Not a market datum");
 }
 
 export const MINT_INIT: Data = mConStr(0, []);
@@ -260,7 +311,8 @@ export const MINT_FOLLOW: Data = mConStr(1, []);
 
 export const marketAction = {
   deposit: (vaultOut: number): Data => mConStr(0, [vaultOut]),
-  withdraw: (vaultOut: number): Data => mConStr(1, [vaultOut]),
+  /** Pay the withdrawal requests among the inputs. */
+  withdraw: (vaultOut: number, payoutsFrom: number): Data => mConStr(1, [vaultOut, payoutsFrom]),
   open: (vaultOut: number, positionOut: number): Data => mConStr(2, [vaultOut, positionOut]),
   settle: (vaultOut: number, payoutsFrom: number, prices: SignedPrice[]): Data =>
     mConStr(3, [
@@ -269,7 +321,10 @@ export const marketAction = {
       prices.map((p) => mConStr(0, [textToHex(p.feed), p.time, p.price, p.signature])),
     ]),
   refund: (vaultOut: number, payoutsFrom: number): Data => mConStr(4, [vaultOut, payoutsFrom]),
+  /** The redeemer of a position input and of a withdrawal request input. */
   close: (): Data => mConStr(5, []),
+  request: (vaultOut: number, requestOut: number): Data => mConStr(6, [vaultOut, requestOut]),
+  cancel: (vaultOut: number): Data => mConStr(7, [vaultOut]),
 };
 
 // ----------------------------------------------------------------- settings
@@ -289,6 +344,8 @@ export function paramsData(params: Params): Data {
       params.maxDurationMs,
       params.maxQuoteAgeMs,
       params.refundDelayMs,
+      params.withdrawDelayMs,
+      params.autoPayMaxBps,
     ]),
   ]);
 }
@@ -311,6 +368,8 @@ export function decodeParams(json: Json): Params {
     maxDurationMs: number(8),
     maxQuoteAgeMs: number(9),
     refundDelayMs: number(10),
+    withdrawDelayMs: number(11),
+    autoPayMaxBps: number(12),
   };
 }
 

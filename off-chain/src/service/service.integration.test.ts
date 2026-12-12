@@ -271,6 +271,14 @@ function brew(provider: YaciProvider): MeshWallet {
       const vault = await ok("/v1/vault");
       expect(vault.reserved).toBe("0");
       expect(BigInt(vault.nav)).toBe(20_000n * TUSD + 200n * TUSD - expected);
+      // Its record says the same: what it kept less what it paid is its change,
+      // and the share price moved by that over the one for one it started at.
+      expect(vault.day.trades).toBe(6);
+      expect(BigInt(vault.day.kept) - BigInt(vault.day.paid)).toBe(200n * TUSD - expected);
+      expect(vault.performance.sharePriceThen).toBe(1);
+      expect(vault.performance.change).toBeCloseTo(Number(200n * TUSD - expected) / Number(20_000n * TUSD), 9);
+      // A devnet minutes old has no yearly figure yet.
+      expect(vault.performance.apy).toBeNull();
 
       // ------------------------------------------------------ wallet-signed
       // A trade paid from the wallet: the wallet signs, the win goes back to it.
@@ -318,12 +326,51 @@ function brew(provider: YaciProvider): MeshWallet {
         fromAccount: (5_000n * TUSD).toString(),
       }).catch((error: Error) => error);
       expect(String(tooMuch)).toContain("NO_FUNDS");
+
+      // Leaving takes notice: the shares go into a request, and nothing is
+      // paid yet.
+      const mineNow = () => ok(`/v1/vault?address=${address}`);
+      const walletBefore = BigInt((await balance()).wallet.tusd);
+      const half = (BigInt(both.yourShares) / 2n).toString();
+      const { draft: asked } = await walletTx("vault.withdraw", { shares: half });
+      expect(asked.summary.claimableAt).toBeGreaterThan(Date.now() + 15_000);
+      const waiting = await until(mineNow, (v) => v.requests.length === 1);
+      expect(waiting.requests[0]).toMatchObject({
+        shares: half,
+        state: "waiting",
+        claimableAt: asked.summary.claimableAt,
+      });
+      expect(BigInt(waiting.yourShares)).toBe(BigInt(both.yourShares) - BigInt(half));
+      expect(BigInt((await balance()).wallet.tusd)).toBe(walletBefore);
+      // Not even its owner is paid early, and nobody else can take it back.
+      const request = waiting.requests[0].id as string;
+      const early = await api("/v1/tx/build", {
+        action: "vault.claim",
+        params: { request },
+        wallet: { changeAddress: address },
+      });
+      expect(early.body.error.code).toBe("NOT_DUE");
+      const notYours = await api("/v1/tx/build", {
+        action: "vault.cancel",
+        params: { request },
+        wallet: { changeAddress: operatorAddress },
+      });
+      expect(notYours.body.error.code).toBe("NOT_YOURS");
+      // The owner changes their mind: the shares come back.
+      await walletTx("vault.cancel", { request });
+      await until(mineNow, (v) => v.requests.length === 0 && v.yourShares === both.yourShares);
+
+      // They ask again, for everything. When the notice is over the keeper
+      // pays: the player signs nothing more.
       await walletTx("vault.withdraw", { shares: both.yourShares });
-      const after = await until(
-        () => ok(`/v1/vault?address=${address}`),
-        (v) => v.yourShares === "0",
-      );
+      const after = await until(mineNow, (v) => v.requests.length === 0 && v.yourShares === "0", 180);
       expect(after.yourValue).toBe("0");
+      const paidOut = await until(balance, (b) => BigInt(b.wallet.tusd) > walletBefore + 199n * TUSD);
+      expect(BigInt(paidOut.wallet.tusd)).toBeLessThanOrEqual(walletBefore + 200n * TUSD);
+      const notice = events.find((e) => e.event === "withdrawal");
+      expect(notice?.data.shares).toBe(both.yourShares);
+      expect(BigInt(notice?.data.amount)).toBe(BigInt(paidOut.wallet.tusd) - walletBefore);
+      expect(logs.some((line) => line.includes("Paying 1 withdrawal(s)"))).toBe(true);
 
       // Everything out of the trading account, back to the wallet.
       await walletTx("account.withdraw", { amount: "all" });

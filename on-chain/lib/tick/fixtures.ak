@@ -13,7 +13,7 @@ use protocol_settings.{ProtocolSettings}
 use tick/market.{Config}
 use tick/types.{
   Account, Higher, Params, Payout, Position, PositionState, Side, SignedPrice,
-  VaultState,
+  VaultState, Withdrawal, WithdrawalState,
 }
 
 pub const market_hash: PolicyId =
@@ -108,6 +108,8 @@ pub fn params() -> Params {
     max_duration_ms: 3_600_000,
     max_quote_age_ms: 120_000,
     refund_delay_ms: 600_000,
+    withdraw_delay_ms: 1_800_000,
+    auto_pay_max_bps: 100,
   }
 }
 
@@ -211,6 +213,22 @@ pub fn position_output(position: Position) -> Output {
           position.stake + position.reserve,
         ),
     datum: InlineDatum(PositionState { position }),
+    reference_script: None,
+  }
+}
+
+/// A withdrawal request of the owner's, paid to their wallet.
+pub fn withdrawal(shares: Int, claimable_at: Int) -> Withdrawal {
+  Withdrawal { owner, payout: to_wallet(), shares, claimable_at }
+}
+
+pub fn request_output(request: Withdrawal) -> Output {
+  Output {
+    address: market_address(),
+    value: assets.from_lovelace(2_000_000)
+      |> assets.add(market_hash, market.request_name, 1)
+      |> assets.add(market_hash, market.share_name, request.shares),
+    datum: InlineDatum(WithdrawalState { withdrawal: request }),
     reference_script: None,
   }
 }
