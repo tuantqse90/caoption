@@ -26,8 +26,11 @@ export type Pending = {
   confirmedAt?: number;
   /** False while no node has accepted it yet: it is offered again. */
   delivered: boolean;
-  /** Since when a position or a request it spends has been missing from the chain. */
-  missingSince?: number;
+  /**
+   * Since when the ledger itself has refused it while it waited for no other
+   * transaction of the service's.
+   */
+  refusedSince?: number;
 };
 
 export type PollResult = {
@@ -51,23 +54,70 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** How many vault transactions back an outrun transaction is looked for. */
 const MAX_WALK = 8;
 /**
- * How long a position or a request a transaction spends has to be missing
- * from the chain before the transaction is given up: an indexer between two
- * blocks can miss an output once, so one look is not believed.
+ * How many transactions the provider is asked about, in one pass, when
+ * something a waiting transaction spends is missing from the market.
  */
-const GONE_AFTER_MS = 3_000;
+const MAX_ASKED = 12;
 
-/** Why a node refused, in one short line for the log. */
-function reason(error: unknown): string {
-  const text = error instanceof Error ? error.message : typeof error === "string" ? error : JSON.stringify(error);
-  return (text ?? "refused").replace(/\s+/g, " ").slice(0, 300);
+/**
+ * How long a transaction the ledger refuses is offered again when it stands
+ * on nothing of the service's own that is still waiting. Everything it spends
+ * is then in a block, so no node is missing a parent of it, and a block's
+ * time is enough for every node to have seen them.
+ */
+const REFUSED_MS = 45_000;
+
+/** What one error in a chain of causes says, in words safe to log. */
+function said(value: unknown): string | null {
+  if (value instanceof Error) return value.message;
+  if (typeof value !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (parsed !== null && typeof parsed === "object") {
+      // A provider's answer, as its client reports it: the status and the node's own words.
+      const { data, status, message } = parsed as { data?: unknown; status?: unknown; message?: unknown };
+      if (data !== undefined) return `${status ?? ""} ${typeof data === "string" ? data : JSON.stringify(data)}`.trim();
+      if (typeof message === "string") return message;
+      // Anything else is a dump of the request, which says nothing and may name the provider's key.
+      return null;
+    }
+  } catch {
+    // Plain words.
+  }
+  return value;
+}
+
+/**
+ * Why a node refused, in one line for the log: what the node itself said
+ * first, then what that was wrapped in. No address of a provider is logged:
+ * it can hold a key.
+ */
+export function reason(error: unknown): string {
+  const parts: string[] = [];
+  let at: unknown = error;
+  for (let depth = 0; depth < 5 && at !== undefined && at !== null; depth++) {
+    const text = said(at);
+    if (text !== null && text !== "" && !parts.includes(text)) parts.push(text);
+    at = typeof at === "object" ? (at as { cause?: unknown }).cause : undefined;
+  }
+  return (parts.reverse().join(" | ") || "refused")
+    .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, "<url>")
+    .replace(/\s+/g, " ")
+    .slice(0, 700);
+}
+
+/** Whether a failed submit is the ledger's refusal, and not an answer that was lost. */
+function refusedBy(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "REJECTED";
 }
 
 export class Chain {
   private pending: Pending[] = [];
   private settingsCache: { utxo: Utxo; at: number } | null = null;
-  /** Which vault output a transaction in a block spent: read once, it never changes. */
-  private readonly vaultSpent = new Map<string, string | null>();
+  /** What a transaction in a block spent: read once, it never changes. */
+  private readonly spentBy = new Map<string, { all: Set<string>; vault: string | null }>();
+  /** The transactions of the service that were seen in a block. */
+  private readonly landed = new Set<string>();
 
   constructor(
     private readonly tick: Tick,
@@ -232,26 +282,47 @@ export class Chain {
   }
 
   /**
-   * The vault output a transaction in a block spent, as the provider reports
-   * that transaction's inputs; null when it spent none.
+   * What a transaction in a block spent, as the provider reports that
+   * transaction's inputs: all of them, and the vault output among them, if
+   * any.
    */
-  private async vaultSpentBy(txHash: string): Promise<string | null> {
-    const known = this.vaultSpent.get(txHash);
+  private async inputsOf(txHash: string): Promise<{ all: Set<string>; vault: string | null }> {
+    const known = this.spentBy.get(txHash);
     if (known !== undefined) return known;
     const data = await this.provider.get(`txs/${txHash}/utxos`);
     if (!Array.isArray(data?.inputs)) throw new Error("The provider does not report inputs");
     const unit = this.tick.scripts.market.vaultUnit;
-    let spent: string | null = null;
+    const all = new Set<string>();
+    let vault: string | null = null;
     for (const input of data.inputs) {
       if (input?.collateral === true || input?.reference === true) continue;
-      const holds = Array.isArray(input?.amount) && input.amount.some((a: { unit?: string }) => a?.unit === unit);
-      if (holds && typeof input.tx_hash === "string" && Number.isInteger(input.output_index)) {
-        spent = `${input.tx_hash}#${input.output_index}`;
-      }
+      if (typeof input?.tx_hash !== "string" || !Number.isInteger(input?.output_index)) continue;
+      const spent = `${input.tx_hash}#${input.output_index}`;
+      all.add(spent);
+      if (Array.isArray(input.amount) && input.amount.some((a: { unit?: string }) => a?.unit === unit)) vault = spent;
     }
-    if (this.vaultSpent.size > 500) this.vaultSpent.clear();
-    this.vaultSpent.set(txHash, spent);
-    return spent;
+    if (this.spentBy.size > 2_000) this.spentBy.clear();
+    const found = { all, vault };
+    this.spentBy.set(txHash, found);
+    return found;
+  }
+
+  /** The vault output a transaction in a block spent; null when it spent none. */
+  private async vaultSpentBy(txHash: string): Promise<string | null> {
+    return (await this.inputsOf(txHash)).vault;
+  }
+
+  /** Whether a transaction spends an output of another tracked one that is in no block yet. */
+  private waitsForOurs(p: Pending): boolean {
+    const waiting = new Set(
+      this.pending.filter((q) => q !== p && q.confirmedAt === undefined).map((q) => q.built.txHash),
+    );
+    return p.built.inputs.some((input) => waiting.has(input.txHash));
+  }
+
+  /** A transaction of the service's own: one it tracks, or one it saw land. */
+  private ours(txHash: string): boolean {
+    return this.landed.has(txHash) || this.has(txHash);
   }
 
   /**
@@ -302,56 +373,77 @@ export class Chain {
   }
 
   /**
-   * The tracked transactions that spend a position, or a withdrawal request,
-   * somebody else has spent. Anyone holding the signed price can settle or
-   * decide a position, an owner can take or cancel their own request, and a
-   * service that starts again can find its own earlier settlement still on
-   * its way; either way what a waiting transaction takes from the market is
-   * then no longer there, and the transaction can never land. Without this it
-   * would be offered until its validity ends, with every later transaction
-   * built on the vault output it will never make.
+   * The tracked transactions that spend a position, what a decided one left,
+   * or a withdrawal request that a transaction in a block has already spent.
+   * Anyone holding the signed price can settle or decide a position, an owner
+   * can take or cancel their own request, and a service that starts again can
+   * find its own earlier settlement still on its way; either way the waiting
+   * transaction can never land. Without this it would be offered until its
+   * validity ends, with every later transaction built on the vault output it
+   * will never make.
    *
-   * It looks at the inputs that hold a position or a request token and were
-   * in a block when the transaction was built. One of them missing from the
-   * market on two looks, a moment apart, while the transaction itself is in
-   * no block, is taken as proof. A provider that does not answer proves
-   * nothing.
+   * As with an outrun transaction, nothing is given up on a guess. That an
+   * output is missing from what the provider shows proves nothing: an indexer
+   * shows an output a moment after the transaction that made it, and not
+   * every answer comes from the same moment. What counts is a transaction in
+   * a block, not one of the service's own, whose inputs name the output. It
+   * is looked for where it has to be: a close without the vault leaves the
+   * position's token at the market in an output it made, and every other way
+   * of spending a position or a request spends the vault, so it is among the
+   * transactions that made the vault as it now is.
    */
-  private async goneBy(now: number): Promise<Pending[]> {
-    const { address, positionUnit, requestUnit } = this.tick.scripts.market;
-    const unconfirmed = new Set(
-      this.pending.filter((p) => p.confirmedAt === undefined).map((p) => p.built.txHash),
-    );
+  private async goneBy(): Promise<Pending[]> {
+    const { address, vaultUnit, positionUnit, requestUnit } = this.tick.scripts.market;
     const waiting = this.pending.filter((p) => p.confirmedAt === undefined);
-    const missing = new Set<Pending>();
-    for (const unit of [positionUnit, requestUnit]) {
-      const taken = (p: Pending) =>
-        p.built.inputs.filter((input) => (input.value[unit] ?? 0n) > 0n && !unconfirmed.has(input.txHash));
-      const takers = waiting.filter((p) => taken(p).length > 0);
-      if (takers.length === 0) continue;
-      let there: Set<string>;
-      try {
-        there = new Set((await this.read(address, unit)).map(outRefId));
-      } catch {
-        // No proof this time, for any of them.
-        return [];
-      }
-      for (const p of takers) {
-        if (!taken(p).every((input) => there.has(outRefId(input)))) missing.add(p);
-      }
-    }
-    const dead: Pending[] = [];
-    // Two looks have to be two reads: the second comes after the first has
-    // left the cache.
-    const patience = Math.max(GONE_AFTER_MS, this.cacheMs);
+    // What each takes from the market that the service did not just make itself.
+    const takes = new Map<Pending, string[]>();
     for (const p of waiting) {
-      if (!missing.has(p)) {
-        p.missingSince = undefined;
-      } else if (p.missingSince === undefined) {
-        p.missingSince = now;
-      } else if (now - p.missingSince >= patience) {
-        dead.push(p);
+      const taken = p.built.inputs
+        .filter((input) => (input.value[positionUnit] ?? 0n) > 0n || (input.value[requestUnit] ?? 0n) > 0n)
+        .filter((input) => !this.has(input.txHash))
+        .map(outRefId);
+      if (taken.length > 0) takes.set(p, taken);
+    }
+    if (takes.size === 0) return [];
+    const dead: Pending[] = [];
+    try {
+      const positions = await this.read(address, positionUnit);
+      const there = new Set(positions.map(outRefId));
+      for (const request of await this.read(address, requestUnit)) there.add(outRefId(request));
+      const lost = new Map<Pending, string[]>();
+      for (const [p, taken] of takes) {
+        const missing = taken.filter((id) => !there.has(id));
+        if (missing.length > 0) lost.set(p, missing);
       }
+      if (lost.size === 0) return [];
+
+      // Who may have spent them: whoever made an output with a position token
+      // at the market, and whoever made the vault as it is, a few steps back.
+      let asked = 0;
+      const looked = new Set<string>();
+      /** What `txHash` spent, when it is not the service's own and can be asked about. */
+      const spentBy = async (txHash: string) => {
+        if (this.ours(txHash) || looked.has(txHash)) return null;
+        looked.add(txHash);
+        if (!this.spentBy.has(txHash) && ++asked > MAX_ASKED) return null;
+        try {
+          const spent = await this.inputsOf(txHash);
+          for (const [p, missing] of lost) {
+            if (!dead.includes(p) && missing.some((id) => spent.all.has(id))) dead.push(p);
+          }
+          return spent;
+        } catch {
+          // The provider does not know it yet, or does not answer.
+          return null;
+        }
+      };
+      for (const utxo of positions) await spentBy(utxo.txHash);
+      let maker: string | undefined = (await this.read(address, vaultUnit))[0]?.txHash;
+      for (let step = 0; step < MAX_WALK && maker !== undefined; step++) {
+        maker = (await spentBy(maker))?.vault?.slice(0, 64);
+      }
+    } catch {
+      // No more proof this time.
     }
     return dead;
   }
@@ -379,6 +471,8 @@ export class Chain {
       }
       if (seen) {
         p.confirmedAt = now;
+        if (this.landed.size > 20_000) this.landed.clear();
+        this.landed.add(p.built.txHash);
         p.delivered = true;
         result.confirmed.push(p);
         continue;
@@ -387,9 +481,24 @@ export class Chain {
         try {
           await p.built.submit();
           p.delivered = true;
+          p.refusedSince = undefined;
           this.log(`Accepted by a node after ${Math.round((now - p.submittedAt) / 1000)} s: ${p.built.txHash}`);
-        } catch {
-          // Still refused: offered again at the next look.
+        } catch (error) {
+          // Still refused: offered again at the next look. Unless nothing can
+          // change that: no delivery of it went through, so it cannot land
+          // later, and it waits for no transaction of the service's, so no
+          // node will come to know more about it than it knows now.
+          if (!refusedBy(error) || this.waitsForOurs(p)) {
+            p.refusedSince = undefined;
+          } else {
+            p.refusedSince ??= now;
+            if (now - p.refusedSince >= REFUSED_MS) {
+              const seconds = Math.round((now - p.submittedAt) / 1000);
+              this.log(`Refused for ${seconds} s, given up: ${p.built.txHash} (${reason(error)})`);
+              result.failed.push(p);
+              continue;
+            }
+          }
         }
       }
       if (now > p.until) {
@@ -405,7 +514,7 @@ export class Chain {
       result.outrun.add(p.built.txHash);
     }
 
-    for (const p of await this.goneBy(now)) {
+    for (const p of await this.goneBy()) {
       if (result.failed.includes(p)) continue;
       result.failed.push(p);
       result.gone.add(p.built.txHash);
