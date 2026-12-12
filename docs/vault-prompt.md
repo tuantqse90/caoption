@@ -28,16 +28,19 @@ version:
 
 | Who | Puts in | Gets |
 |-----|---------|------|
-| Trader | A stake | Stake plus 80 to 84% of it when right, nothing when wrong |
+| Trader | A stake | Stake plus 90 to 95% of it when right, nothing when wrong |
 | LP | tUSD, for shares | A part of everything the vault keeps, and of everything it pays |
 | Operator | The service: prices, settlement, fees in ADA | Nothing from the vault. It may hold shares like anyone else |
 
-**Where the return comes from.** A win pays less than the stake: 84% on
-BTC/USD, 82% on ETH/USD, 80% on ADA/USD and SOL/USD (the protocol allows 70 to
-95%). On a market where up and down are equally likely, out of every 100 tUSD
-staked the vault keeps 100 half the time and pays 80 to 84 the other half:
-**8 to 10 tUSD per 100 staked, on average**. The LPs' return is that edge
-times the volume, divided by the size of the vault.
+**Where the return comes from.** A win pays less than the stake: 90% on a quiet
+market, a point more for every 200 tUSD staked on it in the last hour, 95% from
+1,000 on (the protocol allows 70 to 95%). On a market where up and down are
+equally likely, out of every 100 tUSD staked the vault keeps 100 half the time
+and pays 90 to 95 the other half: **2.5 to 5 tUSD per 100 staked, on
+average**. The LPs' return is that edge times the volume, divided by the size
+of the vault. The edge is widest where few trades are made, because there luck
+counts most, and narrows where many are (first built with fixed rates of 80 to
+84% per market; the schedule is in `off-chain/src/service/payout.ts`).
 
 **What can go wrong for LPs.** The edge is an average. Over a few trades the
 vault can lose; a market that trends while everyone bets with it loses more.

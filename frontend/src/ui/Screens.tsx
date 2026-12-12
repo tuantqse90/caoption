@@ -3,7 +3,8 @@ import { useState } from "react";
 import type { WithdrawalRequest } from "../api/types";
 import { clock, countdown, dayTime, durationLabel } from "../lib/grid";
 import { ada, exactAmount, formatPrice, formatUnits, parseAmount, toBig, usd } from "../lib/money";
-import { edgeRange, payoutRange, sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
+import { edgeRange, payoutRange, percent, scheduleLine } from "../lib/payout";
+import { sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { depositSources } from "../store/store";
 import { AmountField, blockWait, CopyText, ErrorNote, FaucetButton, TxLink, useAction, Working } from "./common";
@@ -48,7 +49,7 @@ export function Welcome() {
   useLive(2);
   const [connecting, setConnecting] = useState(false);
   if (!config) return null;
-  const top = Math.max(...config.feeds.map((f) => f.payoutBps), 0);
+  const top = Math.max(...config.feeds.map((f) => f.payoutBps), config.payout?.busyBps ?? 0);
   const shortest = Math.min(...config.durations.map((d) => d.seconds));
   const hero = config.feeds[0];
   const heroPrice = hero ? store.live.prices.get(hero.id)?.price : undefined;
@@ -92,7 +93,7 @@ export function Welcome() {
               <dd>in the vault</dd>
             </div>
             <div>
-              <dt>{Math.round(top / 100)}%</dt>
+              <dt>{percent(top)}%</dt>
               <dd>top payout</dd>
             </div>
             <div>
@@ -120,7 +121,7 @@ export function Welcome() {
               </div>
               <div className="welcome-profit">
                 <span>Profit</span>
-                <b>+{Math.round(hero.payoutBps / 100)}%</b>
+                <b>+{percent(hero.payoutBps)}%</b>
               </div>
               <div className="welcome-side side-down">
                 <IconDown size={22} stroke={2.2} /> Lower
@@ -478,10 +479,17 @@ export function VaultScreen() {
           <h2 className="gap">How it earns</h2>
           <p className="muted">
             When a trade opens, the vault sets aside what a win would pay, next to the trader's stake. A trader who is right takes both.
-            A trader who is wrong leaves the stake to the vault. A win pays {payoutRange(config.feeds)} of the stake, less than the stake
-            itself, so over many trades the vault keeps the difference: about {edgeRange(config.feeds)} of every $100 staked when up and
-            down are equally likely. Over a few trades it can lose. The APY above is what the share price did, not a promise.
+            A trader who is wrong leaves the stake to the vault. A win pays {payoutRange(config.feeds, config.payout)} of the stake, less
+            than the stake itself, so over many trades the vault keeps the difference: about {edgeRange(config.feeds, config.payout)} of
+            every $100 staked when up and down are equally likely. Over a few trades it can lose. The APY above is what the share price
+            did, not a promise.
           </p>
+          {scheduleLine(config.payout) && (
+            <p className="muted">
+              What a win pays follows each market's volume: {scheduleLine(config.payout)}. The margin is widest while few trades are
+              made, when luck counts most, and narrows as the stakes add up.
+            </p>
+          )}
 
           <h2 className="gap">Leaving the vault</h2>
           <p className="muted">

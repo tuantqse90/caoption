@@ -10,6 +10,7 @@ import {
   type Draft,
   type Feed,
   type FeedEvent,
+  type PayoutEvent,
   type Position,
   type PriceEvent,
   type PricePoint,
@@ -346,7 +347,10 @@ export class Store {
       withdrawal: (paid) => this.onWithdrawal(paid),
       feed: (event) => this.onFeed(event),
       profile: (profile) => this.onProfile(profile),
+      payout: (event) => this.onPayout(event),
       status: (online) => {
+        // Events were missed while the connection was down: ask for the rates.
+        if (online && !this.state.online) void this.reloadPayouts();
         if (online !== this.state.online) this.set({ online });
       },
     });
@@ -548,6 +552,30 @@ export class Store {
   }
 
   /** Somebody changed their name: show it wherever they already are. */
+  /** A market pays more or less than a moment ago: the ticket follows. */
+  private onPayout(event: PayoutEvent): void {
+    const { config } = this.state;
+    if (config === null) return;
+    this.set({
+      config: {
+        ...config,
+        feeds: config.feeds.map((f) =>
+          f.id === event.feed ? { ...f, payoutBps: event.payoutBps, volume: event.volume, next: event.next } : f,
+        ),
+      },
+    });
+  }
+
+  private async reloadPayouts(): Promise<void> {
+    try {
+      const fresh = await this.api.config();
+      const { config } = this.state;
+      if (config !== null) this.set({ config: { ...config, feeds: fresh.feeds, payout: fresh.payout } });
+    } catch {
+      // The next event, or the next trade, brings them.
+    }
+  }
+
   private onProfile(profile: Profile): void {
     const social = this.state.social;
     if (social === null) return;
@@ -927,7 +955,15 @@ export class Store {
     const eventsBefore = this.balanceEvents;
     this.set({ inFlight: this.state.inFlight + 1 });
     try {
-      const quoted = await this.api.trade({ owner: wallet.keyHash, feed, side, stake: stake.toString(), duration });
+      const quoted = await this.api.trade({
+        owner: wallet.keyHash,
+        feed,
+        side,
+        stake: stake.toString(),
+        duration,
+        // What the ticket shows: nobody is paid less than they saw.
+        minPayoutBps: this.feedOf(feed)?.payoutBps,
+      });
       placed = quoted.position;
       answered = true;
       this.set({ inFlight: Math.max(0, this.state.inFlight - 1) });
@@ -943,7 +979,10 @@ export class Store {
         this.set({ positions: this.state.positions.filter((p) => p.id !== placed!.id) });
         this.notify("error", "Not placed", "Your stake was not used.");
         void this.refresh();
-      } else this.notify("error", "Can't place this trade", describeError(err));
+      } else {
+        if (err instanceof ApiError && err.code === "PAYOUT_MOVED") void this.reloadPayouts();
+        this.notify("error", "Can't place this trade", describeError(err));
+      }
     }
   }
 

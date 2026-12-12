@@ -27,7 +27,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | **On chain** | 3 Aiken validators (Plutus V3) and a contracts-library Settings instance. One `market` script is the vault, the open positions, the withdrawal requests and the policy of 4 tokens. 7 vault actions, 13 parameters. |
 | **Off chain** | A protocol library with one method per transaction, and an operator service: price oracle, an HTTP API (13 JSON endpoints and an event stream), transaction chaining, a settlement keeper, and house bots that keep the demo trading. |
 | **Web app** | Vite + React, a thin client: it never builds a transaction and never reads the chain. Its own canvas chart with six indicators, a live feed of everybody's trades, a leaderboard, desktop and phone layouts. |
-| **Tests** | 151 validator tests, 108 off-chain, 123 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
+| **Tests** | 151 validator tests, 122 off-chain, 140 frontend, and 2 end-to-end runs on a throwaway devnet. One command: `just test`. |
 | **Specified** | [`spec/tick.md`](spec/tick.md): 15 transactions, 11 invariants, and the known limits. |
 | **Run it** | `just frontend` |
 
@@ -79,7 +79,7 @@ The parameters this instance runs with, as its Settings hold them:
 
 | Parameter | Value | Meaning |
 |-----------|-------|---------|
-| `payout_min_bps` to `payout_max_bps` | 70% to 95% | The band a win may pay, relative to the stake. The service quotes 84% on BTC/USD, 82% on ETH/USD, 80% on ADA/USD and SOL/USD. |
+| `payout_min_bps` to `payout_max_bps` | 70% to 95% | The band a win may pay, relative to the stake. The service quotes 90% on a quiet market and up to 95% on a busy one: see [What a win pays](#what-a-win-pays). |
 | `min_stake` to `max_stake` | 1 to 1,000 tUSD | The size of one trade. |
 | `max_exposure_bps` | 25% | The most of the vault that may be locked in open trades. |
 | `min_lead_ms` to `max_duration_ms` | 20 s to 20 min | From the quote to the expiry. Rounds of 3, 5 and 15 minutes are sold. |
@@ -249,8 +249,8 @@ flowchart LR
   subgraph TEST["just test, in this order"]
     direction LR
     T0["on-chain build<br/>the blueprint"] --> T1["on-chain<br/>151 Aiken tests"]
-    T1 --> T2["off-chain<br/>108 unit tests"]
-    T2 --> T3["frontend<br/>123 unit tests"]
+    T1 --> T2["off-chain<br/>122 unit tests"]
+    T2 --> T3["frontend<br/>140 unit tests"]
     T3 --> T4["devnet<br/>a throwaway Yaci chain,<br/>2 end-to-end runs"]
   end
   BUILD ~~~ TEST
@@ -612,7 +612,7 @@ The keeper is a loop in the operator service, and it holds no special right: `Se
 
 ### The vault: two prices and notice
 
-Anyone can deposit tUSD into the vault for shares. The vault keeps the stakes of losing trades and pays the winnings of winning ones; a win pays 80 to 84% of the stake, so at even odds the vault keeps about $8 to $10 of every $100 staked, and the share price moves with it, up or down. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature.
+Anyone can deposit tUSD into the vault for shares. The vault keeps the stakes of losing trades and pays the winnings of winning ones; a win pays 90 to 95% of the stake (see [What a win pays](#what-a-win-pays)), so at even odds the vault keeps about $2.50 to $5 of every $100 staked, and the share price moves with it, up or down. A deposit takes its tUSD from the wallet, and what the wallet does not hold from the trading account, in one transaction with one signature.
 
 The share price counts an open trade as if nothing would happen, but each one ends one of two ways. So shares are never bought or redeemed at the share price:
 
@@ -650,6 +650,37 @@ The Vault page shows the record: the share price's change on a yearly scale (APY
 </p>
 
 *The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature. The instance is three hours old here, so it shows the return since launch; the APY takes its place after a day of record.*
+
+### What a win pays
+
+A win pays less than the stake, and that difference is all the vault earns. How thin it can be depends on how much is traded. Over a few trades the vault's result is mostly luck, and a wide margin is what keeps its providers ahead; over many, the same margin adds up faster than the luck does, and part of it can go back to the traders. So each market pays its lowest rate while it is quiet and steps up with the stakes of its last hour ([`off-chain/src/service/payout.ts`](off-chain/src/service/payout.ts)):
+
+| Staked on the market in the last hour | A win pays | The vault keeps, per $100 staked at even odds |
+|---|---|---|
+| under $200 | 90% | $5.00 |
+| $200 | 91% | $4.50 |
+| $400 | 92% | $4.00 |
+| $600 | 93% | $3.50 |
+| $800 | 94% | $3.00 |
+| $1,000 or more | 95% | $2.50 |
+
+Those are the defaults (`PAYOUT_QUIET_BPS`, `PAYOUT_BUSY_BPS`, `PAYOUT_FULL_VOLUME`). The hosted instance sets the full volume to $250, a step every $50, so that the house bots and a visitor's own trades are enough to move a rate.
+
+| | |
+|---|---|
+| What counts | The stakes of the trades on that market whose opening transaction is in a block, for one hour. A quote nobody signed counts for nothing, so asking for quotes cannot raise a rate. Bots' trades count like anybody's. |
+| What it costs to push a rate up | More than it brings. Every trade on the way pays the margin of its own step, and the trade made at the top still leaves the vault 2.5% at even odds. |
+| What the trader is promised | The rate on the ticket. The app sends it with the trade (`minPayoutBps`); if the market pays less by then, the service answers `PAYOUT_MOVED` and builds nothing. The winnings are in the transaction the trader signs. |
+| What is on chain | Only the band: the validator holds every reserve between `payout_min_bps` and `payout_max_bps` of its stake (70 to 95%). Where in the band a quote falls is the operator's choice, made here; the app is told of every change over the event stream. |
+
+Why a thin margin belongs only where there is volume: the chance that the vault is behind after a number of trades of the same size, at even odds.
+
+| A win pays | after 100 trades | after 1,000 | after 3,000 | after 10,000 |
+|---|---|---|---|---|
+| 90% | 30% | 4.8% | 0.2% | under 0.1% |
+| 95% | 40% | 21% | 8% | 0.5% |
+
+At 95% a trader has to be right 51.3% of the time to break even; at 90%, 52.6%. The narrower the margin, the less of a trader's edge the vault can absorb, which is what the exposure cap and the notice on withdrawals are there to bound.
 
 ### The operator service
 
@@ -978,9 +1009,9 @@ The pause switch, exercised on the same instance through the contracts-library S
 | Where | What | Run |
 |-------|------|-----|
 | `on-chain/` | 151 Aiken tests of our validators: 108 of the market, 23 of the trading account, 8 of the arithmetic, 7 of the oracle's proof, 5 of the stablecoin. Every action's happy path and the attacks on it, as listed under [Security](#attacks-and-the-tests-that-refuse-them). | `just test-on-chain` |
-| `off-chain/` | 108 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature. | `just test-off-chain` |
-| `frontend/` | 123 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client. | `just test-frontend` |
-| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. | `just test-integration` |
+| `off-chain/` | 122 unit tests: codecs against the on-chain data shapes, the vault arithmetic and its two prices, the vault's record (APY, the last day), the oracle's signatures against the same vectors the Aiken tests use, price rounding, the price history for the chart, the expiry grid, how long a trade may take to reach a block, the rationing of the faucet and of one-tap trades, the API's compression of long answers, names, the feed and the leaderboard, and the house bots against a service that checks every signature. | `just test-off-chain` |
+| `frontend/` | 140 unit tests: money and expiry maths, keys and addresses, candles and the chart's indicators, the built-in simulation, the store's trade and vault flows, signed profiles, the feed and the leaderboard, the HTTP client. | `just test-frontend` |
+| devnet | Two end-to-end runs on a throwaway Yaci DevKit chain. The **protocol**: deploy, liquidity, three chained one-tap trades, batch settlement (win, loss, tie), pause and unpause, refund, and leaving the vault: a request, a payment the validator refuses as too early, a cancellation, a request that nobody but its owner can have paid while a large trade is open, and a last request paid after the notice. The **service**, driven over HTTP as the app drives it: faucet, account, six one-tap trades, a rebuild after the vault moved, a forged signature, settlement by the keeper, the win rate stepping up with the stakes that landed and a trade refused because its page showed a rate the market no longer pays, a wallet-signed trade, liquidity in from the wallet and from the trading account, a withdrawal request, its cancellation, and a second one the keeper pays by itself; then the feed and the leaderboard of all that, a name taken with the trading key and the forged, stale and repeated changes that are refused, and two house bots and a liquidity bot funding themselves, trading and being settled. | `just test-integration` |
 
 `just test` runs all of them; the devnet part takes a few minutes.
 

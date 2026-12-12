@@ -126,8 +126,9 @@ describe("simulation: a one-tap trade", () => {
     expect(quoted.position.openedAt).toBe(w.now());
     expect(quoted.position.expiry).toBe(expiryFor(w.now(), 180, 90));
     expect(quoted.position.stake).toBe(tusd(25).toString());
-    expect(quoted.position.reserve).toBe(tusd(21).toString());
-    expect(quoted.position.payout).toBe(tusd(46).toString());
+    // A quiet market: a win adds 90% of the stake.
+    expect(quoted.position.reserve).toBe("22500000");
+    expect(quoted.position.payout).toBe("47500000");
     expect(quoted.position.oneTap).toBe(true);
     expect(signed.position.state).toBe("sending");
     // The stake left the account at the tap.
@@ -137,7 +138,7 @@ describe("simulation: a one-tap trade", () => {
     const open = (await w.sim.positions(w.owner)).open[0]!;
     expect(open.state).toBe("open");
     expect(open.strike).toBe(quoted.position.strike);
-    expect((await w.sim.vault()).reserved).toBe(tusd(21).toString());
+    expect((await w.sim.vault()).reserved).toBe("22500000");
 
     // To the expiry: settling, with the closing price fixed.
     w.advance(open.expiry - w.now());
@@ -158,8 +159,8 @@ describe("simulation: a one-tap trade", () => {
     const vaultChange = BigInt(after.nav) - BigInt(before.nav);
     if (final.closePrice! > final.strike) {
       expect(final.state).toBe("won");
-      expect(account).toBe(tusd(75) + tusd(46));
-      expect(vaultChange).toBe(-tusd(21));
+      expect(account).toBe(tusd(75) + 47_500_000n);
+      expect(vaultChange).toBe(-22_500_000n);
     } else if (final.closePrice! < final.strike) {
       expect(final.state).toBe("lost");
       expect(account).toBe(tusd(75));
@@ -483,7 +484,7 @@ describe("simulation: a wallet-signed trade and the vault", () => {
     await w.tap("higher", 3200);
     w.advance(4000);
     const busy = await w.sim.vault(w.address);
-    expect(BigInt(busy.reserved)).toBe((tusd(3200) * 8400n) / 10_000n);
+    expect(BigInt(busy.reserved)).toBe((tusd(3200) * 9000n) / 10_000n);
     expect(busy.autoPay).toBe(false);
     expect(busy.entryPrice).toBeGreaterThan(busy.sharePrice);
     expect(busy.exitPrice).toBeLessThan(busy.sharePrice);

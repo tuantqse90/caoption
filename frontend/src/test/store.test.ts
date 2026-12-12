@@ -224,8 +224,8 @@ describe("store: optimistic trade states", () => {
       expect(states).toEqual(["lost", "won"]);
       const tones = a.store.getState().notices.map((n) => n.tone).sort();
       expect(tones).toEqual(["loss", "win"]);
-      // $100 - $50 staked + $46 paid to the winner.
-      expect(a.store.getState().balance?.account.tusd).toBe(tusd(96).toString());
+      // $100 - $50 staked + $47.50 paid to the winner (a quiet market: 90%).
+      expect(a.store.getState().balance?.account.tusd).toBe("97500000");
     }
   });
 

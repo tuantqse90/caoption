@@ -861,6 +861,17 @@ input::placeholder {
   line-height: 14px;
   color: var(--soft);
 }
+/* What was traded on the market this hour, and the rate more of it brings. */
+.profit-step {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--soft);
+}
+.profit-step b {
+  font-weight: 500;
+  color: var(--green);
+}
 .side {
   display: flex;
   flex-direction: column;
@@ -2251,6 +2262,13 @@ input::placeholder {
   font-size: 16px;
   font-weight: 500;
   color: var(--green);
+}
+.pprofit-step {
+  margin-top: -2px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--soft);
 }
 .pside {
   flex: 1 1 0;

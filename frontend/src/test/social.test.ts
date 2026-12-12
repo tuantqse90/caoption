@@ -103,14 +103,14 @@ describe("simulation: the feed and the leaderboard", () => {
     const after = await w.sim.social(w.owner);
     // Newest first.
     expect(after.feed.map((e) => e.id)).toEqual([w.feed[1]!.id, w.feed[0]!.id]);
-    const pnl = final.state === "won" ? tusd(21) : final.state === "lost" ? -tusd(25) : 0n;
+    const pnl = final.state === "won" ? (tusd(25) * 9000n) / 10_000n : final.state === "lost" ? -tusd(25) : 0n;
     expect(after.leaders.day).toMatchObject([
       { rank: 1, owner: w.owner, trades: 1, wins: final.state === "won" ? 1 : 0, staked: tusd(25).toString(), pnl: pnl.toString() },
     ]);
     expect(after.you?.rows.all).toEqual(after.leaders.all[0]);
     expect(after.players).toBe(1);
     expect(after.bots).toBe(0);
-    if (final.state === "won") expect(w.feed[1]!.amount).toBe(tusd(21).toString());
+    if (final.state === "won") expect(w.feed[1]!.amount).toBe("22500000");
   });
 
   it("tells of liquidity added to the vault", async () => {

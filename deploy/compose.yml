@@ -21,6 +21,11 @@ services:
       BOTS_EVERY_SECONDS: "180"
       BOTS_VAULT_TARGET: "500000"
       BOTS_MIN_OPERATOR_ADA: "1500"
+      # What a win pays follows a market's volume
+      # (off-chain/src/service/payout.ts): 90% when quiet, 95% once 250 tUSD
+      # was staked on it within the hour, a point every 50. The default is
+      # 1 000; this low, the bots and one visitor are enough to move a rate.
+      PAYOUT_FULL_VOLUME: "250"
     ports:
       - "127.0.0.1:7710:8787"
     volumes:

@@ -16,6 +16,7 @@ import {
   type Health,
   type LeaderRow,
   type Player,
+  type PayoutSchedule,
   type Position,
   type PricePoint,
   type Profile,
@@ -83,7 +84,6 @@ type FeedState = {
   id: string;
   name: string;
   decimals: number;
-  payoutBps: number;
   base: number;
   /** Standard deviation of the relative move per second. */
   vol: number;
@@ -141,6 +141,21 @@ const UNSIGNED_TRADE_TTL_MS = 30_000;
 const WITHDRAW_DELAY_MS = 120_000;
 const AUTO_PAY_MAX_BPS = 100;
 const PAYOUT_MIN_BPS = 7000;
+/**
+ * What a win pays, by a market's stakes of the last hour: 90% while it is
+ * quiet, a point more for every $200, 95% from $1,000. The service's schedule
+ * (off-chain payout.ts), with the same numbers.
+ */
+const PAYOUT: PayoutSchedule = { quietBps: 9000, busyBps: 9500, stepBps: 100, fullVolume: tusd(1000).toString(), windowMs: 3_600_000 };
+/** The crowd's hour so far, so the markets do not all pay the same on the first look. */
+const CROWD_VOLUME: [feed: string, dollars: number, minutesAgo: number][] = [
+  ["BTC/USD", 380, 52],
+  ["BTC/USD", 270, 21],
+  ["ETH/USD", 240, 44],
+  ["ETH/USD", 190, 9],
+  ["SOL/USD", 215, 33],
+  ["ADA/USD", 90, 15],
+];
 /** The share price a week before the simulation starts, against the price at its start. */
 const WEEK_BEFORE = 1 / 1.0041;
 const WEEK_MS = 7 * 86_400_000;
@@ -208,6 +223,10 @@ export class SimService implements ApiClient {
   private readonly tallies = new Map<string, Tally>();
   private events: FeedEvent[] = [];
   private crowdTrades: CrowdTrade[] = [];
+  /** The stakes that landed, for the markets' volume. */
+  private landed: { feed: string; stake: bigint; at: number }[] = [];
+  /** What the open pages were last told of each market's rate. */
+  private readonly ratesSent = new Map<string, string>();
   private crowdNextAt = Number.POSITIVE_INFINITY;
   /** The crowd's own dice: the trading above does not change with it. */
   private readonly crowdRandom: () => number;
@@ -238,12 +257,15 @@ export class SimService implements ApiClient {
         });
       });
       this.crowdNextAt = this.startedAt + 4_000;
+      for (const [feed, dollars, minutesAgo] of CROWD_VOLUME) {
+        this.landed.push({ feed, stake: tusd(dollars), at: this.startedAt - minutesAgo * 60_000 });
+      }
     }
     this.feeds = [
-      { id: "BTC/USD", name: "Bitcoin", decimals: 2, payoutBps: 8400, base: 97_250, vol: 0.00016, price: 97_250, history: [] },
-      { id: "ETH/USD", name: "Ethereum", decimals: 2, payoutBps: 8400, base: 3_642, vol: 0.0002, price: 3_642, history: [] },
-      { id: "SOL/USD", name: "Solana", decimals: 3, payoutBps: 8200, base: 221.5, vol: 0.00026, price: 221.5, history: [] },
-      { id: "ADA/USD", name: "Cardano", decimals: 4, payoutBps: 8000, base: 0.4521, vol: 0.0003, price: 0.4521, history: [] },
+      { id: "BTC/USD", name: "Bitcoin", decimals: 2, base: 97_250, vol: 0.00016, price: 97_250, history: [] },
+      { id: "ETH/USD", name: "Ethereum", decimals: 2, base: 3_642, vol: 0.0002, price: 3_642, history: [] },
+      { id: "SOL/USD", name: "Solana", decimals: 3, base: 221.5, vol: 0.00026, price: 221.5, history: [] },
+      { id: "ADA/USD", name: "Cardano", decimals: 4, base: 0.4521, vol: 0.0003, price: 0.4521, history: [] },
     ];
     // Half an hour of history, so the chart is full on the first frame.
     const now = Math.floor(this.now() / 1000) * 1000;
@@ -360,6 +382,7 @@ export class SimService implements ApiClient {
       if (request.claimableAt <= t && this.quiet()) this.pay(request);
     }
     this.crowdStep(t);
+    this.tellRates();
   }
 
   // --------------------------------------------------------------- social
@@ -375,9 +398,44 @@ export class SimService implements ApiClient {
     return { ...this.player(owner), custom: this.bots.has(owner) || this.chosen.has(owner) };
   }
 
+  /** What a win pays on a market now, the stakes behind it and the next step. */
+  private rate(feedId: string): { payoutBps: number; volume: string; next: { payoutBps: number; volume: string } | null } {
+    const now = this.now();
+    this.landed = this.landed.filter((x) => x.at > now - PAYOUT.windowMs);
+    const volume = this.landed.reduce((sum, x) => (x.feed === feedId ? sum + x.stake : sum), 0n);
+    const steps = Math.ceil((PAYOUT.busyBps - PAYOUT.quietBps) / PAYOUT.stepBps);
+    const full = toBig(PAYOUT.fullVolume);
+    const reached = Number((volume * BigInt(steps)) / full > BigInt(steps) ? BigInt(steps) : (volume * BigInt(steps)) / full);
+    const at = (step: number) => (step >= steps ? PAYOUT.busyBps : PAYOUT.quietBps + step * PAYOUT.stepBps);
+    return {
+      payoutBps: at(reached),
+      volume: volume.toString(),
+      next:
+        reached >= steps
+          ? null
+          : { payoutBps: at(reached + 1), volume: ((full * BigInt(reached + 1) + BigInt(steps) - 1n) / BigInt(steps)).toString() },
+    };
+  }
+
+  /** Tell the open pages which market's rate, or the volume behind it, changed. */
+  private tellRates(): void {
+    for (const feed of this.feeds) {
+      const rate = this.rate(feed.id);
+      const key = JSON.stringify(rate);
+      const before = this.ratesSent.get(feed.id);
+      if (before === key) continue;
+      this.ratesSent.set(feed.id, key);
+      if (before !== undefined) this.emit(null, (h) => h.payout?.({ feed: feed.id, ...rate }));
+    }
+  }
+
   /** Tell everybody what just happened. */
   private tell(owner: string, event: Omit<FeedEvent, "id" | "t" | keyof Player>): void {
     const full: FeedEvent = { id: `e${++this.counter}`, t: this.now(), ...this.player(owner), ...event };
+    // A trade that opened counts toward its market's volume from here on.
+    if (event.kind === "open" && event.feed !== null && event.stake !== null) {
+      this.landed.push({ feed: event.feed, stake: toBig(event.stake), at: full.t });
+    }
     this.events.push(full);
     if (this.events.length > FEED_LIMIT) this.events.splice(0, this.events.length - FEED_LIMIT);
     this.emit(null, (h) => h.feed?.(full));
@@ -438,7 +496,7 @@ export class SimService implements ApiClient {
       feed: feed.id,
       side,
       stake,
-      reserve: mulBps(stake, feed.payoutBps),
+      reserve: mulBps(stake, this.rate(feed.id).payoutBps),
       strike: feed.price,
       expiry: expiryFor(t, 180, 90),
     });
@@ -813,7 +871,7 @@ export class SimService implements ApiClient {
       settings: { address: "addr_test1wz…simulated", policyId: "e1".repeat(28), paused: false },
       params: {
         payoutMinBps: PAYOUT_MIN_BPS,
-        payoutMaxBps: 9000,
+        payoutMaxBps: 9500,
         minStake: tusd(1).toString(),
         maxStake: tusd(5000).toString(),
         maxExposureBps: 3000,
@@ -824,7 +882,8 @@ export class SimService implements ApiClient {
         withdrawDelayMs: WITHDRAW_DELAY_MS,
         autoPayMaxBps: AUTO_PAY_MAX_BPS,
       },
-      feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, payoutBps: f.payoutBps })),
+      feeds: this.feeds.map((f) => ({ id: f.id, name: f.name, group: "Crypto", decimals: f.decimals, ...this.rate(f.id) })),
+      payout: PAYOUT,
       durations: [
         { seconds: 180, cutoff: 90 },
         { seconds: 300, cutoff: 90 },
@@ -845,7 +904,15 @@ export class SimService implements ApiClient {
   }
 
   /** Check a trade against the limits and make the position it would open. */
-  private quote(owner: string, feedId: string, side: Side, stakeText: string, duration: number, oneTap: boolean): SimPosition {
+  private quote(
+    owner: string,
+    feedId: string,
+    side: Side,
+    stakeText: string,
+    duration: number,
+    oneTap: boolean,
+    minPayoutBps?: number,
+  ): SimPosition {
     const config = this.configNow();
     const feed = this.feed(feedId);
     if (side !== "higher" && side !== "lower") throw new ApiError("BAD_SIDE", "A trade is higher or lower.");
@@ -854,7 +921,11 @@ export class SimService implements ApiClient {
     const stake = toBig(stakeText);
     if (stake < toBig(config.params.minStake)) throw new ApiError("STAKE_TOO_SMALL", "The smallest trade is $1.");
     if (stake > toBig(config.params.maxStake)) throw new ApiError("STAKE_TOO_LARGE", "The largest trade is $5,000.");
-    const reserve = mulBps(stake, feed.payoutBps);
+    const { payoutBps } = this.rate(feed.id);
+    if (minPayoutBps !== undefined && payoutBps < minPayoutBps) {
+      throw new ApiError("PAYOUT_MOVED", `This market now pays ${payoutBps / 100}% on a win. Tap again to trade at it.`, 409);
+    }
+    const reserve = mulBps(stake, payoutBps);
     if (reserve > this.liquid) throw new ApiError("VAULT_EMPTY", "The vault cannot cover this trade right now.");
     if ((this.reserved + reserve) * 10_000n > BigInt(config.params.maxExposureBps) * this.nav()) {
       throw new ApiError("EXPOSURE", "The vault has reached its limit of open trades. Try a smaller amount.");
@@ -1012,8 +1083,8 @@ export class SimService implements ApiClient {
         break;
       }
       case "trade": {
-        const { feed, side, stake, duration } = request.params;
-        position = this.quote(wallet.owner, feed, side, stake, duration, false);
+        const { feed, side, stake, duration, minPayoutBps } = request.params;
+        position = this.quote(wallet.owner, feed, side, stake, duration, false, minPayoutBps);
         if (toBig(stake) > wallet.walletTusd) throw new ApiError("INSUFFICIENT_FUNDS", "Your wallet does not hold that much tUSD.");
         expiresAt = Math.min(now + this.configNow().quoteHoldMs, position.expiry);
         summary = { ...summary, strike: position.strike, expiry: position.expiry };
@@ -1196,7 +1267,7 @@ export class SimService implements ApiClient {
     const now = this.now();
     if (!wallet.session) throw new ApiError("NO_SESSION", "One tap is not turned on for this wallet.");
     if (wallet.session.expiry <= now) throw new ApiError("SESSION_EXPIRED", "Your trading key has expired. Turn one tap on again.");
-    const position = this.quote(request.owner, request.feed, request.side, request.stake, request.duration, true);
+    const position = this.quote(request.owner, request.feed, request.side, request.stake, request.duration, true, request.minPayoutBps);
     const stake = toBig(position.stake);
     if (stake > wallet.accountTusd) {
       throw new ApiError("INSUFFICIENT_FUNDS", "Your trading account does not hold that much. Deposit to keep trading.");
@@ -1298,7 +1369,7 @@ export class SimService implements ApiClient {
       const at = now - agoMs;
       const past = feed.history.find(([t]) => t >= at)?.[1] ?? feed.price;
       const stake = tusd(dollars);
-      const reserve = mulBps(stake, feed.payoutBps);
+      const reserve = mulBps(stake, this.rate(feed.id).payoutBps);
       const txHash = this.hash();
       const p: SimPosition = {
         id: this.positionId(),
@@ -1338,7 +1409,7 @@ export class SimService implements ApiClient {
     for (const [side, dollars, won] of [["higher", 50, true], ["lower", 25, false]] as const) {
       const feed = this.feeds[1]!;
       const stake = tusd(dollars);
-      const reserve = mulBps(stake, feed.payoutBps);
+      const reserve = mulBps(stake, this.rate(feed.id).payoutBps);
       const txHash = this.hash();
       const strike = feed.price * 0.999;
       this.done.push({

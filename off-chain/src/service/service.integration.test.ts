@@ -92,6 +92,8 @@ function brew(provider: YaciProvider): MeshWallet {
       port: 0,
       durations: [{ seconds: 20, cutoff: 8 }],
       priceSource: new SimSource(FEEDS),
+      // A point more for every 10 tUSD that landed on a market in the last hour.
+      payout: { quietBps: 9_000, busyBps: 9_500, stepBps: 100, fullVolume: 50n * TUSD, windowMs: 3_600_000 },
       log: (line) => logs.push(line),
     });
 
@@ -118,6 +120,22 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(config.market.address).toBe(tick.scripts.market.address);
       expect(config.feeds.map((f: { id: string }) => f.id)).toContain("ADA/USD");
       expect(config.durations).toEqual([{ seconds: 20, cutoff: 8 }]);
+      // Nothing was traded yet: every market pays the least, and says what
+      // would raise it.
+      expect(config.payout).toEqual({
+        quietBps: 9_000,
+        busyBps: 9_500,
+        stepBps: 100,
+        fullVolume: (50n * TUSD).toString(),
+        windowMs: 3_600_000,
+      });
+      for (const feed of config.feeds) {
+        expect(feed).toMatchObject({
+          payoutBps: 9_000,
+          volume: "0",
+          next: { payoutBps: 9_100, volume: (10n * TUSD).toString() },
+        });
+      }
       expect((await ok("/v1/health")).ok).toBe(true);
       expect((await api("/v1/nothing")).status).toBe(404);
 
@@ -201,7 +219,8 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(Date.now() - started).toBeLessThan(15_000);
       for (const position of taps) expect(position.state).toBe("sending");
       expect(new Set(taps.map((p) => p.id)).size).toBe(3);
-      expect(BigInt(taps[0]!.payout)).toBe(18n * TUSD);
+      // The first one found a quiet market: 10 staked, 9 on top for a win.
+      expect(BigInt(taps[0]!.payout)).toBe(19n * TUSD);
       expect((await balance()).account.tusd).toBe((165n * TUSD).toString());
 
       // A stale draft: two quotes over the same vault, the first one signed.
@@ -269,6 +288,45 @@ function brew(provider: YaciProvider): MeshWallet {
       expect(events.some((e) => e.event === "balance")).toBe(true);
       expect(events.some((e) => e.event === "vault")).toBe(true);
 
+      // ------------------------------------------------------------ payouts
+      // What a win pays follows the stakes that landed on a market. 32 tUSD
+      // on ADA/USD are three steps up from 90%; the others stayed quiet.
+      const feedNow = async (id: string) =>
+        (await ok("/v1/config")).feeds.find((f: { id: string }) => f.id === id) as {
+          payoutBps: number;
+          volume: string;
+          next: { payoutBps: number; volume: string } | null;
+        };
+      expect(await feedNow("ADA/USD")).toMatchObject({
+        payoutBps: 9_300,
+        volume: (32n * TUSD).toString(),
+        next: { payoutBps: 9_400, volume: (40n * TUSD).toString() },
+      });
+      expect(await feedNow("BTC/USD")).toMatchObject({ payoutBps: 9_000, volume: (5n * TUSD).toString() });
+      // Every position was paid at the rate of the moment it was quoted,
+      // somewhere between the two.
+      for (const position of closed.closed) {
+        const rate = Number(((BigInt(position.payout) - BigInt(position.stake)) * 10_000n) / BigInt(position.stake));
+        expect(rate).toBeGreaterThanOrEqual(9_000);
+        expect(rate).toBeLessThanOrEqual(9_300);
+      }
+      // The open page was told as it happened, step by step.
+      const steps = events.filter((e) => e.event === "payout" && e.data.feed === "ADA/USD").map((e) => e.data.payoutBps);
+      expect(steps[steps.length - 1]).toBe(9_300);
+      expect([...steps].sort((a, b) => a - b)).toEqual(steps);
+      // A page that still shows more than the market pays is told so, and
+      // nothing is built: nobody is paid less than they saw.
+      const behind = await api("/v1/trade", {
+        owner,
+        feed: "ADA/USD",
+        side: "higher",
+        stake: "1000000",
+        duration: 20,
+        minPayoutBps: 9_400,
+      });
+      expect(behind.status).toBe(409);
+      expect(behind.body.error.code).toBe("PAYOUT_MOVED");
+
       // ------------------------------------------------------------- social
       // Everybody is told of every trade and every result, under a name, and
       // the leaderboard adds them up: winnings less lost stakes.
@@ -332,13 +390,18 @@ function brew(provider: YaciProvider): MeshWallet {
         side: "lower",
         stake: (50n * TUSD).toString(),
         duration: 20,
+        // What the page showed for a market nobody traded yet.
+        minPayoutBps: 9_000,
       });
       expect(traded.position.oneTap).toBe(false);
+      expect(BigInt(traded.position.payout)).toBe(95n * TUSD);
       const fromWallet = await until(
         async () => (await ok(`/v1/positions?owner=${owner}`)).closed.find((p: ApiPosition) => p.id === traded.position.id),
         (p) => p !== undefined,
         120,
       );
+      // 50 tUSD landed on SOL/USD: it pays the most now, with no step left.
+      expect(await feedNow("SOL/USD")).toMatchObject({ payoutBps: 9_500, volume: (50n * TUSD).toString(), next: null });
       let walletExpected = 750n * TUSD;
       if (fromWallet.state === "won") walletExpected += BigInt(fromWallet.payout);
       if (fromWallet.state === "tie") walletExpected += 50n * TUSD;

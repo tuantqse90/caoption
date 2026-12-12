@@ -15,7 +15,8 @@ import {
   verifyTxHash,
 } from "../lib/keys";
 import { ada, exactAmount, formatPrice, formatUnits, mulBps, parseAmount, toBig, tusd, usd, usdShort } from "../lib/money";
-import { edgeRange, payoutRange, sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
+import { edgeRange, payoutRange } from "../lib/payout";
+import { sharesForDeposit, sharesToWithdraw, signedPct } from "../lib/vault";
 
 describe("expiry grid", () => {
   // Times in seconds since the epoch, as multiples of the round length.
@@ -234,6 +235,6 @@ describe("the vault screen's arithmetic", () => {
     expect(payoutRange(feeds)).toBe("80 to 84%");
     expect(edgeRange(feeds)).toBe("$8 to $10");
     expect(payoutRange([{ payoutBps: 8500 }])).toBe("85%");
-    expect(edgeRange([{ payoutBps: 8500 }])).toBe("$7.5");
+    expect(edgeRange([{ payoutBps: 8500 }])).toBe("$7.50");
   });
 });

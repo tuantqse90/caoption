@@ -44,6 +44,7 @@ import {
   type Tick,
 } from "../protocol/tick.js";
 import { Chain } from "./chain.js";
+import { DEFAULT_SCHEDULE, type Payout, payoutOf, type PayoutSchedule, volumes, withinBand } from "./payout.js";
 import {
   AVATARS,
   type FeedEvent,
@@ -137,6 +138,8 @@ export type ServiceOptions = {
   /** How often the chain is scanned for positions the service did not open. */
   scanMs: number;
   faucet: { tusd: bigint; ada: bigint[]; everyMs: number };
+  /** What a win pays, by a market's volume. Left out: the default schedule. */
+  payout?: PayoutSchedule;
   /** Rationing of what the operator pays for. Left out: no limits. */
   limits?: Limits;
   explorer: string | null;
@@ -317,6 +320,9 @@ export class Service {
   /** Names, the feed everybody sees, and the leaderboard. */
   social = new Social();
   private readonly profileChanges = new Window(6, 3_600_000);
+  private readonly schedule: PayoutSchedule;
+  /** What the open pages were last told of each market's rate. */
+  private readonly payoutsSent = new Map<string, string>();
 
   private constructor(private readonly options: ServiceOptions) {
     this.chain = new Chain(
@@ -329,6 +335,7 @@ export class Service {
     );
     this.log = options.log ?? (() => {});
     this.limits = options.limits ?? NO_LIMITS;
+    this.schedule = options.payout ?? DEFAULT_SCHEDULE;
     this.faucetGrants = new Window(this.limits.faucetPerHour, 3_600_000);
     this.faucetClients = new Window(this.limits.faucetPerClient, 3_600_000);
     this.taps = new Buckets(this.limits.tapBurst, this.limits.tapRefillMs);
@@ -352,6 +359,7 @@ export class Service {
     service.loadState();
     service.anchorSharePrices();
     await service.scan();
+    service.publishPayouts();
     options.oracle.onPrice((feed, point) => {
       service.broadcast("price", { feed, price: point.price, t: point.t });
     });
@@ -500,11 +508,58 @@ export class Service {
     }
   }
 
+  // ---------------------------------------------------------------- payouts
+
+  /**
+   * What a win pays on each market now: by the stakes of its last hour (see
+   * payout.ts), and never outside the band the validator holds a reserve to.
+   */
+  private payouts(now = Date.now()): Map<string, Payout> {
+    const p = this.params;
+    const band = (bps: number) => withinBand(bps, p.payoutMinBps, p.payoutMaxBps);
+    const traded = volumes(this.positions.values(), now, this.schedule.windowMs);
+    const all = new Map<string, Payout>();
+    for (const feed of this.options.oracle.feeds) {
+      const free = payoutOf(this.schedule, traded.get(feed.id) ?? 0n);
+      const payoutBps = band(free.payoutBps);
+      // A step the band cuts off is no step.
+      const next =
+        free.next !== null && band(free.next.payoutBps) > payoutBps
+          ? { payoutBps: band(free.next.payoutBps), volume: free.next.volume }
+          : null;
+      all.set(feed.id, { payoutBps, volume: free.volume, next });
+    }
+    return all;
+  }
+
+  private static payoutView(payout: Payout) {
+    return {
+      payoutBps: payout.payoutBps,
+      volume: payout.volume.toString(),
+      next:
+        payout.next === null ? null : { payoutBps: payout.next.payoutBps, volume: payout.next.volume.toString() },
+    };
+  }
+
+  /** Tell the open pages which market's rate, or the volume behind it, changed. */
+  private publishPayouts(now = Date.now()): void {
+    for (const [feed, payout] of this.payouts(now)) {
+      const view = Service.payoutView(payout);
+      const key = JSON.stringify(view);
+      const before = this.payoutsSent.get(feed);
+      if (before === key) continue;
+      this.payoutsSent.set(feed, key);
+      if (before !== undefined) this.broadcast("payout", { feed, ...view });
+    }
+  }
+
   // ------------------------------------------------------------------ reads
 
   config() {
     const { tick, oracle } = this.options;
     const p = this.params;
+    const payouts = this.payouts();
+    const band = (bps: number) => withinBand(bps, p.payoutMinBps, p.payoutMaxBps);
     return {
       network: this.options.networkName,
       explorer: this.options.explorer,
@@ -547,8 +602,17 @@ export class Service {
         name: f.name,
         group: f.group,
         decimals: f.decimals,
-        payoutBps: Math.min(f.payoutBps, p.payoutMaxBps),
+        ...Service.payoutView(payouts.get(f.id)!),
       })),
+      // How a market's rate follows its volume: `quietBps` with nothing
+      // traded in the window, `busyBps` from `fullVolume` on.
+      payout: {
+        quietBps: band(this.schedule.quietBps),
+        busyBps: band(this.schedule.busyBps),
+        stepBps: this.schedule.stepBps,
+        fullVolume: this.schedule.fullVolume.toString(),
+        windowMs: this.schedule.windowMs,
+      },
       durations: this.options.durations,
       quoteHoldMs: this.options.quoteHoldMs,
       faucet: {
@@ -728,7 +792,14 @@ export class Service {
 
   // ----------------------------------------------------------------- quotes
 
-  private async quote(input: { feed: unknown; side: unknown; stake: unknown; duration: unknown }): Promise<Quote> {
+  private async quote(input: {
+    feed: unknown;
+    side: unknown;
+    stake: unknown;
+    duration: unknown;
+    /** The least rate the caller takes: what its screen showed. */
+    minPayoutBps?: unknown;
+  }): Promise<Quote> {
     await this.refreshParams();
     const p = this.params;
     const feed = this.options.oracle.feed(String(input.feed));
@@ -751,7 +822,17 @@ export class Service {
     const until = tradeUntil(now, expiry, this.options.ttlMs, p.maxQuoteAgeMs);
     if (until - now < 3_000) throw new ApiError(409, "TOO_LATE", "This round is closing");
 
-    const reserve = reserveFor(stake, Math.min(feed.payoutBps, p.payoutMaxBps));
+    // The rate of this market at this moment. A page that showed a higher one
+    // is told, and nothing is built: nobody is paid less than they saw.
+    const { payoutBps } = this.payouts(now).get(feed.id)!;
+    if (input.minPayoutBps !== undefined && input.minPayoutBps !== null) {
+      const least = Number(input.minPayoutBps);
+      if (!Number.isFinite(least) || least < 0) throw new ApiError(400, "BAD_PAYOUT", "minPayoutBps is a number");
+      if (payoutBps < least) {
+        throw new ApiError(409, "PAYOUT_MOVED", `This market now pays ${payoutBps / 100}% on a win. Tap again to trade at it.`);
+      }
+    }
+    const reserve = reserveFor(stake, payoutBps);
     const vault = await this.chain.vault();
     if (reserve > vault.liquid) throw new ApiError(409, "VAULT_FULL", "The vault cannot cover this trade right now");
     if (!exposureOk(vault.state.reserved + reserve, vault.liquid + vault.state.reserved, p.maxExposureBps)) {
@@ -1064,7 +1145,14 @@ export class Service {
   // ---------------------------------------------------------------- one tap
 
   /** Quote and build a trade from the owner's trading account. */
-  tradeOneTap(body: { owner?: unknown; feed?: unknown; side?: unknown; stake?: unknown; duration?: unknown }) {
+  tradeOneTap(body: {
+    owner?: unknown;
+    feed?: unknown;
+    side?: unknown;
+    stake?: unknown;
+    duration?: unknown;
+    minPayoutBps?: unknown;
+  }) {
     return this.locked(() =>
       this.wrap(async () => {
         const owner = String(body.owner ?? "");
@@ -1501,6 +1589,10 @@ export class Service {
       for (const draft of [...this.drafts.values()]) {
         if (now > draft.expiresAt + 2_000) this.dropDraft(draft);
       }
+
+      // A market's rate follows the stakes of its last hour: tell the open
+      // pages when a trade landing, or an old one ageing out, moved it.
+      this.publishPayouts(now);
 
       if (now - this.lastScan > this.options.scanMs) await this.scan();
       await this.sampleSharePrice(now).catch(() => {});

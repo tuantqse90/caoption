@@ -102,6 +102,7 @@ export class HttpClient implements ApiClient {
     on("withdrawal", handlers.withdrawal);
     on("feed", handlers.feed);
     on("profile", handlers.profile);
+    on("payout", handlers.payout);
     source.onopen = () => handlers.status?.(true);
     // EventSource reconnects by itself; this only reports the gap.
     source.onerror = () => handlers.status?.(false);

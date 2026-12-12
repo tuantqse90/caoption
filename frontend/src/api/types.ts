@@ -15,9 +15,22 @@ export type Feed = {
   group: string;
   /** Decimals a price of this market is shown with. */
   decimals: number;
-  /** What a win adds to the stake, in basis points of it. */
+  /**
+   * What a win adds to the stake right now, in basis points of it. It follows
+   * the market's volume: see `Config.payout`.
+   */
   payoutBps: number;
+  /** The stakes that landed on this market in the last hour, in base units. */
+  volume?: string;
+  /** The next step up and the volume it takes; null at the top. */
+  next?: { payoutBps: number; volume: string } | null;
 };
+
+/** A market's rate, or the volume behind it, changed. */
+export type PayoutEvent = { feed: string; payoutBps: number; volume: string; next: { payoutBps: number; volume: string } | null };
+
+/** How a market's rate follows its volume: `quietBps` with nothing traded in the window, `busyBps` from `fullVolume` on. */
+export type PayoutSchedule = { quietBps: number; busyBps: number; stepBps: number; fullVolume: string; windowMs: number };
 
 export type Duration = { seconds: number; cutoff: number };
 
@@ -56,6 +69,8 @@ export type Config = {
   withdrawWaitMs: number;
   /** Where the prices come from, to show as it is: "Binance spot", "Simulated". */
   priceSource: string;
+  /** How a market's rate follows its volume. Absent on a service that pays one fixed rate per market. */
+  payout?: PayoutSchedule;
   /** How long the price of a wallet-signed trade is held. */
   quoteHoldMs: number;
   faucet: { tusd: string; ada: string | null };
@@ -262,7 +277,7 @@ export type BuildAction =
   | { action: "vault.cancel"; params: { request: string } }
   /** Take a due request's payment now, at the exit price. */
   | { action: "vault.claim"; params: { request: string } }
-  | { action: "trade"; params: { feed: string; side: Side; stake: string; duration: number } };
+  | { action: "trade"; params: { feed: string; side: Side; stake: string; duration: number; minPayoutBps?: number } };
 
 export type BuildRequest = BuildAction & { wallet: WalletSnapshot };
 
@@ -290,7 +305,15 @@ export type Draft = { id: string; tx: string; txHash: string; expiresAt: number 
 export type SubmitRequest = { id: string; witnessSet?: string; signatures?: TxSignature[] };
 export type SubmitResponse = { txHash: string; position?: Position };
 
-export type TradeRequest = { owner: string; feed: string; side: Side; stake: string; duration: number };
+export type TradeRequest = {
+  owner: string;
+  feed: string;
+  side: Side;
+  stake: string;
+  duration: number;
+  /** The rate the screen showed: the trade is refused (`PAYOUT_MOVED`) if the market pays less now. */
+  minPayoutBps?: number;
+};
 export type TradeResponse = { id: string; txHash: string; position: Position };
 export type TradeSignRequest = { id: string; vkey: string; signature: string };
 
@@ -306,6 +329,8 @@ export type StreamHandlers = {
   feed?: (event: FeedEvent) => void;
   /** Somebody changed their name or picture. */
   profile?: (profile: Profile) => void;
+  /** A market pays more or less than a moment ago. */
+  payout?: (event: PayoutEvent) => void;
   /** The connection opened (true) or dropped (false). */
   status?: (connected: boolean) => void;
 };

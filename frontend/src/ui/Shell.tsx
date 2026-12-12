@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import { clock, durationLabel } from "../lib/grid";
 import { toBig, usd } from "../lib/money";
+import { percent } from "../lib/payout";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { priceSourceText, type Route } from "../store/store";
 import { Coin, IconChart, IconChevron, IconCoins, IconHistory, IconMenu, IconPortfolio, IconTrophy, IconUser, IconVault, IconWallet, Logo, Wordmark } from "./icons";
@@ -47,7 +48,7 @@ function FeedTabs() {
           <span className="tab-text">
             <b>{f.id}</b>
             <span>
-              {durationLabel(duration)} <i>+{Math.round(f.payoutBps / 100)}%</i>
+              {durationLabel(duration)} <i>+{percent(f.payoutBps)}%</i>
             </span>
           </span>
           <Spark feed={f.id} />

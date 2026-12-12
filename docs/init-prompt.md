@@ -204,6 +204,7 @@ funds can always leave.
 | `src/service/service.ts` | Quotes, drafts, signatures, the faucet, and the keeper (settle and refund in batches, pay the withdrawal requests that are due). |
 | `src/service/performance.ts` | The vault's record: share price samples, the yearly figure, the last day of trades. |
 | `src/service/social.ts` | Names and pictures, the feed of what everybody does, and the leaderboard (24 hours, 7 days, all time). |
+| `src/service/payout.ts` | What a win pays, by a market's volume: 90% while it is quiet, a point more for every fifth of `PAYOUT_FULL_VOLUME` staked on it in the last hour, 95% from there on. The service's quote, inside the band the validator holds. |
 | `src/service/bots.ts` | The house bots, off unless asked for (`BOTS`): demo traders with their own keys that trade through the same calls as the web app, and a liquidity bot. Marked as bots wherever they show. |
 | `src/service/api.ts` | HTTP + SSE server. |
 | `src/service/run.ts` | Start-up: connect, deploy on a devnet, publish `API_URL`. |
@@ -272,7 +273,11 @@ GET  /v1/config            -> {
              minLeadMs, maxDurationMs, maxQuoteAgeMs, refundDelayMs,
              withdrawDelayMs, autoPayMaxBps },
   withdrawWaitMs: number,             // from asking to leave the vault to being paid, at most
-  feeds:   [{ id: "ADA/USD", name, group: "Crypto", decimals, payoutBps }],
+  feeds:   [{ id: "ADA/USD", name, group: "Crypto", decimals,
+              payoutBps,              // what a win adds to the stake right now
+              volume,                 // the stakes that landed on this market in the last hour
+              next: { payoutBps, volume } | null }],   // the next step up and the volume it takes
+  payout:  { quietBps, busyBps, stepBps, fullVolume, windowMs },   // how payoutBps follows volume
   durations: [{ seconds: 180, cutoff: 90 }, { seconds: 300, cutoff: 90 }, { seconds: 900, cutoff: 120 }],
   quoteHoldMs: number,                // how long a wallet-signed quote is held
   faucet:  { tusd: string, ada: string | null },
@@ -290,6 +295,8 @@ GET  /v1/stream?owner=<keyHash>       (text/event-stream)
   event: feed      data: FeedEvent     // to everybody: a trade was sent or ended,
                                        //   liquidity went into the vault
   event: profile   data: Profile       // to everybody: somebody took a name
+  event: payout    data: { feed, payoutBps, volume, next }   // to everybody: a market pays more
+                                       //   or less, or its volume changed
 
 GET  /v1/prices?feed=<id>&seconds=<n> -> { feed, points: [[t, price], ...] }
   // n up to 21,600: the six hours the chart can be dragged back through
@@ -357,8 +364,10 @@ POST /v1/tx/submit { id, witnessSet?: string, signatures?: [{ vkey, signature }]
 
 One-tap trades (signed by the trading key, no wallet):
 
-POST /v1/trade      { owner, feed, side, stake, duration }
+POST /v1/trade      { owner, feed, side, stake, duration, minPayoutBps? }
                                       -> { id, txHash, position: Position }   // state "sending"
+  // minPayoutBps: the rate the page showed. 409 PAYOUT_MOVED when the market pays
+  // less now, and nothing is built. The `trade` action of /v1/tx/build takes it too.
 POST /v1/trade/sign { id, vkey, signature }       // Ed25519 signature of the 32 bytes of txHash
                                       -> { position: Position }
 

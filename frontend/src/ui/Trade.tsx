@@ -5,6 +5,7 @@ import { candleSeconds, intervalLabel, INTERVALS } from "../lib/chart";
 import { clock, countdown, durationLabel, expiryFor } from "../lib/grid";
 import { INDICATOR_INFO } from "../lib/indicators";
 import { formatPrice, mulBps, parseAmount, toBig, usd, usdShort } from "../lib/money";
+import { percent, volumeLine, volumeLines } from "../lib/payout";
 import { useAppState, useLive, useNow, usePhone, useStore } from "../store/react";
 import { isFinal } from "../store/store";
 import { Chart } from "./Chart";
@@ -245,7 +246,9 @@ function useTicket() {
     state,
     info,
     profit,
-    percent: Math.round(payoutBps / 100),
+    percent: percent(payoutBps),
+    volume: volumeLines(info),
+    volumeLine: volumeLine(info),
     expiry: expiryFor(now, slot.seconds, slot.cutoff),
     active,
     ready,
@@ -346,6 +349,13 @@ function Ticket() {
           <span>%</span>
         </div>
         <div className="profit-amt">{usd(t.profit, { signed: true })}</div>
+        {t.volume && (
+          <div className="profit-step" title="What a win pays follows this market's volume: the more was traded on it in the last hour, the more it pays.">
+            {t.volume[0]}
+            <br />
+            <b>{t.volume[1]}</b>
+          </div>
+        )}
         <div className="profit-note">
           Paid by the CAOPTION vault
           <br />
@@ -421,6 +431,7 @@ function PhoneTicket() {
         <span className="pprofit-pct">+{t.percent}%</span>
         <span className="pprofit-amt">{usd(t.profit, { signed: true })}</span>
       </div>
+      {t.volumeLine && <div className="pprofit-step">{t.volumeLine}</div>}
       <div className="pticket-row">
         <button className="pside side-up hl" onClick={() => store.tap("higher")}>
           <IconUp size={24} stroke={2.2} /> Higher

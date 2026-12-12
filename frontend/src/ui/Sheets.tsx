@@ -5,6 +5,7 @@ import { clock, countdown, dayTime, durationLabel } from "../lib/grid";
 import { shorten } from "../lib/hex";
 import { INDICATOR_FIELDS, INDICATOR_INFO } from "../lib/indicators";
 import { ada, exactAmount, formatPrice, mulBps, parseAmount, toBig, usd, usdShort } from "../lib/money";
+import { percent } from "../lib/payout";
 import { useAppState, useLive, useNow, useStore } from "../store/react";
 import { isQuoteExpired } from "../api/types";
 import { describeError, priceSourceText, type Route } from "../store/store";
@@ -569,7 +570,8 @@ function ConfirmSheet({ side, onClose }: { side: Side; onClose: () => void }) {
   const live = store.live.prices.get(feed)?.price;
   const entry = position ? formatPrice(position.strike, decimals) : live !== undefined ? `about ${formatPrice(live, decimals)}` : "–";
   const held = built ? countdown(built.expiresAt - now) : "";
-  const win = mulBps(stake, info?.payoutBps ?? 0);
+  // Once a price is held, the win is the one in the transaction; before that, the market's rate of the moment.
+  const win = position ? toBig(position.payout) - toBig(position.stake) : mulBps(stake, info?.payoutBps ?? 0);
   const sideWord = side === "higher" ? "Higher" : "Lower";
 
   if (stage.kind === "signing") {
@@ -891,7 +893,7 @@ function MarketsSheet({ onClose }: { onClose: () => void }) {
                   ) : null}
                 </span>
                 <span className="market-row-pay">
-                  +{Math.round(f.payoutBps / 100)}%<span>{durationLabel(duration)}</span>
+                  +{percent(f.payoutBps)}%<span>{durationLabel(duration)}</span>
                 </span>
               </button>
             </li>

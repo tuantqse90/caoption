@@ -26,6 +26,7 @@ import { Tick } from "../protocol/tick.js";
 import { createApi } from "./api.js";
 import { Bots, PERSONAS } from "./bots.js";
 import { NO_LIMITS, PUBLIC_LIMITS } from "./limits.js";
+import { type PayoutSchedule, scheduleFromEnv } from "./payout.js";
 import { type Duration, PRICE_HISTORY_SECONDS, Service } from "./service.js";
 
 // Starting the operator service: connect, make sure an instance is deployed
@@ -305,6 +306,8 @@ export type ServeOptions = {
   autoDeploy?: boolean;
   /** The house bots to run. Left out: none. */
   bots?: BotsConfig;
+  /** What a win pays, by volume. Left out: from the environment, else the default. */
+  payout?: PayoutSchedule;
 };
 
 /** Start the service on a deployed instance: API, price feed and keeper. */
@@ -349,6 +352,7 @@ export async function startService(
       everyMs: devnet ? 5_000 : 600_000,
     },
     limits: devnet ? NO_LIMITS : PUBLIC_LIMITS,
+    payout: options.payout ?? scheduleFromEnv(),
     explorer: EXPLORERS[env.networkName] ?? null,
     launchedAt: Date.parse(file.deployedAt),
     statePath: resolve(

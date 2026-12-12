@@ -31,22 +31,3 @@ export function sharesForDeposit(amount: bigint, entryPrice: number, shares: big
   if (!(entryPrice > 0)) return 0n;
   return BigInt(Math.floor(Number(amount) / entryPrice));
 }
-
-/** `80 to 84%`: what a win pays across the markets, as a part of the stake. */
-export function payoutRange(feeds: { payoutBps: number }[]): string {
-  if (feeds.length === 0) return "less than 100%";
-  const all = feeds.map((f) => f.payoutBps / 100);
-  const lo = Math.min(...all);
-  const hi = Math.max(...all);
-  return lo === hi ? `${lo.toFixed(0)}%` : `${lo.toFixed(0)} to ${hi.toFixed(0)}%`;
-}
-
-/** `$8 to $10`: what the vault keeps on average of every $100 staked, at even odds. */
-export function edgeRange(feeds: { payoutBps: number }[]): string {
-  if (feeds.length === 0) return "a few dollars";
-  const all = feeds.map((f) => (10_000 - f.payoutBps) / 200);
-  const lo = Math.min(...all);
-  const hi = Math.max(...all);
-  const money = (v: number) => `$${v % 1 === 0 ? v.toFixed(0) : v.toFixed(1)}`;
-  return lo === hi ? money(lo) : `${money(lo)} to ${money(hi)}`;
-}

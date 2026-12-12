@@ -15,8 +15,6 @@ export type Feed = {
    * trader sees is exactly the one the oracle signs.
    */
   decimals: number;
-  /** What a win pays on top of the stake, in basis points. */
-  payoutBps: number;
   /** The symbol of the pair on Binance spot. */
   binance: string;
   /** Start price and per-step volatility of the simulated feed. */
@@ -29,7 +27,6 @@ export const FEEDS: Feed[] = [
     name: "Cardano",
     group: "Crypto",
     decimals: 5,
-    payoutBps: 8_000,
     binance: "ADAUSDT",
     sim: { start: 0.4521, volatility: 0.0005 },
   },
@@ -38,7 +35,6 @@ export const FEEDS: Feed[] = [
     name: "Bitcoin",
     group: "Crypto",
     decimals: 2,
-    payoutBps: 8_400,
     binance: "BTCUSDT",
     sim: { start: 97_250, volatility: 0.0003 },
   },
@@ -47,7 +43,6 @@ export const FEEDS: Feed[] = [
     name: "Ethereum",
     group: "Crypto",
     decimals: 2,
-    payoutBps: 8_200,
     binance: "ETHUSDT",
     sim: { start: 3_420, volatility: 0.0004 },
   },
@@ -56,7 +51,6 @@ export const FEEDS: Feed[] = [
     name: "Solana",
     group: "Crypto",
     decimals: 2,
-    payoutBps: 8_000,
     binance: "SOLUSDT",
     sim: { start: 188.4, volatility: 0.0005 },
   },
