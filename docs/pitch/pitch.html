@@ -373,8 +373,8 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
     <div>
       <div class="tnums">
         <div><b>266</b>Aiken tests</div>
-        <div><b>135</b>off chain</div>
-        <div><b>145</b>web app</div>
+        <div><b>162</b>off chain</div>
+        <div><b>157</b>web app</div>
         <div><b>3</b>devnet runs</div>
       </div>
       <p class="atk-h">33 attacks, each refused by a test named after it:</p>
@@ -383,7 +383,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
       </div>
     </div>
   </div>
-  <div class="finding" style="border-color: var(--green-deep); background: rgba(46,189,133,0.06)"><b class="green">The review's finding is closed.</b> A trade with a signed price now closes in a transaction that needs no vault, so nobody can hold a result up until it is refunded. A second review, of the fix, found two low-severity gaps in the payout rule; both are closed too. Reviewed line by line, not audited.</div>
+  <div class="finding" style="border-color: var(--green-deep); background: rgba(46,189,133,0.06)"><b class="green">The review's finding is closed.</b> A trade with a signed price closes without the vault (<a class="mono" href="https://preprod.cardanoscan.io/transaction/ad318d0f08086379016b39ef07554b86aea3256a7706c2ff36b6adbb31d4171a">ad318d0f</a> on preprod), so nobody can hold a result up until it is refunded. A second review found two low-severity gaps in the fix; both are closed. Not audited.</div>
   <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>6 / 8</span></div>
 </section>
 
@@ -411,7 +411,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
         <li><b>The fee</b> covers a trade's network fees (7–12¢) from a $15–25 stake.</li>
         <li><b>It needs</b> traders right about half the time, and settlements on time.</li>
         <li><b>The law.</b> Binary options are restricted for retail in the EU and UK.</li>
-        <li><b>Preprod, at 80–84%:</b> 20 trades, $1,309 staked, vault +$40.76.</li>
+        <li><b>On preprod</b> the keeper has collected the first fees: <a class="mono" href="https://preprod.cardanoscan.io/transaction/b40ac1f3665b702b4d43b8e83ea3f10e6a8b1fab6c8ee029d69aac41cdc99b79">b40ac1f3</a>.</li>
       </ul>
     </div>
   </div>
@@ -430,7 +430,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
     </div>
     <div class="card" style="border-color: var(--green-deep)">
       <h3>contracts-library</h3>
-      <p>15 parameters and the pause are a Settings instance, read on chain as a reference input.</p>
+      <p>15 parameters, the pause among them, are a Settings instance, read on chain as a reference input.</p>
       <p class="cmds"><code>just deploy</code><code>just pause</code><code>just unpause</code></p>
     </div>
     <div class="card">
@@ -438,7 +438,7 @@ a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255
       <ul class="check">
         <li>Deployed and hosted on preprod</li>
         <li><span class="mono">just test</span> passes, devnet included</li>
-        <li>29 preprod transactions linked</li>
+        <li>36 preprod transactions linked</li>
         <li>The review's finding is closed</li>
         <li class="no">Not audited</li>
       </ul>
