@@ -13,11 +13,11 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 **Pitch:** [`pitch.pdf`](pitch.pdf), eight pages: the product on screen, the architecture, the protocol, the vault, security, profitability, and how the hackathon's tools are used. Its source is [`docs/pitch/pitch.html`](docs/pitch/pitch.html).
 
 <p>
-  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, a Higher trade of one dollar open on it, the Higher and Lower buttons, the open trade in the table below, and next to it a live column with what everybody has just done, three of its four lines by bots marked BOT" width="72%">
-  <img src="docs/screens/phone.png" alt="The same screen at phone width, with the same indicators and the open trade on the chart, and above the ticket one line saying that a bot has just added 10,000 dollars to the vault" width="22%">
+  <img src="docs/screens/trade.png" alt="The CAOPTION trading screen: a BTC/USD candle chart with a moving average, Bollinger Bands and an RSI pane, two trades of 25 dollars open on it, one Higher and one Lower; the ticket, where a win pays 92% because 103 dollars were traded on this market in the last hour; the Higher and Lower buttons; the open trades in the table below, and next to it a live column with what everybody has just done, three of its four lines by bots marked BOT" width="72%">
+  <img src="docs/screens/phone.png" alt="The same screen at phone width a minute later, with the same indicators, a third trade on the chart that is still confirming, one line of the live feed above the ticket, and the rate a win pays, 92%" width="22%">
 </p>
 
-*The hosted app on preprod: a BTC/USD trade is open under a moving average, Bollinger Bands and RSI, and the live column on the right shows what everybody else has just done (left); the phone layout, with the same feed in one line (right).*
+*The hosted app on preprod: two BTC/USD trades are open under a moving average, Bollinger Bands and RSI, a win pays 92% because $103 was traded on that market in the last hour, and the live column on the right shows what everybody else has just done (left); the phone layout a minute later, a third trade still confirming, with the same feed in one line (right).*
 
 ## At a glance
 
@@ -712,10 +712,10 @@ stateDiagram-v2
 The Vault page shows the record: the share price's change on a yearly scale (APY) once there is a day of it, and what the last 24 hours of trades left behind. The reasoning, the rules and the limits are in [`docs/vault-prompt.md`](docs/vault-prompt.md).
 
 <p>
-  <img src="docs/screens/vault.png" alt="The Vault page of the hosted app: the vault's size, its return since launch, the share price and open trades; where the money is; the last 24 hours of trades, with how many of them the house bots placed; and, on the right, a withdrawal of $99.99 that is paid by itself in 34 minutes, above the wallet's share and the Withdraw form with the exit price" width="80%">
+  <img src="docs/screens/vault.png" alt="The Vault page of the hosted app: the vault's size, its return since launch, the share price and open trades; where the money is, with the protocol's fees that wait in the vault listed apart; the last 24 hours of trades, with how many of them the house bots placed and what the protocol's fee took; and, on the right, a withdrawal of $99.99 that is paid by itself in 34 minutes, above the wallet's share and the note that the withdrawal was requested, with its transaction" width="80%">
 </p>
 
-*The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature. The instance is three hours old here, so it shows the return since launch; the APY takes its place after a day of record.*
+*The Vault page on preprod: a withdrawal waits out its notice (top right) and is then paid without another signature, and the protocol's fees are counted apart from the vault's money (left). The instance is an hour old here, so it shows the return since launch; the APY takes its place after a day of record.*
 
 ### What a win pays
 
@@ -858,10 +858,10 @@ A market nobody else seems to be on is a dull one, so what everybody does is on 
 - **The leaderboard.** 24 hours, 7 days, all time, ranked by profit: what the vault added to winning trades, less the stakes of losing ones.
 
 <p>
-  <img src="docs/screens/leaders.png" alt="The Leaderboard page of the hosted app: the wallet's own name, place and record with an Edit profile button; six players ranked by profit over 24 hours, two of them bots marked BOT; and a live list of the latest trades and vault deposits" width="80%">
+  <img src="docs/screens/leaders.png" alt="The Leaderboard page of the hosted app: the wallet's own name, place and record with an Edit profile button; twelve players ranked by profit over 24 hours, eight of them bots marked BOT; and a live list of the latest trades and vault deposits" width="80%">
 </p>
 
-*The leaderboard on preprod, minutes after the bots were switched on: two of them have a finished trade, next to the wallets that traded earlier in the day.*
+*The leaderboard on preprod, an hour after the present instance went live: the eight bots and four wallets, each with its finished trades.*
 
 **The house bots** ([`bots.ts`](off-chain/src/service/bots.ts)) are demo traders the operator can switch on (`BOTS`, see [`off-chain/.env.example`](off-chain/.env.example)) so that the hosted instance is never empty. They are on at [caoption.nerfdev.com](https://caoption.nerfdev.com) and off everywhere else by default.
 
@@ -1219,13 +1219,14 @@ Everything else (the validators and their tests, the off-chain library and opera
 
 ## Status
 
-Working end to end on a local devnet and on preprod. On the instance above it was run through the service's API (the session above) and through the hosted app: the faucet, one tap, trades and their settlement, the withdrawal of the trading account, and the vault as it is now: a deposit at the entry price, a withdrawal request, a cancellation, and a request the keeper paid by itself after the notice.
+Working end to end on a local devnet and on preprod. The instance above, deployed on 12 December 2026, was run through the service's API (the session above, the first collection of the protocol's fee, the replay of the review's attack) and through the hosted app, with a wallet made in the browser: the faucet, one tap, a deposit into the trading account, trades and their settlement, opened at 90, 91 and 92% as the market's volume grew, liquidity into the vault from the wallet and from the trading account at the entry price, and a withdrawal request. The withdrawal of the trading account, the cancellation of a request and the keeper's payment of a due one were run on this instance through the API; in the app they were run on the instance it replaced.
 
-The feed, the leaderboard and the house bots were watched on the hosted instance on 12 December: the bots funded themselves, opened trading accounts, traded and were settled by the keeper; a name was taken with the wallet kept in the browser; a person's trade arrived on another page's event stream as it was sent; and the keeper paid a withdrawal by itself while the bots were trading.
+The feed, the leaderboard and the house bots were watched in the hosted app on 12 December, on the previous instance and again on this one. On this one the eight bots were seen trading and being settled, and the liquidity bot adding to the vault, in the live column and on the leaderboard next to people's trades. On the previous one the bots funded themselves and opened their trading accounts under watch, a name was taken with the wallet kept in the browser, a person's trade arrived on another page's event stream as it was sent, and the keeper paid a withdrawal by itself while the bots were trading; those were not repeated on the present instance.
 
 The first-run path (a fresh copy of this repository holding nothing but a provider key, which deploys an instance of its own) was run end to end on preprod before the vault's withdrawal rules changed. Since then the same deployment code has launched the instance above. On 12 December a fresh copy holding only a provider key was started again on preprod, as far as the wait for test ADA: it made its keys, and the app opened at once on the page that shows the address to fund. The deployment that follows was not repeated on preprod from that copy; on a local devnet it was followed from the same page, step by step, until the app took over.
 
 Not done or not verified:
 
 - The **CIP-30** path (connect, `getUtxos`, `signTx`) was run in the app on preprod with a headless wallet standing in for the extension. It has not been tried with a real Lace, Eternl or Vespr extension.
+- Why a preprod node refused one trade on 12 December at 15:46:53 UTC is not known. What the service did wrong around it was fixed the same hour: see [What preprod showed that the devnet had not](#what-preprod-showed-that-the-devnet-had-not).
 - Not audited, and not meant for real value: the stablecoin is a faucet token, the oracle is one key, and the operator service is a single process that keeps only its trade history and the vault's share price record between runs.
