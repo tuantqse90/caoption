@@ -44,7 +44,7 @@ Built for the [Cardano DevX Hackathon](https://alwaystrue.io/hackathon) (10–13
 | `just build` and `just test` pass, devnet end-to-end included | [Tests](#tests) |
 | Tests of our own validators | 266 Aiken tests in [`on-chain/lib/tick/`](on-chain/lib/tick/) and [`on-chain/validators/tusd.ak`](on-chain/validators/tusd.ak), listed by the [attack each refuses](#attacks-and-the-tests-that-refuse-them) |
 | Pre-existing and open-source code identified | [Credits and pre-existing code](#credits-and-pre-existing-code) |
-| A pitch that shows the possible profitability | [`pitch.pdf`](pitch.pdf): what a win pays, what the protocol takes and the risk are on page 7. The same figures are on this page: [What a win pays](#what-a-win-pays), [What the protocol takes](#what-the-protocol-takes) |
+| A pitch that shows the possible profitability | [`pitch.pdf`](pitch.pdf): what a win pays, what the protocol takes and the risk are on page 9. The same figures are on this page: [What a win pays](#what-a-win-pays), [What the protocol takes](#what-the-protocol-takes) |
 | Team and overview | This page |
 
 ### Team

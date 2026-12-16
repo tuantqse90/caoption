@@ -8,6 +8,11 @@
       --no-pdf-header-footer --print-to-pdf=pitch.pdf docs/pitch/pitch.html
 
   The screenshots in img/ are the hosted app on preprod on 12 December 2026.
+  Block times are preprod's (Koios). The figures of the hosted instance on
+  page 9 and the price line of the cover were read from its API on
+  15 December 2026, 17:17 UTC. The odds on page 9 are computed by the script
+  at the end of this file.
+  Page 10 is a plan: its price path and its $40 and $10 are an illustration.
   The typeface is the app's (Roboto, from frontend/node_modules after an
   install there); without it the pages fall back to Helvetica.
 -->
@@ -23,440 +28,407 @@
 
 @page { size: 1280px 720px; margin: 0; }
 
+/* One drawing a page, made of a real trade, a real block or a real day. */
 :root {
-  --bg: #1f2431;
-  --bg-2: #1a1e29;
-  --panel: #262b39;
-  --line: #2e3445;
-  --line-2: #3a4152;
-  --text: #ffffff;
-  --soft: #c9cedb;
-  --muted: #8f95a3;
-  --green: #3bd16f;
-  --green-deep: #00852a;
-  --red: #ff6b5b;
-  --red-deep: #c13b2b;
-  --amber: #f2c94c;
+  --bg: #1a1f2b; --panel: #252b3a; --line: #3a4152;
+  --text: #ffffff; --soft: #c9cedb; --muted: #98a0b1;
+  --up: #3bd16f; --up-deep: #00852a; --down: #ff6b5b; --down-deep: #c13b2b; --amber: #f2c94c;
 }
-
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; background: var(--bg-2); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-body { font-family: Roboto, "Helvetica Neue", Arial, sans-serif; color: var(--text); font-size: 18px; line-height: 1.4; }
+html, body { margin: 0; padding: 0; background: #10141d; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+body { font-family: Roboto, "Helvetica Neue", Arial, sans-serif; color: var(--text); font-size: 20px; line-height: 1.38; }
+.page { width: 1280px; height: 720px; position: relative; overflow: hidden; background: var(--bg); padding: 50px 64px 0; break-after: page; }
+.page:last-of-type { break-after: auto; }
+h1, h2, h3, p, dl, dd, ul { margin: 0; padding: 0; }
+h2 { font-size: 46px; line-height: 1.1; font-weight: 500; letter-spacing: -0.02em; }
+h3 { font-size: 24px; line-height: 1.25; font-weight: 500; }
+.lead { font-size: 22px; color: var(--soft); margin-top: 12px; }
+b { font-weight: 500; color: var(--text); }
+.up { color: var(--up); } .down { color: var(--down); } .amber { color: var(--amber); } .muted { color: var(--muted); } .soft { color: var(--soft); }
+a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255,255,0.35); }
+.mono { font-family: "Roboto Mono", ui-monospace, Menlo, monospace; font-size: 0.84em; white-space: nowrap; }
+svg { display: block; overflow: visible; }
+svg text { font-family: Roboto, "Helvetica Neue", Arial, sans-serif; fill: var(--text); }
+.no { position: absolute; right: 64px; bottom: 22px; font-size: 13px; color: var(--muted); }
+.run { position: absolute; left: 0; bottom: 0; height: 4px; background: var(--up-deep); }
+.facts { position: absolute; left: 64px; right: 64px; bottom: 58px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; }
+.facts p { font-size: 18px; color: var(--soft); line-height: 1.35; }
+.facts .big { display: block; font-size: 52px; font-weight: 300; line-height: 1.1; letter-spacing: -0.02em; color: var(--text); margin-bottom: 4px; }
 
-.page {
-  width: 1280px; height: 720px; position: relative; overflow: hidden;
-  background: var(--bg); padding: 46px 60px 0; break-after: page; page-break-after: always;
-  background-image: radial-gradient(rgba(255,255,255,0.035) 1px, transparent 1px); background-size: 22px 22px;
-}
-.page:last-child { break-after: auto; page-break-after: auto; }
+/* 1 */
+.cover { padding: 0; background: var(--down-deep); }
+.cover > svg.split { position: absolute; inset: 0; }
+.cover .brand { position: absolute; left: 64px; top: 42px; display: flex; align-items: center; gap: 12px; font-size: 22px; font-weight: 500; letter-spacing: 0.16em; }
+.cover .word { position: absolute; left: 54px; font-size: 188px; font-weight: 700; letter-spacing: -0.045em; line-height: 1; white-space: nowrap; }
+.cover .say { position: absolute; left: 64px; top: 604px; font-size: 27px; font-weight: 500; }
+.cover .where { position: absolute; left: 64px; top: 650px; font-size: 18px; display: flex; gap: 30px; }
+.cover .phone { position: absolute; left: 914px; top: 36px; width: 302px; border: 7px solid #0f1219; border-radius: 38px; }
 
-.kicker { color: var(--green); font-size: 13px; font-weight: 500; letter-spacing: 0.16em; text-transform: uppercase; }
-h1 { font-size: 64px; line-height: 1.04; font-weight: 500; letter-spacing: -0.02em; margin: 0; }
-h2 { font-size: 40px; line-height: 1.12; font-weight: 500; letter-spacing: -0.015em; margin: 8px 0 0; }
-h3 { font-size: 22px; font-weight: 500; margin: 0; }
-p { margin: 0; }
-.soft { color: var(--soft); }
-.muted { color: var(--muted); }
-.green { color: var(--green); }
-.red { color: var(--red); }
-.amber { color: var(--amber); }
-b, strong { font-weight: 500; color: var(--text); }
-code, .mono { font-family: "Roboto Mono", ui-monospace, Menlo, monospace; font-size: 0.86em; white-space: nowrap; }
-code { background: rgba(255,255,255,0.07); padding: 2px 7px; border-radius: 5px; color: var(--text); }
-a { color: inherit; text-decoration: none; border-bottom: 1px solid rgba(255,255,255,0.3); }
+/* 2 */
+.pairs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 40px; margin-top: 46px; }
+.pairs .p { border-top: 3px solid var(--down); padding: 14px 0 22px; }
+.pairs .a { border-top: 3px solid var(--up); padding-top: 14px; }
+.pairs p { font-size: 19px; color: var(--soft); margin-top: 5px; }
 
-.foot {
-  position: absolute; left: 60px; right: 60px; bottom: 18px; display: flex; justify-content: space-between;
-  color: var(--muted); font-size: 11px; letter-spacing: 0.04em;
-}
-.card { background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; padding: 18px 22px; }
-.n {
-  display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 50%;
-  background: var(--green-deep); color: #fff; font-size: 15px; font-weight: 500; flex: none;
-}
-.strip { position: absolute; left: 60px; right: 60px; bottom: 54px; display: grid; gap: 18px; }
-.strip div { border-top: 2px solid var(--green-deep); padding-top: 9px; color: var(--muted); font-size: 15.5px; line-height: 1.3; }
-.strip b { display: block; font-size: 32px; line-height: 1.15; }
+/* 3 */
+.tap { display: grid; grid-template-columns: 760px 1fr; gap: 44px; margin-top: 34px; }
+.crop { width: 760px; height: 476px; overflow: hidden; position: relative; border-radius: 10px; border: 1px solid var(--line); }
+.crop img { position: absolute; width: 760px; left: 0; top: 0; }
+.tl { position: relative; padding-left: 30px; display: flex; flex-direction: column; justify-content: space-between; height: 476px; }
+.tl::before { content: ""; position: absolute; left: 6px; top: 14px; bottom: 80px; width: 2px; background: var(--line); }
+.tl li { list-style: none; position: relative; }
+.tl li::before { content: ""; position: absolute; left: -30px; top: 8px; width: 14px; height: 14px; border-radius: 50%; background: var(--c, #fff); }
+.tl .t { font-size: 16px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.tl h3 { margin-top: 1px; }
+.tl p { font-size: 18px; color: var(--soft); margin-top: 2px; }
+.cap { font-size: 14px; color: var(--muted); margin-top: 10px; }
 
-/* A window onto a screenshot of 1440 x 900 CSS pixels. */
-.crop { --s: calc(var(--w) / var(--cw)); width: calc(var(--w) * 1px); height: calc(var(--ch) * var(--s) * 1px);
-  overflow: hidden; position: relative; border-radius: 12px; border: 1px solid var(--line-2); background: var(--panel); flex: none; }
-.crop img { position: absolute; display: block; width: calc(1440 * var(--s) * 1px); left: calc(var(--x) * var(--s) * -1px); top: calc(var(--y) * var(--s) * -1px); }
+/* 4 */
+.block { border: 2px solid var(--muted); border-radius: 14px; margin-top: 60px; padding: 50px 24px 26px; position: relative; }
+.block > .tag { position: absolute; left: 22px; top: -15px; background: var(--bg); padding: 0 12px; font-size: 20px; font-weight: 500; }
+.chain { display: grid; grid-template-columns: 1fr 34px 1fr 34px 1fr 34px 1fr 34px 1fr; align-items: center; }
+.tx { background: var(--panel); border-radius: 10px; padding: 20px 16px 14px; height: 164px; }
+.tx h3 { font-size: 22px; }
+.tx p { font-size: 17px; color: var(--soft); margin: 3px 0 10px; line-height: 1.3; min-height: 44px; }
+.arr { color: var(--muted); font-size: 24px; text-align: center; }
+.brace { margin: 12px 0 0 41.2%; border: 2px solid var(--amber); border-top: 0; height: 12px; border-radius: 0 0 8px 8px; }
+.brace-t { margin: 8px 0 0 41.2%; text-align: center; font-size: 18px; color: var(--amber); }
 
-/* ------------------------------------------------------------ 1 cover */
-.brand { display: flex; align-items: center; gap: 14px; font-size: 22px; letter-spacing: 0.16em; font-weight: 500; }
-.brand .ca { color: var(--green); }
-.cover-text { width: 490px; }
-.cover-text h1 { margin-top: 118px; }
-.cover-text .sub { color: var(--soft); font-size: 24px; line-height: 1.4; margin-top: 24px; }
-.where { margin-top: 44px; display: grid; grid-template-columns: 62px 1fr; row-gap: 10px; font-size: 18px; }
-.where dt { color: var(--muted); }
-.where dd { margin: 0; }
-.desk { position: absolute; left: 650px; top: 108px; width: 820px; border-radius: 12px; border: 1px solid var(--line-2); box-shadow: 0 30px 60px rgba(0,0,0,0.45); }
-.phone { position: absolute; left: 586px; top: 238px; width: 178px; border-radius: 22px; border: 5px solid #0f1219; box-shadow: 0 24px 50px rgba(0,0,0,0.6); }
+/* 6 */
+.bar { display: flex; height: 64px; margin-top: 8px; border-radius: 8px; overflow: hidden; font-size: 22px; font-weight: 500; }
+.bar div { display: flex; align-items: center; justify-content: center; }
+.bar-k { text-align: right; font-size: 16px; color: var(--muted); margin-top: 30px; }
+.lv { height: 60px; margin-top: 12px; border-right: 3px solid; display: flex; align-items: center; gap: 14px; background: linear-gradient(to right, transparent, rgba(255,255,255,0.05)); }
+.lv b { font-size: 27px; } .lv span { font-size: 19px; color: var(--soft); }
 
-/* ------------------------------------------------------------ 2 the product */
-.demo { display: flex; justify-content: space-between; align-items: center; margin-top: 22px; }
-.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 30px; margin-top: 20px; }
-.steps > div { display: flex; gap: 12px; align-items: flex-start; }
-.steps p { font-size: 17px; color: var(--soft); }
-.steps .mono { font-size: 13px; }
+/* 7 */
+.sec { display: grid; grid-template-columns: 760px 1fr; gap: 60px; margin-top: 34px; }
+table { border-collapse: collapse; width: 100%; }
+.keys th { text-align: left; color: var(--muted); font-weight: 400; font-size: 16px; padding: 0 18px 10px 0; }
+.keys td { vertical-align: top; padding: 17px 18px 17px 0; border-top: 1px solid var(--line); font-size: 19px; line-height: 1.32; color: var(--soft); }
+.keys td:first-child { color: var(--k, #fff); font-weight: 500; white-space: nowrap; }
+.num { font-size: 88px; line-height: 1; font-weight: 300; letter-spacing: -0.03em; }
+.stack > div + div { margin-top: 26px; }
+.stack p { font-size: 18px; color: var(--soft); margin-top: 4px; }
 
-/* ------------------------------------------------------------ 3 architecture */
-.arch { display: grid; grid-template-columns: 1fr 96px 1.12fr 96px 1.12fr; margin-top: 32px; }
-.box { background: var(--panel); border: 1px solid var(--line-2); border-radius: 14px; padding: 22px 24px 24px; }
-.box .tag { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
-.box h3 { font-size: 25px; margin: 3px 0 12px; }
-.box p { font-size: 16.5px; color: var(--soft); margin-top: 12px; }
-.chips { display: flex; flex-wrap: wrap; gap: 8px; }
-.chip { background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 999px; padding: 5px 14px; font-size: 15.5px; white-space: nowrap; }
-.chip.g { border-color: var(--green-deep); }
-.wire { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; color: var(--muted); font-size: 13px; }
-.sub3 { margin-top: 46px; }
-.three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 18px; }
-.three .card { padding: 22px 24px; }
-.three b { display: block; font-size: 21px; margin-bottom: 6px; }
-.three p { font-size: 17px; color: var(--soft); }
-.seams { margin-top: 34px; font-size: 16.5px; color: var(--muted); }
+/* 8 */
+.attack { background: #34161a; --line: #6a3a3d; --muted: #c79c9b; --soft: #ecd6d4; }
 
-/* ------------------------------------------------------------ 4 the protocol */
-.proto { display: grid; grid-template-columns: 730px 1fr; gap: 46px; margin-top: 10px; height: 450px; align-items: center; }
-.tx { display: grid; grid-template-columns: 1fr 38px 192px 38px 1fr; align-items: center; }
-.col { display: flex; flex-direction: column; gap: 16px; }
-.col-h { font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
-.utxo { background: var(--panel); border: 1px solid var(--line-2); border-radius: 12px; padding: 15px 18px; font-size: 16.5px; line-height: 1.3; color: var(--soft); }
-.utxo b { display: block; font-size: 20px; }
-.utxo.pos { border-color: var(--green); background: rgba(59,209,111,0.08); }
-.arrow { text-align: center; color: var(--muted); font-size: 22px; }
-.txbox { background: var(--green-deep); border-radius: 14px; padding: 36px 14px; text-align: center; font-size: 16px; line-height: 1.35; color: #e6f6ea; }
-.txbox b { font-size: 34px; display: block; margin-bottom: 6px; }
-.ends { width: 100%; border-collapse: collapse; font-size: 19px; margin-top: 14px; }
-.ends td { padding: 15px 10px 15px 0; border-top: 1px solid var(--line-2); color: var(--soft); vertical-align: top; }
-.ends td:first-child { font-weight: 500; white-space: nowrap; width: 82px; }
-.anyone { margin-top: 20px; font-size: 18px; color: var(--soft); }
+/* 9 */
+.two { display: grid; grid-template-columns: 1fr 1fr; gap: 64px; margin-top: 40px; }
+.two h3 { font-size: 22px; }
+.two .lab { font-size: 17px; color: var(--soft); margin-top: 18px; display: flex; justify-content: space-between; }
+.seg { display: flex; height: 72px; margin-top: 8px; font-size: 19px; font-weight: 500; }
+.seg div { display: flex; align-items: center; padding-left: 12px; white-space: nowrap; }
 
-/* ------------------------------------------------------------ 5 the vault */
-.vault { display: grid; grid-template-columns: 580px 1fr; gap: 36px; margin-top: 30px; align-items: center; }
-.why { font-size: 21px; color: var(--soft); }
-.bar { display: flex; height: 38px; border-radius: 8px; overflow: hidden; width: 560px; font-size: 15px; margin-top: 28px; }
-.bar div { display: flex; align-items: center; justify-content: center; white-space: nowrap; }
-.rule { height: 18px; border: 1.5px solid; border-top: 0; border-radius: 0 0 6px 6px; margin-top: 6px; position: relative; }
-.rule span { position: absolute; left: 8px; top: 23px; white-space: nowrap; font-size: 18.5px; color: var(--soft); }
-.gap { height: 46px; }
-.shots2 { display: flex; gap: 18px; align-items: flex-start; }
-.cap { font-size: 14px; color: var(--soft); margin-top: 8px; }
-
-/* ------------------------------------------------------------ 6 security */
-.sec { display: grid; grid-template-columns: 670px 1fr; gap: 44px; margin-top: 44px; }
-.keys { width: 100%; border-collapse: collapse; font-size: 19px; line-height: 1.35; }
-.keys th { text-align: left; color: var(--muted); font-weight: 400; font-size: 12px; letter-spacing: 0.14em; text-transform: uppercase; padding: 0 14px 8px 0; }
-.keys td { vertical-align: top; padding: 17px 14px 17px 0; border-top: 1px solid var(--line-2); color: var(--soft); }
-.keys td:first-child { color: var(--text); font-weight: 500; white-space: nowrap; }
-.tnums { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-.tnums div { color: var(--muted); font-size: 15.5px; line-height: 1.3; }
-.tnums b { display: block; font-size: 50px; line-height: 1.1; }
-.atk-h { margin-top: 34px; font-size: 19px; color: var(--soft); }
-.atks { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 14px; }
-.atk { border: 1px solid rgba(255,107,91,0.45); border-radius: 999px; padding: 6px 15px; font-size: 16.5px; white-space: nowrap; }
-.finding { position: absolute; left: 60px; right: 60px; bottom: 54px; border: 1px solid rgba(242,201,76,0.5); background: rgba(242,201,76,0.06); border-radius: 14px; padding: 15px 22px; font-size: 17.5px; color: var(--soft); }
-
-/* ------------------------------------------------------------ 7 profitability */
-.money { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 30px; }
-.money .card, .row2 .card { padding: 24px 26px; }
-.big { font-size: 70px; font-weight: 500; line-height: 1.05; }
-.money p { font-size: 18.5px; color: var(--soft); margin-top: 10px; }
-.row2 { display: grid; grid-template-columns: 1fr 1.2fr; gap: 18px; margin-top: 18px; }
-.row2 h3 { font-size: 22px; }
-.bars { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; align-items: end; height: 138px; margin-top: 8px; }
-.bars div { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; font-size: 16px; }
-.bars i { display: block; width: 100%; background: var(--red-deep); border-radius: 5px 5px 0 0; margin-top: 4px; }
-.barx { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; text-align: center; color: var(--muted); font-size: 14px; border-top: 1px solid var(--line-2); padding-top: 5px; }
-.notes { list-style: none; margin: 0; padding: 0; }
-.notes li { font-size: 18.5px; color: var(--soft); padding: 15px 0; border-top: 1px solid var(--line-2); }
-.notes li:first-child { border-top: 0; padding-top: 0; }
-.notes li:last-child { padding-bottom: 0; }
-.odds { width: 100%; border-collapse: collapse; font-size: 18.5px; margin-top: 12px; font-variant-numeric: tabular-nums; }
-.odds th { font-weight: 400; color: var(--muted); font-size: 14px; text-align: right; padding: 0 0 6px 16px; }
-.odds td { text-align: right; padding: 8px 0 8px 16px; border-top: 1px solid var(--line-2); }
-.odds td:first-child, .odds th:first-child { text-align: left; color: var(--soft); padding-left: 0; }
-.odds-note { font-size: 15px; color: var(--muted); margin-top: 10px; }
-
-/* ------------------------------------------------------------ 8 tools and status */
-.tools { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; margin-top: 34px; }
-.tools .card { padding: 26px 28px 28px; }
-.tools h3 { font-size: 26px; margin-bottom: 12px; }
-.tools p { font-size: 19px; color: var(--soft); }
-.tools p + p { margin-top: 18px; }
-.cmds { display: flex; flex-wrap: wrap; gap: 8px; }
-.check { list-style: none; margin: 0; padding: 0; }
-.check li { font-size: 19px; color: var(--soft); padding-left: 26px; position: relative; margin-top: 10px; }
-.check li:first-child { margin-top: 0; }
-.check li::before { content: "✓"; position: absolute; left: 0; top: 0; color: var(--green); font-weight: 700; }
-.check li.no::before { content: "–"; color: var(--amber); }
-.next { position: absolute; left: 60px; right: 60px; bottom: 64px; display: flex; align-items: center; gap: 14px; font-size: 19px; }
-.next .label { color: var(--muted); margin-right: 6px; }
-.next .step { border: 1px solid var(--line-2); border-radius: 999px; padding: 9px 20px; white-space: nowrap; }
-.next .arr { color: var(--muted); }
-.links { margin-top: 40px; display: flex; gap: 40px; font-size: 19px; }
+/* 11 */
+.end { padding: 0; display: grid; grid-template-columns: 480px 1fr; }
+.try { background: var(--up-deep); padding: 54px 54px 0 64px; }
+.try h2 { font-size: 54px; }
+.qr { width: 250px; height: 250px; margin-top: 38px; }
+.try .u { font-size: 27px; font-weight: 500; margin-top: 30px; }
+.try .g { font-size: 18px; margin-top: 12px; }
+.rest { padding: 62px 64px 0 60px; }
+.rest h3 { font-size: 26px; }
+.rest p { color: var(--soft); margin-top: 6px; font-size: 20px; }
+.rest section + section { margin-top: 38px; padding-top: 34px; border-top: 1px solid var(--line); }
+.todo { display: grid; grid-template-columns: 1fr 1fr; gap: 22px 36px; margin-top: 18px; }
+.todo li { list-style: none; font-size: 19px; color: var(--soft); line-height: 1.32; }
+.todo b { display: block; }
 </style>
 </head>
 <body>
 
-<!-- ================================================================ 1 -->
-<section class="page">
+<!-- 1 -->
+<section class="page cover">
+  <svg class="split" width="1280" height="720" viewBox="0 0 1280 720" aria-hidden="true"><path id="cv-a" fill="#00852a"/><path id="cv-l" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></svg>
   <div class="brand">
-    <svg width="42" height="42" viewBox="0 0 32 32" fill="none" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M16 2.400 27.800 9.200v13.600L16 29.600 4.200 22.800V9.200z" fill="#1A1F2E"/><path d="M4.200 14.600V9.200L16 2.400l11.800 6.800v5.400" stroke="#3BD16F"/><path d="M4.200 17.400v5.400L16 29.600l11.800-6.800v-5.400" stroke="#FF6B5B"/><path d="M10.800 13.800 16 9l5.200 4.800M10.800 18.200 16 23l5.200-4.800" stroke="#fff"/></svg>
-    <span><span class="ca">CA</span>OPTION</span>
+    <svg width="38" height="38" viewBox="0 0 32 32" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.200 14.600V9.200L16 2.400l11.800 6.800v5.400M4.200 17.400v5.400L16 29.600l11.800-6.800v-5.400M10.800 13.800 16 9l5.200 4.800M10.800 18.200 16 23l5.200-4.800"/></svg>
+    CAOPTION
   </div>
-  <div class="cover-text">
-    <h1>Higher or Lower,<br>in three minutes.</h1>
-    <p class="sub">Short-term options on Cardano, paid by a vault on chain. No wallet popups.</p>
-    <dl class="where">
-      <dt>Live</dt><dd><a href="https://caoption.nerfdev.com">caoption.nerfdev.com</a> <span class="muted">· preprod</span></dd>
-      <dt>Code</dt><dd><a href="https://github.com/tuantqse90/caoption">github.com/tuantqse90/caoption</a></dd>
-    </dl>
-  </div>
-  <img class="desk" src="img/trade-open.png" alt="">
-  <img class="phone" src="img/phone.png" alt="">
-  <div class="foot"><span>Cardano DevX Hackathon 2026 · tuantqse90 · the screens are the hosted app on preprod, 12 December 2026</span><span>1 / 8</span></div>
+  <div class="word" style="top:101px">Higher</div>
+  <div class="word" style="top:409px">Lower</div>
+  <p class="say">Three-minute options on Cardano, paid by a vault on chain.</p>
+  <div class="where"><a href="https://caoption.nerfdev.com">caoption.nerfdev.com</a><a href="https://github.com/tuantqse90/caoption">github.com/tuantqse90/caoption</a><span>Cardano DevX Hackathon 2026</span></div>
+  <img class="phone" src="img/phone.png" alt="The app on a phone: three open trades on BTC/USD, and the Higher and Lower buttons">
 </section>
 
-<!-- ================================================================ 2 -->
+<!-- 2 -->
 <section class="page">
-  <div class="kicker">The product</div>
-  <h2>One tap is one transaction</h2>
-  <div class="demo">
-    <div class="crop" style="--x:0;--y:0;--cw:1440;--ch:900;--w:704"><img src="img/trade-confirming.png" alt=""></div>
-    <div class="crop" style="--x:508;--y:171;--cw:423;--ch:557;--w:334"><img src="img/receipt.png" alt=""></div>
+  <h2>This three-minute trade got eight blocks</h2>
+  <p class="lead">Every preprod block made while it ran, to scale. A real trade, 12 December.</p>
+  <svg id="blocks" width="1152" height="168" viewBox="0 0 1152 168" style="margin-top:26px"></svg>
+  <div class="pairs">
+    <div class="p"><h3>A popup for every trade</h3><p>A wallet asks for a signature each time.</p></div>
+    <div class="p"><h3>A price that moves first</h3><p>Waiting for the block is a free look at the result.</p></div>
+    <div class="p"><h3>One vault, one trade a block</h3><p>Every trade spends the same UTxO.</p></div>
+    <div class="a"><h3 class="up">Sign once</h3><p>A key in the browser opens trades, and can do nothing else.</p></div>
+    <div class="a"><h3 class="up">Lock the price at the tap</h3><p>The oracle co-signs the transaction that opens the trade.</p></div>
+    <div class="a"><h3 class="up">Chain the trades</h3><p>Each one builds on the last before a block has it.</p></div>
   </div>
-  <div class="steps">
-    <div><span class="n">1</span><p><b>Sign once.</b> A key in the browser can open trades and nothing else.</p></div>
-    <div><span class="n">2</span><p><b>Tap.</b> No wallet popup. The price is locked at the tap, not at the block.</p></div>
-    <div><span class="n">3</span><p><b>Paid.</b> Settled at the oracle's signed price. <a class="mono" href="https://preprod.cardanoscan.io/transaction/960f8965070fe675980d4022044bfab174d5224e4c761d0e21bca19f9df8b54f">open 960f8965</a> <a class="mono" href="https://preprod.cardanoscan.io/transaction/4bc8a0d7307c5f6a7225fd5102a70f2fdf27382e89e5133001792e13391fcc48">settle 4bc8a0d7</a></p></div>
-  </div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>2 / 8</span></div>
+  <span class="no">2</span><i class="run" style="width:18%"></i>
 </section>
 
-<!-- ================================================================ 3 -->
+<!-- 3 -->
 <section class="page">
-  <div class="kicker">Architecture</div>
-  <h2>Three parts</h2>
-  <div class="arch">
-    <div class="box">
-      <div class="tag">Browser</div>
-      <h3>Web app</h3>
-      <div class="chips"><span class="chip">Vite + React</span><span class="chip">CIP-30</span></div>
-      <p>Signs transactions. Never builds one.</p>
-    </div>
-    <div class="wire">
-      <svg width="64" height="22" viewBox="0 0 64 22"><path d="M2 7h56m-6-5l6 5-6 5" fill="none" stroke="#8f95a3" stroke-width="1.5"/><path d="M62 16H6m6-5l-6 5 6 5" fill="none" stroke="#8f95a3" stroke-width="1.5"/></svg>
-      HTTP
-    </div>
-    <div class="box">
-      <div class="tag">Server</div>
-      <h3>Operator service</h3>
-      <div class="chips"><span class="chip">API</span><span class="chip">Oracle</span><span class="chip">Chaining</span><span class="chip">Keeper</span></div>
-      <p>MeshJS. Holds no funds.</p>
-    </div>
-    <div class="wire">
-      <svg width="64" height="22" viewBox="0 0 64 22"><path d="M2 7h56m-6-5l6 5-6 5" fill="none" stroke="#8f95a3" stroke-width="1.5"/><path d="M62 16H6m6-5l-6 5 6 5" fill="none" stroke="#8f95a3" stroke-width="1.5"/></svg>
-      transactions
-    </div>
-    <div class="box">
-      <div class="tag">Cardano</div>
-      <h3>Validators</h3>
-      <div class="chips"><span class="chip mono">market</span><span class="chip mono">account</span><span class="chip mono">tusd</span><span class="chip g">Settings · contracts-library</span></div>
-      <p>Aiken, Plutus V3.</p>
-    </div>
-  </div>
-  <h3 class="sub3">Three things a UTxO chain does not give a fast market</h3>
-  <div class="three">
-    <div class="card"><b>No popup per trade</b><p>A key in the browser. The <span class="mono">account</span> script lets it open trades and nothing else.</p></div>
-    <div class="card"><b>The price of the tap</b><p>The oracle co-signs the opening transaction. Nobody waits for the block.</p></div>
-    <div class="card"><b>Tap again at once</b><p>Each trade chains on the unconfirmed outputs of the last.</p></div>
-  </div>
-  <p class="seams">cardano-init's seams, kept: <span class="mono">blueprint/plutus.json</span> · <span class="mono">.env</span> · the HTTP contract</p>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>3 / 8</span></div>
-</section>
-
-<!-- ================================================================ 4 -->
-<section class="page">
-  <div class="kicker">The protocol</div>
-  <h2>A trade is one transaction. The winnings are locked in it.</h2>
-  <div class="proto">
-    <div class="tx">
-      <div class="col">
-        <div class="col-h">Inputs</div>
-        <div class="utxo"><b>Vault</b>its free tUSD</div>
-        <div class="utxo"><b>Trading account</b>the trader's tUSD</div>
-      </div>
-      <div class="arrow">→</div>
-      <div class="txbox"><b>Open</b>signed by the trading key and the oracle</div>
-      <div class="arrow">→</div>
-      <div class="col">
-        <div class="col-h">Outputs</div>
-        <div class="utxo"><b>Vault</b>less the winnings</div>
-        <div class="utxo pos"><b>Position</b>stake + winnings</div>
-        <div class="utxo"><b>Trading account</b>less the stake</div>
-      </div>
-    </div>
+  <h2>One tap, and the rest happens on chain</h2>
+  <div class="tap">
     <div>
-      <h3>How it ends</h3>
-      <table class="ends">
-        <tr><td class="green">Won</td><td>The trader takes stake and winnings.</td></tr>
-        <tr><td class="red">Lost</td><td>The vault takes both.</td></tr>
-        <tr><td>Tie</td><td>The stake goes back.</td></tr>
-      </table>
-      <p class="anyone">Anyone can settle. The proof is the oracle's signature on the price.</p>
+      <div class="crop"><img src="img/trade-confirming.png" alt="The trading screen with three trades on the BTC/USD chart, one of them confirming"></div>
+      <p class="cap">The hosted app on preprod, 12 December, 23:24:52 (UTC+7)</p>
     </div>
+    <ul class="tl">
+      <li><div class="t">23:23:47</div><h3>Tap Lower, $25</h3><p>Price locked at 48,226.63.</p></li>
+      <li style="--c:var(--amber)"><div class="t">23:24:16</div><h3>In a block</h3><p>29 seconds later. <a class="mono" href="https://preprod.cardanoscan.io/transaction/960f8965070fe675980d4022044bfab174d5224e4c761d0e21bca19f9df8b54f">960f8965</a></p></li>
+      <li style="--c:var(--down)"><div class="t">23:27:00</div><h3>The round ends</h3><p>48,182.01 is lower. Won.</p></li>
+      <li style="--c:var(--up)"><div class="t">23:27:48</div><h3 class="up">Paid $47.75</h3><p>The trader signed nothing more. <a class="mono" href="https://preprod.cardanoscan.io/transaction/4bc8a0d7307c5f6a7225fd5102a70f2fdf27382e89e5133001792e13391fcc48">4bc8a0d7</a></p></li>
+    </ul>
   </div>
-  <div class="strip" style="grid-template-columns: repeat(5, 1fr)">
-    <div><b>3</b>validators</div>
-    <div><b>4</b>tokens, one policy</div>
-    <div><b>15</b>parameters</div>
-    <div><b>17</b>transactions specified</div>
-    <div><b>13</b>invariants</div>
-  </div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>4 / 8</span></div>
+  <span class="no">3</span><i class="run" style="width:27%"></i>
 </section>
 
-<!-- ================================================================ 5 -->
+<!-- 4 -->
 <section class="page">
-  <div class="kicker">The vault</div>
-  <h2>Two prices, and 30 minutes' notice</h2>
-  <div class="vault">
-    <div>
-      <p class="why">Seconds before a round ends, its result is all but known. So nobody enters or leaves at the share price.</p>
-      <div class="bar">
-        <div style="width:473px;background:var(--green-deep)">free 930</div>
-        <div style="width:36px;background:var(--amber);color:#1f2431">70</div>
-        <div style="width:51px;background:repeating-linear-gradient(45deg,#3a4152 0 5px,#2b3141 5px 10px)">100</div>
-      </div>
-      <div class="rule" style="width:473px;border-color:var(--green)"><span><b class="green">Withdraw at 930.</b> Open trades counted as lost.</span></div>
-      <div class="gap"></div>
-      <div class="rule" style="width:509px;border-color:var(--muted)"><span><b>Share value 1,000.</b> Reported only.</span></div>
-      <div class="gap"></div>
-      <div class="rule" style="width:560px;border-color:var(--amber)"><i style="display:block;height:30px"></i><span><b class="amber">Deposit at 1,100.</b> Open trades counted as won.</span></div>
+  <h2>From an empty wallet to three trades, in one block</h2>
+  <div class="block">
+    <span class="tag">Block 5,521,005 <span class="muted">· preprod · 12 December, 15:41:06 UTC</span></span>
+    <div class="chain">
+      <div class="tx"><h3>Faucet</h3><p>1,000 tUSD to a new wallet</p><a class="mono" href="https://preprod.cardanoscan.io/transaction/21748d7b452677d6c68ad48b725a5d33bea798014cee2efddb1033398b30bb5c">21748d7b</a></div>
+      <div class="arr">→</div>
+      <div class="tx"><h3>Account</h3><p>100 tUSD and a trading key</p><a class="mono" href="https://preprod.cardanoscan.io/transaction/161aa1c679d2bc3401c79b526cd38e90f7e7da0a7e4e6b1bfa6fd555e67451e3">161aa1c6</a></div>
+      <div class="arr">→</div>
+      <div class="tx"><h3><span class="up">↑</span> ADA</h3><p>Higher, $5<br>at 0.12585</p><a class="mono" href="https://preprod.cardanoscan.io/transaction/85cf1d4e78cafc0ae4e9004b15525dc5261edcdae5407458265a2ff11b18d4a6">85cf1d4e</a></div>
+      <div class="arr">→</div>
+      <div class="tx"><h3><span class="down">↓</span> BTC</h3><p>Lower, $5<br>at 48,127.99</p><a class="mono" href="https://preprod.cardanoscan.io/transaction/7193cd29b1ac3e55109f9774c0779f91a6a4ae019c7367ffdffdfb67b2aea099">7193cd29</a></div>
+      <div class="arr">→</div>
+      <div class="tx"><h3><span class="up">↑</span> ETH</h3><p>Higher, $5<br>at 1,472.71</p><a class="mono" href="https://preprod.cardanoscan.io/transaction/9ea82b3a13d481d2cbe1388f326064834c24d86acced7f66d9de3f9c5274e4a5">9ea82b3a</a></div>
     </div>
-    <div class="shots2">
-      <div>
-        <div class="crop" style="--x:821;--y:280;--cw:447;--ch:584;--w:262"><img src="img/vault-deposit.png" alt=""></div>
-        <p class="cap">Deposit <a class="mono" href="https://preprod.cardanoscan.io/transaction/7ab0021117553424cb0db3ca74378f078e2f9a112ae124df60cdd818ddb69bf6">7ab00211</a></p>
-      </div>
-      <div>
-        <div class="crop" style="--x:821;--y:280;--cw:447;--ch:584;--w:262"><img src="img/vault-request.png" alt=""></div>
-        <p class="cap">Request <a class="mono" href="https://preprod.cardanoscan.io/transaction/ed14495ee12e105b20dc5af92afa5c92b96ca8e8232c1541ef17c5c44c234961">ed14495e</a> · paid by the keeper <a class="mono" href="https://preprod.cardanoscan.io/transaction/062e9d576a2c452fb575f26b18c76594969de28f52729437185918958ec0247b">062e9d57</a></p>
-      </div>
-    </div>
+    <div class="brace"></div>
+    <p class="brace-t">The one vault UTxO, spent and remade three times</p>
   </div>
-  <div class="strip" style="grid-template-columns: repeat(3, 1fr)">
-    <div><b>30 min</b>notice. The longest trade is 20.</div>
-    <div><b>25%</b>of the vault at stake, at most</div>
-    <div><b>No signature</b>to be paid. The keeper does it.</div>
+  <div class="facts">
+    <p><span class="big">11.8 s</span>to send the three trades, each on the unconfirmed outputs of the one before.</p>
+    <p><span class="big">1 in 8</span>waits for a preprod block is longer than 45 seconds. Trades cannot queue for one.</p>
+    <p><span class="big">$0 lost</span>if a trade never lands. It is dropped with what was built on it, and the stake never left.</p>
   </div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>5 / 8</span></div>
+  <span class="no">4</span><i class="run" style="width:36%"></i>
 </section>
 
-<!-- ================================================================ 6 -->
+<!-- 5 -->
 <section class="page">
-  <div class="kicker">Security</div>
-  <h2>What each key can do, and cannot</h2>
+  <h2>The winnings are locked when the trade opens</h2>
+  <svg width="1152" height="400" viewBox="0 0 1152 400" style="margin-top:36px">
+    <path d="M190 30C330 30 330 70 452 70V170C330 170 330 130 190 130Z" fill="#8f9bb5" opacity=".45"/>
+    <path d="M190 220C330 220 330 170 452 170V261C330 261 330 311 190 311Z" fill="#f2c94c" opacity=".45"/>
+    <path d="M672 70C790 70 790 20 900 20V211C790 211 790 261 672 261Z" fill="#3bd16f" opacity=".38"/>
+    <path d="M620 261V266Q620 276 630 276H896M570 261V339Q570 349 580 349H896" fill="none" stroke="#98a0b1" stroke-width="2" stroke-dasharray="3 6"/>
+    <rect x="0" y="30" width="190" height="100" rx="8" fill="#4a546b"/>
+    <text x="20" y="66" font-size="19">Trader</text><text x="20" y="106" font-size="34" font-weight="500">$25.00</text>
+    <rect x="0" y="220" width="190" height="91" rx="8" fill="#f2c94c"/>
+    <text x="20" y="252" font-size="19" style="fill:#1a1f2b">Vault</text><text x="20" y="292" font-size="34" font-weight="500" style="fill:#1a1f2b">$22.75</text>
+    <rect x="452" y="70" width="220" height="191" rx="8" fill="#fff"/>
+    <text x="474" y="112" font-size="21" style="fill:#1a1f2b">Position, on chain</text><text x="474" y="176" font-size="54" font-weight="500" style="fill:#1a1f2b">$47.75</text><text x="474" y="226" font-size="17" style="fill:#4a546b">from the first block</text>
+    <rect x="900" y="20" width="252" height="191" rx="8" fill="#00852a"/>
+    <text x="922" y="62" font-size="21">Won: this trade</text><text x="922" y="126" font-size="54" font-weight="500">$47.75</text><text x="922" y="176" font-size="19">to the trader</text>
+    <text x="912" y="282" font-size="22" font-weight="500">Lost</text><text x="912" y="308" font-size="18" style="fill:#c9cedb">the vault takes it all</text>
+    <text x="912" y="356" font-size="22" font-weight="500">Tie</text><text x="912" y="382" font-size="18" style="fill:#c9cedb">each side gets its own back</text>
+  </svg>
+  <div class="facts" style="border-top:1px solid var(--line);padding-top:22px;bottom:64px">
+    <p><b>To open:</b> the trading key signs the stake, the oracle signs the price.</p>
+    <p><b>To settle:</b> anyone can, with the oracle's signed closing price.</p>
+    <p><b>No price for six hours:</b> anyone can refund both sides.</p>
+  </div>
+  <span class="no">5</span><i class="run" style="width:45%"></i>
+</section>
+
+<!-- 6 -->
+<section class="page">
+  <h2>Nobody can time the vault</h2>
+  <p class="lead">Seconds before a round ends, its result is all but known. So liquidity enters at one price and leaves at a lower one.</p>
+  <p class="bar-k">An example: 930 free in the vault, 70 set aside to pay winners, 100 staked by traders</p>
+  <div class="bar">
+    <div style="width:974px;background:var(--up-deep)">930</div>
+    <div style="width:73px;background:var(--amber);color:#1a1f2b">70</div>
+    <div style="width:105px;background:#4a546b">100</div>
+  </div>
+  <div class="lv" style="width:974px;border-color:var(--up)"><b class="up">Leave at 930</b><span>as if every open trade is lost by the vault</span></div>
+  <div class="lv" style="width:1047px;border-color:#fff"><b>Share value 1,000</b><span>shown on screen, never traded at</span></div>
+  <div class="lv" style="width:1152px;border-color:var(--amber)"><b class="amber">Enter at 1,100</b><span>as if every open trade is won by the vault</span></div>
+  <div class="facts">
+    <p><span class="big">30 min</span>of notice to leave. The longest trade is 20.</p>
+    <p><span class="big">25%</span>of the vault at stake in open trades, at most.</p>
+    <p><span class="big">0 signatures</span>to be paid after the notice, while the vault is quiet. The keeper does it. <a class="mono" href="https://preprod.cardanoscan.io/transaction/9d6ce8a0e7a6bfa34655493501e4f0802664be7db04c0828b4219086146e240e">9d6ce8a0</a></p>
+  </div>
+  <span class="no">6</span><i class="run" style="width:55%"></i>
+</section>
+
+<!-- 7 -->
+<section class="page">
+  <h2>What a stolen key is worth</h2>
   <div class="sec">
     <table class="keys">
-      <tr><th>Key</th><th>Can</th><th>Cannot</th></tr>
-      <tr><td>Trading key</td><td>Open trades from its account</td><td>Withdraw, or pay others</td></tr>
-      <tr><td>Oracle key</td><td>Sign prices</td><td>Move funds</td></tr>
-      <tr><td>Operator wallet</td><td>Pay network fees</td><td>Touch user or vault funds</td></tr>
-      <tr><td>Settings key</td><td>Change parameters, pause new trades</td><td>Take funds, or trap them</td></tr>
-      <tr><td>Treasury key</td><td>Collect the protocol's 0.5%</td><td>Touch the providers' money</td></tr>
+      <tr><th>Key</th><th>What it does</th><th>In a thief's hands</th></tr>
+      <tr><td>Trading key</td><td>Opens trades</td><td>Bad trades from one account, until it expires. No withdrawal.</td></tr>
+      <tr><td>Oracle key</td><td>Signs prices</td><td>False results on open trades: 25% of the vault at most, or the open stakes.</td></tr>
+      <tr><td>Operator wallet</td><td>Pays network fees</td><td>Its own ADA. It holds no user funds.</td></tr>
+      <tr><td>Treasury key</td><td>Collects the 0.5%</td><td>The fees waiting in the vault.</td></tr>
+      <tr><td style="--k:var(--amber)">Settings key</td><td>Sets the rules, pauses new trades</td><td>A new oracle key and new limits. This is where the operator is trusted.</td></tr>
     </table>
+    <div class="stack">
+      <div><div class="num">266</div><p>validator tests, plus 162 off chain, 158 in the app and 3 full runs on a devnet</p></div>
+      <div><div class="num">33</div><p>attacks listed, each with the tests that refuse it</p></div>
+      <div><div class="num">26</div><p>checks in the payout code, removed or weakened one at a time. The tests catch every one.</p></div>
+    </div>
+  </div>
+  <span class="no">7</span><i class="run" style="width:64%"></i>
+</section>
+
+<!-- 8 -->
+<section class="page attack">
+  <h2>We found a hole, closed it, then attacked it live</h2>
+  <p class="lead">A trader who lost could keep the vault busy until an unsigned refund opened, and get the stake back.</p>
+  <svg width="1152" height="296" viewBox="0 0 1152 296" style="margin-top:34px">
+    <path d="M0 150H1152" stroke="#c79c9b" stroke-width="2"/>
+    <g fill="#34161a" stroke="#c79c9b" stroke-width="2"><rect x="221" y="138" width="18" height="24"/><rect x="394" y="138" width="18" height="24"/><rect x="1085" y="138" width="18" height="24"/></g>
+    <path d="M58 64V150M1094 64V138" stroke="#ff6b5b" stroke-width="2"/><circle cx="58" cy="150" r="8" fill="#ff6b5b"/>
+    <text x="230" y="126" font-size="16" text-anchor="middle" style="fill:#c79c9b">block</text><text x="403" y="126" font-size="16" text-anchor="middle" style="fill:#c79c9b">block</text>
+    <path d="M144 112V188" stroke="#fff" stroke-width="3"/>
+    <path d="M461 150V226M1094 162V226" stroke="#3bd16f" stroke-width="2"/><circle cx="461" cy="150" r="8" fill="#3bd16f"/>
+    <text x="50" y="22" font-size="22" font-weight="500" style="fill:#ff8d80">16:11:54 The attacker spends the vault first</text><text x="50" y="50" font-size="18" style="fill:#ecd6d4">A $1 deposit. The settlement is refused.</text>
+    <text x="1103" y="22" font-size="22" font-weight="500" text-anchor="end" style="fill:#ff8d80">A second deposit, same block</text><text x="1103" y="50" font-size="18" text-anchor="end" style="fill:#ecd6d4">It changes nothing.</text>
+    <text x="144" y="212" font-size="18" text-anchor="middle">16:12:00</text><text x="144" y="235" font-size="18" text-anchor="middle" style="fill:#ecd6d4">the round ends</text>
+    <text x="453" y="254" font-size="22" font-weight="500" style="fill:#3bd16f">16:12:22 The service goes around it</text><text x="453" y="282" font-size="18" style="fill:#ecd6d4">It closes the trade without the vault.</text>
+    <text x="1103" y="254" font-size="22" font-weight="500" text-anchor="end" style="fill:#3bd16f">16:13:06 The loss stands</text><text x="1103" y="282" font-size="18" text-anchor="end" style="fill:#ecd6d4">In a block, at the signed price.</text>
+  </svg>
+  <div class="facts" style="border-top:1px solid var(--line);padding-top:22px">
+    <p><b>The fix.</b> A position closes in a transaction of its own, which spends nothing a stranger can spend. <a class="mono" href="https://preprod.cardanoscan.io/transaction/ad318d0f08086379016b39ef07554b86aea3256a7706c2ff36b6adbb31d4171a">ad318d0f</a></p>
+    <p><b>The second look.</b> A separate review tried to break the fix and could not. It found two small gaps nearby, both closed.</p>
+    <p><b>What this is not.</b> An audit. The reviews were our own, with an AI coding assistant.</p>
+  </div>
+  <span class="no">8</span><i class="run" style="width:73%;background:var(--down-deep)"></i>
+</section>
+
+<!-- 9 -->
+<section class="page">
+  <h2>The protocol earns 0.5% of every stake, win or lose</h2>
+  <div class="two">
     <div>
-      <div class="tnums">
-        <div><b>266</b>Aiken tests</div>
-        <div><b>162</b>off chain</div>
-        <div><b>158</b>web app</div>
-        <div><b>3</b>devnet runs</div>
-      </div>
-      <p class="atk-h">33 attacks, each refused by a test named after it:</p>
-      <div class="atks">
-        <span class="atk">forged price</span><span class="atk">stale quote</span><span class="atk">double payout</span><span class="atk">unfunded position</span><span class="atk">oversized trade</span><span class="atk">side mint</span><span class="atk">stolen trading key</span><span class="atk">pause trap</span><span class="atk">held-up result</span><span class="atk">fee grab</span>
-      </div>
+      <h3>What traders leave behind, per $100 staked</h3>
+      <div class="lab"><span>Quiet market: a win pays 90%</span><b>$5.00</b></div>
+      <div class="seg"><div style="width:10%;background:var(--up)"></div><div style="width:90%;background:#4a546b">$4.50 to liquidity providers</div></div>
+      <div class="lab"><span>Busy market: a win pays 95%</span><b>$2.50</b></div>
+      <div class="seg"><div style="width:10%;background:var(--up)"></div><div style="width:40%;background:#4a546b">$2.00</div></div>
+      <p class="cap" style="font-size:16px;margin-top:14px"><span class="up">■</span> $0.50 to the protocol, in both. At even odds.</p>
+    </div>
+    <div>
+      <h3>Chance that providers are behind</h3>
+      <svg id="odds" width="544" height="286" viewBox="0 0 544 286" style="margin-top:16px"></svg>
     </div>
   </div>
-  <div class="finding" style="border-color: var(--green-deep); background: rgba(46,189,133,0.06)"><b class="green">The review's finding is closed.</b> A trade with a signed price closes without the vault (<a class="mono" href="https://preprod.cardanoscan.io/transaction/ad318d0f08086379016b39ef07554b86aea3256a7706c2ff36b6adbb31d4171a">ad318d0f</a> on preprod), so nobody can hold a result up until it is refunded. A second review found two low-severity gaps in the fix; both are closed. Not audited.</div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>6 / 8</span></div>
+  <div class="facts" style="border-top:1px solid var(--line);padding-top:20px;bottom:52px">
+    <p><span class="big up">$84.66</span>of fees collected on chain in three days on preprod, in test tokens.</p>
+    <p><span class="big">474 trades</span>in the last 24 hours, $5,485 staked. 458 were our own bots.</p>
+    <p><span class="big">$5,000 a day</span>is what 0.5% makes at $1M of stakes a day. Arithmetic, not a forecast.</p>
+  </div>
+  <span class="no">9</span><i class="run" style="width:82%"></i>
 </section>
 
-<!-- ================================================================ 7 -->
+<!-- 10 -->
 <section class="page">
-  <div class="kicker">Profitability</div>
-  <h2>A win pays 90 to 95%. The protocol takes 0.5%.</h2>
-  <div class="money">
-    <div class="card"><div class="big green">90–95%</div><p>of the stake is what a win pays: 90% on a quiet market, up to 95% as its hour's volume grows.</p></div>
-    <div class="card"><div class="big">0.5%</div><p>of every stake is the protocol's. The vault pays it on chain; the contract caps it at 2%.</p></div>
-    <div class="card"><div class="big">$2–4.50</div><p>per $100 staked is left for liquidity providers, at even odds. They carry the risk.</p></div>
-  </div>
-  <div class="row2">
-    <div class="card">
-      <h3>Why the rate follows volume</h3>
-      <table class="odds">
-        <tr><th>Providers behind after</th><th>100 trades</th><th>1,000</th><th>3,000</th><th>10,000</th></tr>
-        <tr><td>A win pays 90%</td><td>31%</td><td>6.9%</td><td>0.5%</td><td>&lt;0.1%</td></tr>
-        <tr><td>A win pays 95%</td><td>38%</td><td>25%</td><td>13%</td><td>2.0%</td></tr>
-      </table>
-      <p class="odds-note">Equal stakes, even odds, fee included.</p>
+  <h2>Next: leave early, or stay for a week</h2>
+  <p class="lead">The roadmap. None of this is built yet.</p>
+  <div class="two" style="grid-template-columns:600px 488px;margin-top:26px">
+    <div>
+      <h3>Take profit and stop loss</h3><p class="cap" style="font-size:16px;margin-top:2px">What a $25 trade is worth until it ends, an illustration</p>
+      <svg width="600" height="284" viewBox="0 0 600 284" style="margin-top:14px">
+        <path d="M50 35.0V250H552" fill="none" stroke="#3a4152" stroke-width="2"/>
+        <text x="40" y="40.0" font-size="15" text-anchor="end" style="fill:#98a0b1">$48</text><text x="40" y="142.4" font-size="15" text-anchor="end" style="fill:#98a0b1">$25</text><text x="40" y="255" font-size="15" text-anchor="end" style="fill:#98a0b1">$0</text>
+        <path d="M50 69.9H552" stroke="#3bd16f" stroke-width="2" stroke-dasharray="6 6"/><text x="62" y="59.900000000000006" font-size="18" font-weight="500" style="fill:#3bd16f">Take profit at $40</text>
+        <path d="M50 205.0H552" stroke="#ff6b5b" stroke-width="2" stroke-dasharray="6 6"/><text x="62" y="229.0" font-size="18" font-weight="500" style="fill:#ff6b5b">Stop loss at $10</text>
+        <path d="M374 69.9L392 60.9L410 83.4L428 76.6L448 114.9L466 110.4L486 159.9L502 150.9L522 209.5L538 223.0L552 250.0" fill="none" stroke="#98a0b1" stroke-width="2" stroke-dasharray="2 5" stroke-linecap="round"/>
+        <path d="M50 137.4L75 128.4L95 144.2L120 159.9L140 148.7L165 171.2L185 164.5L210 139.7L232 146.4L255 119.4L280 126.2L300 101.4L322 108.2L345 83.4L358 87.9L374 69.9" fill="none" stroke="#fff" stroke-width="3" stroke-linejoin="round"/>
+        <circle cx="374" cy="69.9" r="8" fill="#3bd16f"/><text x="374" y="35.900000000000006" font-size="18" text-anchor="middle"><tspan font-weight="500">Closed here:</tspan> $40 to the trader, $7.75 to the vault</text>
+        <circle cx="552" cy="250" r="6" fill="#98a0b1"/><text x="552" y="276" font-size="16" text-anchor="end" style="fill:#98a0b1">held to the end: $0</text>
+      </svg>
     </div>
-    <div class="card">
-      <ul class="notes">
-        <li><b>The fee</b> covers a trade's network fees (8–13¢) from a $16–27 stake.</li>
-        <li><b>It needs</b> traders right about half the time, and settlements on time.</li>
-        <li><b>The law.</b> Binary options are restricted for retail in the EU and UK.</li>
-        <li><b>On preprod</b> the keeper has collected the first fees: <a class="mono" href="https://preprod.cardanoscan.io/transaction/b40ac1f3665b702b4d43b8e83ea3f10e6a8b1fab6c8ee029d69aac41cdc99b79">b40ac1f3</a>.</li>
-      </ul>
+    <div>
+      <h3>Longer contracts</h3><p class="cap" style="font-size:16px;margin-top:2px">How long a trade runs, on a log scale</p>
+      <svg width="488" height="284" viewBox="0 0 488 284" style="margin-top:14px"><text x="66" y="30" font-size="19" font-weight="500" text-anchor="end">3 min</text><rect x="82" y="8" width="44" height="32" rx="4" fill="#00852a"/><text x="66" y="75" font-size="19" font-weight="500" text-anchor="end">5 min</text><rect x="82" y="53" width="64" height="32" rx="4" fill="#00852a"/><text x="66" y="120" font-size="19" font-weight="500" text-anchor="end">15 min</text><rect x="82" y="98" width="108" height="32" rx="4" fill="#00852a"/><text x="66" y="165" font-size="19" font-weight="500" text-anchor="end">1 hour</text><rect x="82" y="143" width="164" height="32" rx="4" fill="none" stroke="#f2c94c" stroke-width="2" stroke-dasharray="6 5"/><text x="66" y="210" font-size="19" font-weight="500" text-anchor="end">1 day</text><rect x="82" y="188" width="291" height="32" rx="4" fill="none" stroke="#f2c94c" stroke-width="2" stroke-dasharray="6 5"/><text x="66" y="255" font-size="19" font-weight="500" text-anchor="end">1 week</text><rect x="82" y="233" width="368" height="32" rx="4" fill="none" stroke="#f2c94c" stroke-width="2" stroke-dasharray="6 5"/><text x="206" y="75" font-size="17" style="fill:#3bd16f">live today</text><text x="262" y="165" font-size="17" style="fill:#f2c94c">planned</text></svg>
     </div>
   </div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>7 / 8</span></div>
+  <div class="facts" style="border-top:1px solid var(--line);padding-top:20px;bottom:50px">
+    <p><b>1. Close early.</b> Both sides' money is already in the position. One new validator action splits it, at a value the oracle signs.</p>
+    <p><b>2. One hour.</b> The longest trade is a parameter. The vault's notice goes up with it: it has to outlast every open trade.</p>
+    <p><b>3. A day, a week.</b> A vault for each term, so short-term providers never wait on long trades.</p>
+  </div>
+  <span class="no">10</span><i class="run" style="width:91%"></i>
 </section>
 
-<!-- ================================================================ 8 -->
-<section class="page">
-  <div class="kicker">Tools and status</div>
-  <h2>Built on cardano-init and contracts-library</h2>
-  <div class="tools">
-    <div class="card">
-      <h3>cardano-init</h3>
-      <p>The first commit is the scaffold, <span class="mono">1840eb0</span>. Its seams are kept.</p>
-      <p class="cmds"><code>just build</code><code>just test</code><code>just frontend</code></p>
-    </div>
-    <div class="card" style="border-color: var(--green-deep)">
-      <h3>contracts-library</h3>
-      <p>15 parameters, the pause among them, are a Settings instance, read on chain as a reference input.</p>
-      <p class="cmds"><code>just deploy</code><code>just pause</code><code>just unpause</code></p>
-    </div>
-    <div class="card">
-      <h3>Status</h3>
-      <ul class="check">
-        <li>Deployed and hosted on preprod</li>
-        <li><span class="mono">just test</span> passes, devnet included</li>
-        <li>36 preprod transactions linked</li>
-        <li>The review's finding is closed</li>
-        <li class="no">Not audited</li>
+<!-- 11 -->
+<section class="page end">
+  <div class="try">
+    <h2>Live now.<br>Take a side.</h2>
+    <svg class="qr" viewBox="-2 -2 33 33" shape-rendering="crispEdges" role="img" aria-label="QR code of caoption.nerfdev.com"><path fill="#fff" d="M-2 -2h33v33h-33z"/><path fill="#10141d" d="M0 0h1v1h-1zM1 0h1v1h-1zM2 0h1v1h-1zM3 0h1v1h-1zM4 0h1v1h-1zM5 0h1v1h-1zM6 0h1v1h-1zM10 0h1v1h-1zM12 0h1v1h-1zM14 0h1v1h-1zM16 0h1v1h-1zM18 0h1v1h-1zM22 0h1v1h-1zM23 0h1v1h-1zM24 0h1v1h-1zM25 0h1v1h-1zM26 0h1v1h-1zM27 0h1v1h-1zM28 0h1v1h-1zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h1v1h-1zM10 1h1v1h-1zM11 1h1v1h-1zM12 1h1v1h-1zM13 1h1v1h-1zM15 1h1v1h-1zM16 1h1v1h-1zM17 1h1v1h-1zM19 1h1v1h-1zM22 1h1v1h-1zM28 1h1v1h-1zM0 2h1v1h-1zM2 2h1v1h-1zM3 2h1v1h-1zM4 2h1v1h-1zM6 2h1v1h-1zM9 2h1v1h-1zM20 2h1v1h-1zM22 2h1v1h-1zM24 2h1v1h-1zM25 2h1v1h-1zM26 2h1v1h-1zM28 2h1v1h-1zM0 3h1v1h-1zM2 3h1v1h-1zM3 3h1v1h-1zM4 3h1v1h-1zM6 3h1v1h-1zM8 3h1v1h-1zM9 3h1v1h-1zM10 3h1v1h-1zM11 3h1v1h-1zM13 3h1v1h-1zM17 3h1v1h-1zM19 3h1v1h-1zM20 3h1v1h-1zM22 3h1v1h-1zM24 3h1v1h-1zM25 3h1v1h-1zM26 3h1v1h-1zM28 3h1v1h-1zM0 4h1v1h-1zM2 4h1v1h-1zM3 4h1v1h-1zM4 4h1v1h-1zM6 4h1v1h-1zM8 4h1v1h-1zM10 4h1v1h-1zM12 4h1v1h-1zM15 4h1v1h-1zM19 4h1v1h-1zM22 4h1v1h-1zM24 4h1v1h-1zM25 4h1v1h-1zM26 4h1v1h-1zM28 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h1v1h-1zM17 5h1v1h-1zM20 5h1v1h-1zM22 5h1v1h-1zM28 5h1v1h-1zM0 6h1v1h-1zM1 6h1v1h-1zM2 6h1v1h-1zM3 6h1v1h-1zM4 6h1v1h-1zM5 6h1v1h-1zM6 6h1v1h-1zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM23 6h1v1h-1zM24 6h1v1h-1zM25 6h1v1h-1zM26 6h1v1h-1zM27 6h1v1h-1zM28 6h1v1h-1zM8 7h1v1h-1zM10 7h1v1h-1zM11 7h1v1h-1zM13 7h1v1h-1zM14 7h1v1h-1zM15 7h1v1h-1zM16 7h1v1h-1zM19 7h1v1h-1zM20 7h1v1h-1zM1 8h1v1h-1zM3 8h1v1h-1zM4 8h1v1h-1zM5 8h1v1h-1zM6 8h1v1h-1zM8 8h1v1h-1zM9 8h1v1h-1zM10 8h1v1h-1zM13 8h1v1h-1zM15 8h1v1h-1zM18 8h1v1h-1zM19 8h1v1h-1zM21 8h1v1h-1zM22 8h1v1h-1zM24 8h1v1h-1zM25 8h1v1h-1zM27 8h1v1h-1zM1 9h1v1h-1zM2 9h1v1h-1zM7 9h1v1h-1zM8 9h1v1h-1zM12 9h1v1h-1zM16 9h1v1h-1zM18 9h1v1h-1zM19 9h1v1h-1zM23 9h1v1h-1zM24 9h1v1h-1zM25 9h1v1h-1zM27 9h1v1h-1zM1 10h1v1h-1zM3 10h1v1h-1zM5 10h1v1h-1zM6 10h1v1h-1zM8 10h1v1h-1zM10 10h1v1h-1zM17 10h1v1h-1zM18 10h1v1h-1zM21 10h1v1h-1zM22 10h1v1h-1zM23 10h1v1h-1zM24 10h1v1h-1zM0 11h1v1h-1zM1 11h1v1h-1zM3 11h1v1h-1zM5 11h1v1h-1zM8 11h1v1h-1zM12 11h1v1h-1zM13 11h1v1h-1zM15 11h1v1h-1zM17 11h1v1h-1zM18 11h1v1h-1zM19 11h1v1h-1zM24 11h1v1h-1zM25 11h1v1h-1zM28 11h1v1h-1zM0 12h1v1h-1zM1 12h1v1h-1zM2 12h1v1h-1zM3 12h1v1h-1zM5 12h1v1h-1zM6 12h1v1h-1zM8 12h1v1h-1zM9 12h1v1h-1zM10 12h1v1h-1zM11 12h1v1h-1zM14 12h1v1h-1zM19 12h1v1h-1zM20 12h1v1h-1zM21 12h1v1h-1zM22 12h1v1h-1zM25 12h1v1h-1zM27 12h1v1h-1zM4 13h1v1h-1zM7 13h1v1h-1zM8 13h1v1h-1zM9 13h1v1h-1zM10 13h1v1h-1zM12 13h1v1h-1zM13 13h1v1h-1zM15 13h1v1h-1zM22 13h1v1h-1zM24 13h1v1h-1zM26 13h1v1h-1zM28 13h1v1h-1zM0 14h1v1h-1zM3 14h1v1h-1zM5 14h1v1h-1zM6 14h1v1h-1zM7 14h1v1h-1zM12 14h1v1h-1zM14 14h1v1h-1zM16 14h1v1h-1zM18 14h1v1h-1zM19 14h1v1h-1zM20 14h1v1h-1zM22 14h1v1h-1zM23 14h1v1h-1zM25 14h1v1h-1zM28 14h1v1h-1zM0 15h1v1h-1zM1 15h1v1h-1zM5 15h1v1h-1zM7 15h1v1h-1zM8 15h1v1h-1zM12 15h1v1h-1zM13 15h1v1h-1zM15 15h1v1h-1zM16 15h1v1h-1zM18 15h1v1h-1zM19 15h1v1h-1zM20 15h1v1h-1zM21 15h1v1h-1zM22 15h1v1h-1zM24 15h1v1h-1zM25 15h1v1h-1zM26 15h1v1h-1zM3 16h1v1h-1zM6 16h1v1h-1zM7 16h1v1h-1zM8 16h1v1h-1zM10 16h1v1h-1zM13 16h1v1h-1zM14 16h1v1h-1zM17 16h1v1h-1zM18 16h1v1h-1zM20 16h1v1h-1zM23 16h1v1h-1zM25 16h1v1h-1zM28 16h1v1h-1zM0 17h1v1h-1zM1 17h1v1h-1zM2 17h1v1h-1zM4 17h1v1h-1zM5 17h1v1h-1zM9 17h1v1h-1zM12 17h1v1h-1zM17 17h1v1h-1zM18 17h1v1h-1zM19 17h1v1h-1zM20 17h1v1h-1zM21 17h1v1h-1zM24 17h1v1h-1zM25 17h1v1h-1zM0 18h1v1h-1zM1 18h1v1h-1zM2 18h1v1h-1zM3 18h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM7 18h1v1h-1zM8 18h1v1h-1zM10 18h1v1h-1zM11 18h1v1h-1zM14 18h1v1h-1zM16 18h1v1h-1zM17 18h1v1h-1zM19 18h1v1h-1zM20 18h1v1h-1zM23 18h1v1h-1zM26 18h1v1h-1zM28 18h1v1h-1zM0 19h1v1h-1zM1 19h1v1h-1zM10 19h1v1h-1zM12 19h1v1h-1zM13 19h1v1h-1zM14 19h1v1h-1zM15 19h1v1h-1zM16 19h1v1h-1zM18 19h1v1h-1zM21 19h1v1h-1zM22 19h1v1h-1zM23 19h1v1h-1zM24 19h1v1h-1zM26 19h1v1h-1zM0 20h1v1h-1zM1 20h1v1h-1zM3 20h1v1h-1zM5 20h1v1h-1zM6 20h1v1h-1zM8 20h1v1h-1zM9 20h1v1h-1zM10 20h1v1h-1zM14 20h1v1h-1zM16 20h1v1h-1zM17 20h1v1h-1zM20 20h1v1h-1zM21 20h1v1h-1zM22 20h1v1h-1zM23 20h1v1h-1zM24 20h1v1h-1zM26 20h1v1h-1zM8 21h1v1h-1zM9 21h1v1h-1zM11 21h1v1h-1zM12 21h1v1h-1zM13 21h1v1h-1zM14 21h1v1h-1zM15 21h1v1h-1zM17 21h1v1h-1zM18 21h1v1h-1zM20 21h1v1h-1zM24 21h1v1h-1zM25 21h1v1h-1zM26 21h1v1h-1zM0 22h1v1h-1zM1 22h1v1h-1zM2 22h1v1h-1zM3 22h1v1h-1zM4 22h1v1h-1zM5 22h1v1h-1zM6 22h1v1h-1zM10 22h1v1h-1zM11 22h1v1h-1zM12 22h1v1h-1zM15 22h1v1h-1zM16 22h1v1h-1zM19 22h1v1h-1zM20 22h1v1h-1zM22 22h1v1h-1zM24 22h1v1h-1zM26 22h1v1h-1zM27 22h1v1h-1zM0 23h1v1h-1zM6 23h1v1h-1zM8 23h1v1h-1zM9 23h1v1h-1zM11 23h1v1h-1zM13 23h1v1h-1zM15 23h1v1h-1zM18 23h1v1h-1zM19 23h1v1h-1zM20 23h1v1h-1zM24 23h1v1h-1zM25 23h1v1h-1zM0 24h1v1h-1zM2 24h1v1h-1zM3 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h1v1h-1zM9 24h1v1h-1zM11 24h1v1h-1zM17 24h1v1h-1zM19 24h1v1h-1zM20 24h1v1h-1zM21 24h1v1h-1zM22 24h1v1h-1zM23 24h1v1h-1zM24 24h1v1h-1zM0 25h1v1h-1zM2 25h1v1h-1zM3 25h1v1h-1zM4 25h1v1h-1zM6 25h1v1h-1zM8 25h1v1h-1zM10 25h1v1h-1zM11 25h1v1h-1zM12 25h1v1h-1zM17 25h1v1h-1zM18 25h1v1h-1zM23 25h1v1h-1zM25 25h1v1h-1zM26 25h1v1h-1zM27 25h1v1h-1zM0 26h1v1h-1zM2 26h1v1h-1zM3 26h1v1h-1zM4 26h1v1h-1zM6 26h1v1h-1zM10 26h1v1h-1zM11 26h1v1h-1zM15 26h1v1h-1zM18 26h1v1h-1zM20 26h1v1h-1zM21 26h1v1h-1zM23 26h1v1h-1zM24 26h1v1h-1zM25 26h1v1h-1zM26 26h1v1h-1zM27 26h1v1h-1zM28 26h1v1h-1zM0 27h1v1h-1zM6 27h1v1h-1zM8 27h1v1h-1zM10 27h1v1h-1zM11 27h1v1h-1zM12 27h1v1h-1zM13 27h1v1h-1zM14 27h1v1h-1zM16 27h1v1h-1zM21 27h1v1h-1zM22 27h1v1h-1zM24 27h1v1h-1zM25 27h1v1h-1zM26 27h1v1h-1zM28 27h1v1h-1zM0 28h1v1h-1zM1 28h1v1h-1zM2 28h1v1h-1zM3 28h1v1h-1zM4 28h1v1h-1zM5 28h1v1h-1zM6 28h1v1h-1zM10 28h1v1h-1zM11 28h1v1h-1zM12 28h1v1h-1zM13 28h1v1h-1zM15 28h1v1h-1zM20 28h1v1h-1zM21 28h1v1h-1zM22 28h1v1h-1zM23 28h1v1h-1zM24 28h1v1h-1z"/></svg>
+    <p class="u"><a href="https://caoption.nerfdev.com">caoption.nerfdev.com</a></p>
+    <p class="g"><a href="https://github.com/tuantqse90/caoption">github.com/tuantqse90/caoption</a></p>
+    <p class="g">Preprod. The faucet is in the app.</p>
+  </div>
+  <div class="rest">
+    <section><h3>Started from cardano-init</h3><p>The first commit is the scaffold. One command builds, one tests, one runs the app.</p></section>
+    <section><h3>Parameters in contracts-library</h3><p>15 of them in one Settings UTxO, which every trade reads by reference. The pause stops new trades and cannot trap funds.</p></section>
+    <section><h3>Before real money</h3>
+      <ul class="todo">
+        <li><b>An audit</b>Ours were reviews.</li>
+        <li><b>An oracle of several signers</b>Today it is one key.</li>
+        <li><b>A real stablecoin</b>Today it is a faucet token.</li>
+        <li><b>The right markets</b>Retail binary options are restricted in the EU and UK.</li>
       </ul>
-    </div>
+    </section>
   </div>
-  <div class="links">
-    <span><span class="muted">App</span> &nbsp;<a href="https://caoption.nerfdev.com">caoption.nerfdev.com</a></span>
-    <span><span class="muted">Code</span> &nbsp;<a href="https://github.com/tuantqse90/caoption">github.com/tuantqse90/caoption</a></span>
-    <span><span class="muted">Spec</span> &nbsp;<a href="https://github.com/tuantqse90/caoption/blob/main/spec/tick.md">spec/tick.md</a></span>
-  </div>
-  <div class="next">
-    <span class="label">Next</span>
-    <span class="step">A real stablecoin</span><span class="arr">→</span>
-    <span class="step">An oracle of several signers</span><span class="arr">→</span>
-    <span class="step">An audit</span>
-  </div>
-  <div class="foot"><span>CAOPTION · Cardano DevX Hackathon 2026</span><span>8 / 8</span></div>
 </section>
 
+<script>
+// Page 1: BTC/USD as the hosted oracle saw it, 30 minutes to 15 December 2026, 17:17 UTC.
+const btc = [45037.4, 45035.0, 45014.7, 45024.6, 45031.5, 45010.2, 45005.9, 44990.4, 44991.5, 44999.3, 45004.1, 45009.6, 45029.0, 45015.4, 44986.8, 45012.8, 45057.8, 45045.1, 45058.8, 45069.8, 45094.8, 45065.3, 45096.3, 45064.2, 45046.8, 45027.4, 45012.4, 45040.1, 45054.0, 45055.8, 45069.4, 45091.5, 45139.3, 45141.6, 45136.4, 45125.9, 45113.4, 45085.0, 45104.8, 45078.2, 45073.3, 45084.8, 45060.5, 45074.5, 45049.4, 45037.7, 45030.2, 45001.8, 45016.1, 45022.2, 45033.5, 45003.1, 45036.3, 45000.3, 45006.1, 45026.4, 45009.6, 45007.7, 45001.7, 44991.6, 45013.3, 44998.2, 45023.7, 45021.6, 45036.1, 45054.6, 45047.2, 45051.7, 45044.0, 45040.9, 45031.3, 45032.4, 44995.0, 44993.8, 45018.3, 45000.3, 45022.7, 45018.3, 45010.4, 44970.0, 44970.8, 44945.9, 44955.7, 44959.6, 44946.7, 44930.2, 44952.1, 44915.7, 44945.6, 44922.1, 44935.7, 44956.4, 44975.1, 44978.3, 44963.8, 44965.1, 44953.5, 44954.2, 44958.9, 44941.3, 44919.0, 44899.8, 44897.8, 44903.0, 44907.8, 44927.3, 44946.7, 44944.5, 44955.2, 44969.1, 44979.1, 44999.8, 44996.0, 44988.9, 44973.3, 44970.2, 44995.2, 44986.1, 44991.2, 44994.7, 45000.5, 45005.5, 44985.0, 44993.1, 45017.5, 45004.4, 45028.6, 45023.9, 45020.5, 45031.0, 45033.3, 45033.3, 45035.7, 45048.3, 45028.2, 45039.6, 45020.0, 44978.9, 45001.6, 44966.4, 44945.0, 44937.1, 44941.3, 44934.4, 44928.7, 44917.4, 44919.4, 44902.8, 44904.1, 44904.1];
+{
+  const lo = Math.min(...btc), hi = Math.max(...btc);
+  const d = btc.map((p, i) => `${(i / (btc.length - 1) * 1280).toFixed(1)} ${(404 - (p - lo) / (hi - lo) * 88).toFixed(1)}`).join("L");
+  document.getElementById("cv-l").setAttribute("d", "M" + d);
+  document.getElementById("cv-a").setAttribute("d", "M0 0L" + d + "L1280 0Z");
+}
+// Page 2: seconds from the tap (16:23:47 UTC) to each block, 5,521,123 to 5,521,130. The round ended at 193.
+{
+  const at = [29, 37, 107, 119, 129, 148, 176, 178], x = (t) => 8 + t / 193 * 1130;
+  let s = `<path d="M${x(0)} 96H${x(193)}" stroke="#98a0b1" stroke-width="2"/>`;
+  s += `<path d="M${x(37) + 12} 62H${x(107) - 12}" stroke="#f2c94c" stroke-width="2"/><path d="M${x(37) + 12} 55v14M${x(107) - 12} 55v14" stroke="#f2c94c" stroke-width="2"/><text x="${(x(37) + x(107)) / 2}" y="46" font-size="22" font-weight="500" text-anchor="middle" style="fill:#f2c94c">70 seconds without a block</text>`;
+  for (const t of at) s += `<rect x="${x(t) - 5}" y="66" width="10" height="60" rx="2" fill="#fff" stroke="#1a1f2b" stroke-width="1.5"/>`;
+  s += `<circle cx="${x(0)}" cy="96" r="8" fill="#3bd16f"/><text x="0" y="154" font-size="18">Tap</text>`;
+  s += `<text x="${x(29)}" y="154" font-size="18" text-anchor="middle">0:29 in a block</text>`;
+  s += `<path d="M${x(193)} 40V126" stroke="#ff6b5b" stroke-width="3"/><text x="1144" y="154" font-size="18" text-anchor="end">3:13 the round ends</text>`;
+  document.getElementById("blocks").innerHTML = s;
+}
+// Page 9: the exact binomial chance that the vault's providers are behind after n equal
+// trades at even odds, when a win pays `pay` of the stake and the fee is 0.5% of it.
+{
+  const lf = [0]; for (let i = 1; i <= 10000; i++) lf[i] = lf[i - 1] + Math.log(i);
+  const behind = (n, pay) => {
+    let p = 0;
+    for (let k = 0; k <= n; k++) if (n - k - pay * k - 0.005 * n < -1e-9) p += Math.exp(lf[n] - lf[k] - lf[n - k] - n * Math.LN2);
+    return p;
+  };
+  const C = { 0.9: "#f2c94c", 0.95: "#98a0b1" };
+  let s = `<rect x="0" y="4" width="14" height="14" fill="${C[0.9]}"/><text x="22" y="17" font-size="17" style="fill:#c9cedb">a win pays 90%</text><rect x="170" y="4" width="14" height="14" fill="${C[0.95]}"/><text x="192" y="17" font-size="17" style="fill:#c9cedb">a win pays 95%</text>`;
+  [100, 1000, 3000, 10000].forEach((n, i) => {
+    [0.9, 0.95].forEach((pay, j) => {
+      const v = behind(n, pay) * 100, h = v * 4.7, x = i * 142 + j * 58;
+      s += `<rect x="${x}" y="${250 - h}" width="54" height="${h}" fill="${C[pay]}"/>`;
+      s += `<text x="${x + 27}" y="${242 - h}" font-size="18" font-weight="500" text-anchor="middle">${v < 0.1 ? "<0.1" : v < 10 ? v.toFixed(1) : v.toFixed(0)}%</text>`;
+    });
+    s += `<text x="${i * 142 + 56}" y="276" font-size="16" text-anchor="middle" style="fill:#98a0b1">${n.toLocaleString("en")}${i ? "" : " trades"}</text>`;
+  });
+  s += `<path d="M0 250H544" stroke="#3a4152" stroke-width="2"/>`;
+  document.getElementById("odds").innerHTML = s;
+}
+</script>
 </body>
 </html>
